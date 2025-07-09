@@ -1017,9 +1017,12 @@ const QRScanner = () => {
             if (response.status === 408) {
                 throw new Error("Invalid QR");
             }
+            console.log("Response", response);
 
             if (!response.ok) {
-                throw new Error(`Failed to analyze image: ${response}`);
+                throw new Error(
+                    `Failed to analyze image: ${response.status} ${response.body} ${response.ok}`
+                );
             }
 
             const data = await response.json();
