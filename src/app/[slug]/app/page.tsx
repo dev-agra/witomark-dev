@@ -966,7 +966,7 @@ const QRScanner = () => {
     // Function to extract just the ID from a valid URL
     function extractAlememoId(url: string): string | null {
         // Regex with capturing group for the ID
-        const pattern = /https:\/\/qr\.alemeno\.com\/([A-Za-z0-9#@&*]{8})/;
+        const pattern = /https:\/\/witomark\.com\/[A-Za-z0-9#@&*]{8}/;
 
         // Execute the regex to get matches
         const match = pattern.exec(url);
