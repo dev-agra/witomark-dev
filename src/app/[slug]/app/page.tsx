@@ -1019,7 +1019,7 @@ const QRScanner = () => {
             }
 
             if (!response.ok) {
-                throw new Error(`Failed to analyze image`);
+                throw new Error(`Failed to analyze image: ${response}`);
             }
 
             const data = await response.json();
