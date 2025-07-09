@@ -1,0 +1,47 @@
+import Link from "next/link";
+
+export default function Home() {
+    return (
+        <div
+            className={`absolute inset-0 bg-white overflow-hidden 
+                }`}
+        >
+            <div className="flex flex-col md:flex-row w-full h-full">
+                {/* Left side - Image */}
+                <div className="w-full md:w-1/2 flex items-center justify-center">
+                    <div className="relative w-full md:max-w-none">
+                        <img
+                            src="/hero-image.jpg"
+                            alt="hero-image"
+                            className="object-cover w-full h-auto md:h-screen"
+                            loading="eager"
+                        />
+                    </div>
+                </div>
+
+                {/* Right side - Content */}
+                <div className="w-full mt-16 md:w-1/2 flex flex-col items-center md:items-start justify-center px-6 md:px-12">
+                    <img
+                        src="/sentinel-logo.png"
+                        alt="sentinel-logo"
+                        width="160"
+                        height="160"
+                        loading="eager"
+                    />
+
+                    <p className="text-[1rem] text-[#3D3D3D] text-center md:text-left mt-4">
+                        Scan the QR Fingerprint and verify <br className="md:hidden" />
+                        whether the product is genuine
+                    </p>
+                    <Link
+                        href={"/scanner"}
+                        className="mt-4 px-[2rem] py-[1rem] flex justify-center items-center gap-2 text-sm bg-[#4553ED] text-white rounded-full hover:bg-[#3644DE] transition-colors"
+                    >
+                        <img src="/camera.png" alt="camera" width="23" height="23" />
+                        Scan QR Fingerprint
+                    </Link>
+                </div>
+            </div>
+        </div>
+    );
+}

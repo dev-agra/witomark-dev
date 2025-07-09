@@ -6,15 +6,15 @@
 /* eslint-disable @typescript-eslint/no-explicit-any */
 import React, { useRef, useState, useEffect } from "react";
 import { Upload, Loader } from "lucide-react";
-import ImageComparison from "../../components/ImageComparison";
+import ImageComparison from "../../../components/ImageComparison";
 import QrScanner from "qr-scanner";
 import { DecodeHintType, ResultMetadataType } from "@zxing/library";
 import { BrowserQRCodeReader } from "@zxing/browser";
-import LongPressButton from "../../components/LongPressButton";
-import ZoomSlider from "../../components/ZoomSlider";
+import LongPressButton from "../../../components/LongPressButton";
+import ZoomSlider from "../../../components/ZoomSlider";
 
-import { getUserLocation, Coordinates } from "../../utils/location";
-import PermissionStatus from "../../components/PermissionStatus";
+import { getUserLocation, Coordinates } from "../../../utils/location";
+import PermissionStatus from "../../../components/PermissionStatus";
 //import UAInspector from "./components/UAInspector";
 
 declare global {
@@ -84,7 +84,7 @@ const SETTINGS: ScanningSettings = {
 
 const zoomLevels = Array.from({ length: SETTINGS.MAX_ZOOM }, (_, i) => i + 1);
 
-const QRScanner = () => {
+const QRScanner = ({ params }: { params: any }) => {
     const [qrData, setQrData] = useState<string | null>(null);
     const [error, setError] = useState<string | null>(null);
     const [dimen, setDimen] = useState<CameraDimensions | string | null>(null);
@@ -179,6 +179,14 @@ const QRScanner = () => {
         // localStorage.clear();
         // sessionStorage.clear();
         engineRef.current = QrScanner.createQrEngine(QrScanner.WORKER_PATH);
+
+        const deviceId = localStorage.getItem("deviceId");
+        if (deviceId) {
+            setSelectedDeviceId(deviceId);
+            setUiSelectedDeviceId(deviceId);
+        }
+        console.log(params.refId);
+
         return () => {
             engineRef.current?.then((worker) => worker.terminate());
         };
