@@ -958,7 +958,7 @@ const QRScanner = () => {
     };
 
     function isValidAlemeno(url: string): boolean {
-        const pattern = /https:\/\/qr\.alemeno\.com\/[A-Za-z0-9#@&*]{8}/;
+        const pattern = /https:\/\/witomark\.com\/[A-Za-z0-9#@&*]{8}/;
         console.log(pattern.test(url));
         return pattern.test(url);
     }
@@ -982,7 +982,7 @@ const QRScanner = () => {
     ) => {
         try {
             if (!isValidAlemeno(qrData)) {
-                throw new Error("Not a valid Sentinel QR");
+                throw new Error("Not a valid Witomark QR");
             }
 
             const scanId = extractAlememoId(qrData);
