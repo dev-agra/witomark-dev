@@ -990,6 +990,10 @@ const QRScanner = () => {
                 throw new Error("Failed to extract scan ID");
             }
 
+            if (scanId !== params.slug) {
+                throw new Error("Invalid referenceId");
+            }
+
             // const textInput = `${scanId}-8`; // Format as 'scanId-gridsize'
             // const currentPrintType = localStorage.getItem('printType') || 'None';
 
@@ -1003,7 +1007,7 @@ const QRScanner = () => {
 
             formData.append("blur_values_history", JSON.stringify(blurValuesHistory.current));
 
-            const response = await fetch("https://scan.alemeno.com/noiseqr/noise-spiral/", {
+            const response = await fetch("https://staging-api.witomark.com/api/scan_requests/", {
                 method: "POST",
                 body: formData,
             });
