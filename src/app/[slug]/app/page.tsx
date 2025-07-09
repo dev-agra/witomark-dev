@@ -15,6 +15,7 @@ import ZoomSlider from "../../../components/ZoomSlider";
 
 import { getUserLocation, Coordinates } from "../../../utils/location";
 import PermissionStatus from "../../../components/PermissionStatus";
+import { useParams } from "next/navigation";
 //import UAInspector from "./components/UAInspector";
 
 declare global {
@@ -84,7 +85,7 @@ const SETTINGS: ScanningSettings = {
 
 const zoomLevels = Array.from({ length: SETTINGS.MAX_ZOOM }, (_, i) => i + 1);
 
-const QRScanner = ({ params }: { params: any }) => {
+const QRScanner = () => {
     const [qrData, setQrData] = useState<string | null>(null);
     const [error, setError] = useState<string | null>(null);
     const [dimen, setDimen] = useState<CameraDimensions | string | null>(null);
@@ -144,6 +145,8 @@ const QRScanner = ({ params }: { params: any }) => {
     const [selectedDeviceId, setSelectedDeviceId] = useState<string | null>(null);
     const [uiSelectedDeviceId, setUiSelectedDeviceId] = useState<string | null>(null);
 
+    const params = useParams();
+
     //----setting up----
 
     //opencv
@@ -185,7 +188,7 @@ const QRScanner = ({ params }: { params: any }) => {
             setSelectedDeviceId(deviceId);
             setUiSelectedDeviceId(deviceId);
         }
-        console.log(params.refId);
+        console.log(params.slug);
 
         return () => {
             engineRef.current?.then((worker) => worker.terminate());

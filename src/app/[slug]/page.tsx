@@ -1,6 +1,10 @@
-import Link from "next/link";
+"use client";
 
-export default function Home() {
+import Link from "next/link";
+import { useParams } from "next/navigation";
+
+export default function Landing() {
+    const params = useParams();
     return (
         <div
             className={`absolute inset-0 bg-white overflow-hidden 
@@ -34,7 +38,7 @@ export default function Home() {
                         whether the product is genuine
                     </p>
                     <Link
-                        href={"/scanner"}
+                        href={`${params.slug}/app`}
                         className="mt-4 px-[2rem] py-[1rem] flex justify-center items-center gap-2 text-sm bg-[#4553ED] text-white rounded-full hover:bg-[#3644DE] transition-colors"
                     >
                         <img src="/camera.png" alt="camera" width="23" height="23" />
