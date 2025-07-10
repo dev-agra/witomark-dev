@@ -1001,7 +1001,7 @@ const QRScanner = () => {
 
             const formData = new FormData();
             formData.append("input_image", imageFile);
-            formData.append("fingerprint_id", scanId);
+            formData.append("extracted_fingerprint_id", scanId);
 
             if (location) {
                 formData.append("location", JSON.stringify(location));
