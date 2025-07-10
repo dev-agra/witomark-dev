@@ -15,6 +15,7 @@ import ZoomSlider from "../../components/ZoomSlider";
 
 import { getUserLocation, Coordinates } from "../../utils/location";
 import PermissionStatus from "../../components/PermissionStatus";
+import { useParams } from "next/navigation";
 //import UAInspector from "./components/UAInspector";
 
 declare global {
@@ -53,12 +54,7 @@ interface CameraDimensions {
 }
 
 interface AnalysisResults {
-    ssim_score?: number;
-    phash_score?: number;
-    ensemble_score?: number;
-    mse_score?: number;
-    fft_correlation_score?: number;
-    white_pixel_loss?: number;
+    authentication_result?: number;
     reference_id?: string;
 }
 
@@ -954,7 +950,7 @@ const QRScanner = () => {
     };
 
     function isValidAlemeno(url: string): boolean {
-        const pattern = /https:\/\/qr\.alemeno\.com\/[A-Za-z0-9#@&*]{8}/;
+        const pattern = /https:\/\/witomark\.com\/[A-Za-z0-9#@&*]{8}/;
         console.log(pattern.test(url));
         return pattern.test(url);
     }
@@ -962,10 +958,11 @@ const QRScanner = () => {
     // Function to extract just the ID from a valid URL
     function extractAlememoId(url: string): string | null {
         // Regex with capturing group for the ID
-        const pattern = /https:\/\/qr\.alemeno\.com\/([A-Za-z0-9#@&*]{8})/;
+        const pattern = /https:\/\/witomark\.com\/([A-Za-z0-9#@&*]{8})/;
 
         // Execute the regex to get matches
         const match = pattern.exec(url);
+        //console.log(match![1]);
 
         // Return the ID (first capturing group) if there's a match, otherwise null
         return match ? match[1] : null;
@@ -978,7 +975,7 @@ const QRScanner = () => {
     ) => {
         try {
             if (!isValidAlemeno(qrData)) {
-                throw new Error("Not a valid Sentinel QR");
+                throw new Error("Not a valid Witomark QR");
             }
 
             const scanId = extractAlememoId(qrData);
@@ -986,12 +983,9 @@ const QRScanner = () => {
                 throw new Error("Failed to extract scan ID");
             }
 
-            // const textInput = `${scanId}-8`; // Format as 'scanId-gridsize'
-            // const currentPrintType = localStorage.getItem('printType') || 'None';
-
             const formData = new FormData();
             formData.append("input_image", imageFile);
-            formData.append("fingerprint_id", scanId);
+            formData.append("extracted_fingerprint_id", scanId);
 
             if (location) {
                 formData.append("location", JSON.stringify(location));
@@ -999,7 +993,7 @@ const QRScanner = () => {
 
             formData.append("blur_values_history", JSON.stringify(blurValuesHistory.current));
 
-            const response = await fetch("https://scan.alemeno.com/noiseqr/noise-spiral/", {
+            const response = await fetch("https://staging-api.witomark.com/api/scan_requests/", {
                 method: "POST",
                 body: formData,
             });
@@ -1009,10 +1003,13 @@ const QRScanner = () => {
             }
 
             if (!response.ok) {
-                throw new Error(`Failed to analyze image`);
+                throw new Error(
+                    `Failed to analyze image: ${response.status} ${response.body} ${response.ok}`
+                );
             }
 
             const data = await response.json();
+            console.log("Response", data);
             setAnalysisResults(data);
         } catch (error) {
             if (error instanceof Error) {
@@ -1670,44 +1667,6 @@ const QRScanner = () => {
         ctx.restore();
     };
 
-    const ResultsDisplay = ({ results }: { results: AnalysisResults | null }) => {
-        if (!results) return null;
-
-        return (
-            <div className="mt-4 bg-white text-black rounded-lg p-4 shadow-md">
-                <h3 className="text-lg font-semibold mb-3">Analysis Results</h3>
-                <div className="space-y-2">
-                    <div className="flex justify-between items-center">
-                        <span className="text-gray-600">SSIM Score:</span>
-                        <span className="font-medium">{results.ssim_score?.toFixed(4)}</span>
-                    </div>
-                    <div className="flex justify-between items-center">
-                        <span className="text-gray-600">pHash Score:</span>
-                        <span className="font-medium">{results.phash_score?.toFixed(4)}</span>
-                    </div>
-                    <div className="flex justify-between items-center">
-                        <span className="text-gray-600">Ensemble Score:</span>
-                        <span className="font-medium">{results.ensemble_score?.toFixed(4)}</span>
-                    </div>
-                    <div className="flex justify-between items-center">
-                        <span className="text-gray-600">MSE Score:</span>
-                        <span className="font-medium">{results.mse_score?.toFixed(4)}</span>
-                    </div>
-                    <div className="flex justify-between items-center">
-                        <span className="text-gray-600">FFT correlation Score:</span>
-                        <span className="font-medium">
-                            {results.fft_correlation_score?.toFixed(4)}
-                        </span>
-                    </div>
-                    <div className="flex justify-between items-center">
-                        <span className="text-gray-600">White pixel loss Score:</span>
-                        <span className="font-medium">{results.white_pixel_loss?.toFixed(4)}</span>
-                    </div>
-                </div>
-            </div>
-        );
-    };
-
     const handlePrintTypeChange = (value: any) => {
         setPrintType(value);
         if (typeof window !== "undefined") {
@@ -2224,7 +2183,7 @@ const QRScanner = () => {
                             </div>
                         ) : analysisResults ? (
                             <div>
-                                {analysisResults.ensemble_score === 1 ? (
+                                {analysisResults.authentication_result === 1 ? (
                                     <div className="bg-white mt-5 border border-gray-300 rounded-2xl p-4 flex flex-col">
                                         <div className="flex items-center gap-4">
                                             <img
@@ -2347,7 +2306,7 @@ const QRScanner = () => {
 
                                 {analysisResults ? (
                                     <div>
-                                        {analysisResults.ensemble_score === 1 ? (
+                                        {analysisResults.authentication_result === 1 ? (
                                             <div className="bg-white mt-5 border border-gray-300 rounded-2xl p-4 flex flex-col">
                                                 <LongPressButton
                                                     text="Mark as False Positive"
@@ -2478,8 +2437,6 @@ const QRScanner = () => {
                                         <div className="bg-gray-50 p-3 rounded-lg break-all text-sm">
                                             {qrData}
                                         </div>
-
-                                        <ResultsDisplay results={analysisResults} />
                                     </div>
                                 )}
 
