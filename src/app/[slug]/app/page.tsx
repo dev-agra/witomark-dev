@@ -16,6 +16,8 @@ import ZoomSlider from "../../../components/ZoomSlider";
 import { getUserLocation, Coordinates } from "../../../utils/location";
 import PermissionStatus from "../../../components/PermissionStatus";
 import { useParams } from "next/navigation";
+import { useSession } from "@/lib/session-context";
+import { useRouter } from "next/navigation";
 //import UAInspector from "./components/UAInspector";
 
 declare global {
@@ -141,6 +143,8 @@ const QRScanner = () => {
     const [uiSelectedDeviceId, setUiSelectedDeviceId] = useState<string | null>(null);
 
     const params = useParams();
+    const router = useRouter();
+    const { sessionId, metadata } = useSession();
 
     //----setting up----
 
@@ -182,6 +186,9 @@ const QRScanner = () => {
         if (deviceId) {
             setSelectedDeviceId(deviceId);
             setUiSelectedDeviceId(deviceId);
+        }
+        if (!sessionId) {
+            router.push(("/" + params.slug) as string);
         }
 
         return () => {
@@ -742,7 +749,7 @@ const QRScanner = () => {
                     overlayCanvasRef.current.height
                 );
             }
-            if (error !== "No QR code found." && shouldContinueProcessing.current) {
+            if (error !== "No QR code found" && shouldContinueProcessing.current) {
                 console.error("QR scan error:", error);
             }
 
