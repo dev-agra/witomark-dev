@@ -1,10 +1,11 @@
 "use client";
 
-import React, { createContext, useContext, useEffect, useState } from "react";
+import React, { createContext, useContext, useEffect, useRef, useState } from "react";
 import cuid from "cuid";
 import { getIpAddress } from "@/utils/ip";
 import { reverseGeocode, getUserLocation } from "@/utils/location";
 import { createSubsession } from "./subsession";
+import { createIdleLoop } from "./idle-tracker";
 
 interface SessionContextType {
     sessionId: string | null;
@@ -30,6 +31,8 @@ export const SessionProvider = ({ children }: { children: React.ReactNode }) => 
     const [sessionId, setSessionId] = useState<string | null>(null);
     const [metadata, setMetadata] = useState<SessionContextType["metadata"]>(null);
     const [currentSubsessionId, setCurrentSubsessionId] = useState<string | null>(null);
+
+    const sessionStarted = useRef(false);
 
     useEffect(() => {
         const startSession = async () => {
@@ -69,8 +72,11 @@ export const SessionProvider = ({ children }: { children: React.ReactNode }) => 
 
             const newSubId = await createSubsession(newSessionId);
             setCurrentSubsessionId(newSubId);
+            createIdleLoop(newSessionId, newSubId);
         };
+        if (sessionStarted.current) return;
 
+        sessionStarted.current = true;
         startSession();
     }, []);
 
