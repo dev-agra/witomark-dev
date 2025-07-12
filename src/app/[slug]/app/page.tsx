@@ -20,6 +20,8 @@ import { useSession } from "@/lib/session-context";
 import { useRouter } from "next/navigation";
 import { debounce } from "@/utils/debounce";
 import { createEvent, EventType } from "@/lib/events";
+import { resetIdleLoopTimer, updateSubsessionId } from "@/lib/idle-tracker";
+import { createSubsession } from "@/lib/subsession";
 //import UAInspector from "./components/UAInspector";
 
 declare global {
@@ -402,6 +404,11 @@ const QRScanner = () => {
     const startNewScan = async () => {
         setShowScanAgain(false);
         resetState();
+        if (sessionId) {
+            const newSessionID = await createSubsession(sessionId);
+            setCurrentSubsessionId(newSessionID);
+            updateSubsessionId(newSessionID);
+        }
 
         requestAnimationFrame(() => {
             if (videoRef.current) {
@@ -599,6 +606,7 @@ const QRScanner = () => {
                     downScaledHeight: (video.videoHeight / video.videoWidth) * 800,
                 },
             });
+            resetIdleLoopTimer();
 
             if (overlayCanvasRef.current && overlayContextRef.current) {
                 const overlay = overlayCanvasRef.current;
@@ -984,6 +992,7 @@ const QRScanner = () => {
         qrData: string,
         location: Coordinates | null
     ) => {
+        resetIdleLoopTimer();
         try {
             if (!isValidAlemeno(qrData)) {
                 throw new Error("Not a valid Witomark QR");
@@ -1038,6 +1047,7 @@ const QRScanner = () => {
                 isProcessing: false,
             });
         }
+        resetIdleLoopTimer();
     };
 
     //----Pre-processing & misc----
@@ -1935,7 +1945,7 @@ const QRScanner = () => {
             setError(
                 err instanceof Error
                     ? `Error in handleFileUpload: ${err.message}`
-                    : "Failed to process image"
+                    : "Failed to process image xyz"
             );
             setShowScanAgain(true);
             setPostScanStatus({

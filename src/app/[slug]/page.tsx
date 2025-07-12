@@ -6,6 +6,7 @@ import { useParams } from "next/navigation";
 import { createEvent } from "@/lib/events";
 import { debounce } from "@/utils/debounce";
 import { EventType } from "@/lib/events";
+import { resetIdleLoopTimer } from "@/lib/idle-tracker";
 
 export default function Landing() {
     const params = useParams();
@@ -14,6 +15,7 @@ export default function Landing() {
 
     const handleClick = async () => {
         if (sessionId && currentSubsessionId) {
+            resetIdleLoopTimer();
             debouncedCreateEvent({
                 session_id: sessionId,
                 subsession_id: currentSubsessionId,

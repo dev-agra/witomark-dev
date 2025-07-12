@@ -52,3 +52,7 @@ export function resetIdleLoopTimer() {
     clearExistingInterval();
     startInterval();
 }
+
+export function updateSubsessionId(id: string) {
+    subsessionIdRef = id;
+}
