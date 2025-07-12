@@ -1,10 +1,31 @@
 "use client";
 
+import { useSession } from "@/lib/session-context";
 import Link from "next/link";
 import { useParams } from "next/navigation";
+import { createEvent } from "@/lib/events";
+import { debounce } from "@/utils/debounce";
+import { EventType } from "@/lib/events";
 
 export default function Landing() {
     const params = useParams();
+    const { sessionId, currentSubsessionId } = useSession();
+    const debouncedCreateEvent = debounce(createEvent, 300);
+
+    const handleClick = async () => {
+        if (sessionId && currentSubsessionId) {
+            debouncedCreateEvent({
+                session_id: sessionId,
+                subsession_id: currentSubsessionId,
+                event_type: EventType.CTA,
+                event_details: {
+                    action: "moved_to_scan_app",
+                    button_id: "scan_button",
+                    page: ("/" + params.slug) as string,
+                },
+            });
+        }
+    };
     return (
         <div
             className={`absolute inset-0 bg-white overflow-hidden 

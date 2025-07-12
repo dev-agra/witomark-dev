@@ -144,7 +144,7 @@ const QRScanner = () => {
 
     const params = useParams();
     const router = useRouter();
-    const { sessionId, metadata } = useSession();
+    const { sessionId, currentSubsessionId, setCurrentSubsessionId } = useSession();
 
     //----setting up----
 
@@ -178,8 +178,6 @@ const QRScanner = () => {
 
     //qr-scanner engine
     useEffect(() => {
-        // localStorage.clear();
-        // sessionStorage.clear();
         engineRef.current = QrScanner.createQrEngine(QrScanner.WORKER_PATH);
 
         const deviceId = localStorage.getItem("deviceId");

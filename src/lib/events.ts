@@ -1,4 +1,4 @@
-enum EventType {
+export enum EventType {
     CTA = "CTA",
     ERROR = "ERROR",
     IDLE = "IDLE",
