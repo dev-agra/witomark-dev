@@ -60,7 +60,9 @@ export default function Landing() {
                     </p>
                     <Link
                         href={`${params.slug}/app`}
-                        className="mt-4 px-[2rem] py-[1rem] flex justify-center items-center gap-2 text-sm bg-[#4553ED] text-white rounded-full hover:bg-[#3644DE] transition-colors"
+                        onClick={handleClick}
+                        className="mt-4 px-[2rem] py-[1rem] flex justify-center items-center gap-2 text-sm bg-[#4553ED] 
+                        text-white rounded-full hover:bg-[#3644DE] transition-colors"
                     >
                         <img src="/camera.png" alt="camera" width="23" height="23" />
                         Scan QR Fingerprint
