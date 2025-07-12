@@ -4,9 +4,12 @@ import React, { createContext, useContext, useEffect, useState } from "react";
 import cuid from "cuid";
 import { getIpAddress } from "@/utils/ip";
 import { reverseGeocode, getUserLocation } from "@/utils/location";
+import { createSubsession } from "./subsession";
 
 interface SessionContextType {
     sessionId: string | null;
+    currentSubsessionId: string | null;
+    setCurrentSubsessionId: (id: string) => void;
     metadata: {
         userAgent: string;
         latitude: string | null;
@@ -18,12 +21,15 @@ interface SessionContextType {
 
 const SessionContext = createContext<SessionContextType>({
     sessionId: null,
+    currentSubsessionId: null,
+    setCurrentSubsessionId: () => {},
     metadata: null,
 });
 
 export const SessionProvider = ({ children }: { children: React.ReactNode }) => {
     const [sessionId, setSessionId] = useState<string | null>(null);
     const [metadata, setMetadata] = useState<SessionContextType["metadata"]>(null);
+    const [currentSubsessionId, setCurrentSubsessionId] = useState<string | null>(null);
 
     useEffect(() => {
         const startSession = async () => {
@@ -60,13 +66,55 @@ export const SessionProvider = ({ children }: { children: React.ReactNode }) => 
             //     method: "POST",
             //     body: formData,
             // });
+
+            const newSubId = await createSubsession(newSessionId);
+            setCurrentSubsessionId(newSubId);
         };
 
         startSession();
     }, []);
 
+    useEffect(() => {
+        const handleEndSession = async () => {
+            if (sessionId) {
+                try {
+                    // await fetch("/api/end-session", {
+                    //     method: "POST",
+                    //     body: new URLSearchParams({ sessionId }),
+                    // });
+                    console.log("Session ended:", sessionId);
+                } catch (err) {
+                    console.error("Failed to end session:", err);
+                }
+            }
+        };
+
+        const handleBeforeUnload = () => {
+            navigator.sendBeacon(
+                "/api/end-session",
+                new URLSearchParams({ sessionId: sessionId || "" })
+            );
+        };
+
+        const handleVisibilityChange = () => {
+            if (document.visibilityState === "hidden") {
+                handleEndSession();
+            }
+        };
+
+        window.addEventListener("beforeunload", handleBeforeUnload);
+        document.addEventListener("visibilitychange", handleVisibilityChange);
+
+        return () => {
+            window.removeEventListener("beforeunload", handleBeforeUnload);
+            document.removeEventListener("visibilitychange", handleVisibilityChange);
+        };
+    }, [sessionId]);
+
     return (
-        <SessionContext.Provider value={{ sessionId, metadata }}>
+        <SessionContext.Provider
+            value={{ sessionId, currentSubsessionId, setCurrentSubsessionId, metadata }}
+        >
             {children}
         </SessionContext.Provider>
     );
