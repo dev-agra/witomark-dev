@@ -1,5 +1,8 @@
 "use client";
 
+import { createEvent, EventType } from "@/lib/events";
+import { useSession } from "@/lib/session-context";
+import { debounce } from "@/utils/debounce";
 import { useEffect, useState } from "react";
 
 type PermissionState = "granted" | "denied" | "prompt" | "unavailable";
@@ -8,6 +11,9 @@ const PermissionStatus = () => {
     const [cameraStatus, setCameraStatus] = useState<PermissionState>("prompt");
     const [locationStatus, setLocationStatus] = useState<PermissionState>("prompt");
 
+    const { sessionId, currentSubsessionId } = useSession();
+    const debouncedCreateEvent = debounce(createEvent, 300);
+
     useEffect(() => {
         const checkPermissions = async () => {
             try {
@@ -15,14 +21,30 @@ const PermissionStatus = () => {
                     name: "camera" as PermissionName,
                 });
                 setCameraStatus(camera.state);
+                if (camera.state === "denied") {
+                    handleError("User denied camera access", "camera_permission_error");
+                }
 
                 const location = await navigator.permissions.query({
                     name: "geolocation",
                 });
                 setLocationStatus(location.state);
+                if (location.state === "denied") {
+                    handleError("User denied location access", "location_permission_error");
+                }
 
-                camera.onchange = () => setCameraStatus(camera.state);
-                location.onchange = () => setLocationStatus(location.state);
+                camera.onchange = () => {
+                    setCameraStatus(camera.state);
+                    if (camera.state === "denied") {
+                        handleError("User denied camera access", "camera_permission_error");
+                    }
+                };
+                location.onchange = () => {
+                    setLocationStatus(location.state);
+                    if (location.state === "denied") {
+                        handleError("User denied location access", "location_permission_error");
+                    }
+                };
             } catch {
                 setCameraStatus("unavailable");
                 setLocationStatus("unavailable");
@@ -31,6 +53,20 @@ const PermissionStatus = () => {
 
         checkPermissions();
     }, []);
+
+    const handleError = (error: string, error_type: string) => {
+        if (sessionId && currentSubsessionId) {
+            debouncedCreateEvent({
+                session_id: sessionId,
+                subsession_id: currentSubsessionId,
+                event_type: EventType.ERROR,
+                event_details: {
+                    error_type,
+                    error_message: error,
+                },
+            });
+        }
+    };
 
     const renderMessage = () => {
         if (cameraStatus === "denied" && locationStatus === "denied") {
@@ -90,7 +126,7 @@ const PermissionStatus = () => {
                             Please allow camera permission to scan fingerprint
                         </p>
                         <a
-                            href="https://example.com"
+                            href="https://support.google.com/chrome/answer/2693767?hl=en"
                             target="_blank"
                             rel="noopener noreferrer"
                             className="text-blue-600 text-sm"

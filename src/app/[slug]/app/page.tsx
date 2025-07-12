@@ -18,6 +18,8 @@ import PermissionStatus from "../../../components/PermissionStatus";
 import { useParams } from "next/navigation";
 import { useSession } from "@/lib/session-context";
 import { useRouter } from "next/navigation";
+import { debounce } from "@/utils/debounce";
+import { createEvent, EventType } from "@/lib/events";
 //import UAInspector from "./components/UAInspector";
 
 declare global {
@@ -606,7 +608,7 @@ const QRScanner = () => {
             }
 
             if ((result.data === "" && result.cornerPoints?.length === 4) || !result?.data) {
-                setError("QR code broken!");
+                handleError("QR code broken!", "qr_detection_error");
                 addScanHistoryEntry({
                     timestamp: Date.now(),
                     jsQRStatus: { passed: false, message: "QR code broken" },
@@ -673,7 +675,10 @@ const QRScanner = () => {
                         const avgBlur = calculateAdaptiveBlur(blurValuesHistory.current);
 
                         if (avgBlur < SETTINGS.MIN_BLUR_THRESHOLD) {
-                            setError("Image too blurry, move to better lighting");
+                            handleError(
+                                "Image too blurry, move to better lighting",
+                                "image_too_blurry"
+                            );
                             stopCamera();
                             return;
                         }
@@ -787,7 +792,7 @@ const QRScanner = () => {
 
             const qrData = result.data;
             if (!isValidAlemeno(qrData)) {
-                setError("Not a valid Sentinel QR");
+                handleError("Not a valid Sentinel QR", "invalid_qr");
             }
 
             console.log(qrData);
@@ -905,7 +910,7 @@ const QRScanner = () => {
         } catch (err) {
             console.error("Error in handleSuccessfulScan:", err);
 
-            setError("Failed to process image, try again");
+            handleError("Failed to process image, try again", "image_processing_failed");
             // setError(
             //   err instanceof Error ? `${err.message}` : 'Failed to process image'
             // );
@@ -1023,9 +1028,9 @@ const QRScanner = () => {
             setAnalysisResults(data);
         } catch (error) {
             if (error instanceof Error) {
-                setError(`${error.message}`);
+                handleError(`${error.message}`, "scan_api_request_error");
             } else {
-                setError("An unknown error occurred");
+                handleError("An unknown error occurred", "scan_api_request_error");
             }
             setPostScanStatus({
                 stage: "Error during analysis",
@@ -1090,7 +1095,7 @@ const QRScanner = () => {
     ): HTMLCanvasElement | null => {
         try {
             if (!window.cv) {
-                setError("OpenCV not available");
+                handleError("OpenCV not available", "opencv_error");
                 return null;
             }
 
@@ -1101,7 +1106,7 @@ const QRScanner = () => {
 
             const ctx = sourceCanvas.getContext("2d");
             if (!ctx) {
-                setError("Failed to get canvas context");
+                handleError("Failed to get canvas context", "canvas_error");
                 return null;
             }
 
@@ -1138,7 +1143,7 @@ const QRScanner = () => {
             const finalSize = Math.ceil(Math.max(width, height));
 
             if (finalSize <= 0 || !Number.isFinite(finalSize) || finalSize > 4000) {
-                setError(`Invalid final size: ${finalSize}`);
+                handleError(`Invalid final size: ${finalSize}`, "perspective_correction_error");
                 return null;
             }
 
@@ -1456,7 +1461,7 @@ const QRScanner = () => {
             throw new Error("QR code detection failed after multiple attempts");
         } catch (err) {
             console.error("Error in verification process:", err);
-            setError(`Orientation correction failed, try again`);
+            handleError(`Orientation correction failed, try again`, "orientation_error");
 
             stopCamera();
             setPostScanStatus({
@@ -2072,6 +2077,23 @@ const QRScanner = () => {
     const handleDeviceChange = (deviceId: string) => {
         setSelectedDeviceId(deviceId);
         setUiSelectedDeviceId(deviceId);
+    };
+
+    const debouncedCreateEvent = debounce(createEvent, 300);
+
+    const handleError = (error: string, error_type: string) => {
+        setError(error);
+        if (sessionId && currentSubsessionId) {
+            debouncedCreateEvent({
+                session_id: sessionId,
+                subsession_id: currentSubsessionId,
+                event_type: EventType.ERROR,
+                event_details: {
+                    error_type,
+                    error_message: error,
+                },
+            });
+        }
     };
 
     return (
