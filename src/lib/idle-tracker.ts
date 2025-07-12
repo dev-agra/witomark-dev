@@ -21,11 +21,14 @@ function startInterval() {
             return;
         }
 
+        const pathname = window.location.pathname;
+        const page = pathname.includes("app") ? "scanning_page" : "landing_page";
+
         debouncedCreateEvent({
             session_id: sessionIdRef,
             subsession_id: subsessionIdRef,
             event_type: EventType.IDLE,
-            event_details: { type: "idle", index: idleCount + 1 },
+            event_details: { idle_duration: 15, page, idleCount },
         });
 
         idleCount += 1;

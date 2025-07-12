@@ -21,7 +21,7 @@ export default function Landing() {
                 event_details: {
                     action: "moved_to_scan_app",
                     button_id: "scan_button",
-                    page: ("/" + params.slug) as string,
+                    page: "landing_page",
                 },
             });
         }
