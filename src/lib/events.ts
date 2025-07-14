@@ -1,3 +1,5 @@
+import { baseURL } from "@/utils/constants";
+
 export enum EventType {
     CTA = "CTA",
     ERROR = "ERROR",
@@ -17,7 +19,7 @@ interface EventPayload {
 export async function createEvent(payload: EventPayload): Promise<void> {
     const formData = new FormData();
     formData.append("session_id", payload.session_id);
-    formData.append("subsession_id", payload.session_id);
+    formData.append("subsession_id", payload.subsession_id);
     formData.append("event_type", payload.event_type);
 
     if (payload.scan_id) {
@@ -29,10 +31,10 @@ export async function createEvent(payload: EventPayload): Promise<void> {
     }
 
     try {
-        // await fetch("/api/log-event", {
-        //     method: "POST",
-        //     body: formData,
-        // });
+        await fetch(`${baseURL}/analytics/create-event/`, {
+            method: "POST",
+            body: formData,
+        });
         console.log("Event Occured", payload);
     } catch (error) {
         console.error("Failed to log event:", error);

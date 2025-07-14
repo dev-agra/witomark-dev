@@ -6,6 +6,7 @@ import { getIpAddress } from "@/utils/ip";
 import { reverseGeocode, getUserLocation } from "@/utils/location";
 import { createSubsession } from "./subsession";
 import { createIdleLoop } from "./idle-tracker";
+import { baseURL } from "@/utils/constants";
 
 interface SessionContextType {
     sessionId: string | null;
@@ -56,8 +57,8 @@ export const SessionProvider = ({ children }: { children: React.ReactNode }) => 
             setMetadata({ userAgent, latitude, longitude, location, ipAddress });
 
             const formData = new FormData();
-            formData.append("sessionId", newSessionId);
-            formData.append("userAgent", userAgent);
+            formData.append("session_id", newSessionId);
+            formData.append("user_agent", userAgent);
             if (latitude) formData.append("latitude", latitude);
             if (longitude) formData.append("longitude", longitude);
             if (location) formData.append("location", location);
@@ -65,10 +66,10 @@ export const SessionProvider = ({ children }: { children: React.ReactNode }) => 
 
             console.log("Session Created:", newSessionId);
 
-            // await fetch("/api/init-session", {
-            //     method: "POST",
-            //     body: formData,
-            // });
+            await fetch(`${baseURL}/analytics/create-session/`, {
+                method: "POST",
+                body: formData,
+            });
 
             const newSubId = await createSubsession(newSessionId);
             setCurrentSubsessionId(newSubId);
@@ -84,10 +85,16 @@ export const SessionProvider = ({ children }: { children: React.ReactNode }) => 
         const handleEndSession = async () => {
             if (sessionId) {
                 try {
-                    // await fetch("/api/end-session", {
-                    //     method: "POST",
-                    //     body: new URLSearchParams({ sessionId }),
-                    // });
+                    fetch(`${baseURL}/analytics/end-session/`, {
+                        method: "POST",
+                        body: new URLSearchParams({ session_id: sessionId || "" }),
+                    });
+                    if (currentSubsessionId) {
+                        fetch(`${baseURL}/analytics/end-subsession/`, {
+                            method: "POST",
+                            body: new URLSearchParams({ subsession_id: currentSubsessionId }),
+                        });
+                    }
                     console.log("Session ended:", sessionId);
                 } catch (err) {
                     console.error("Failed to end session:", err);
@@ -97,8 +104,12 @@ export const SessionProvider = ({ children }: { children: React.ReactNode }) => 
 
         const handleBeforeUnload = () => {
             navigator.sendBeacon(
-                "/api/end-session",
-                new URLSearchParams({ sessionId: sessionId || "" })
+                `${baseURL}/analytics/end-session/`,
+                new URLSearchParams({ session_id: sessionId || "" })
+            );
+            navigator.sendBeacon(
+                `${baseURL}/analytics/end-subsession/`,
+                new URLSearchParams({ subsession_id: currentSubsessionId! })
             );
         };
 

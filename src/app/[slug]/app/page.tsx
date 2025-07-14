@@ -22,6 +22,7 @@ import { debounce } from "@/utils/debounce";
 import { createEvent, EventType } from "@/lib/events";
 import { resetIdleLoopTimer, updateSubsessionId } from "@/lib/idle-tracker";
 import { createSubsession } from "@/lib/subsession";
+import { baseURL } from "@/utils/constants";
 //import UAInspector from "./components/UAInspector";
 
 declare global {
@@ -149,6 +150,7 @@ const QRScanner = () => {
     const params = useParams();
     const router = useRouter();
     const { sessionId, currentSubsessionId, setCurrentSubsessionId } = useSession();
+    const debouncedCreateEvent = debounce(createEvent, 300);
 
     //----setting up----
 
@@ -404,6 +406,13 @@ const QRScanner = () => {
     const startNewScan = async () => {
         setShowScanAgain(false);
         resetState();
+        resetIdleLoopTimer();
+        if (currentSubsessionId) {
+            await fetch(`${baseURL}/analytics/end-subsession/`, {
+                method: "POST",
+                body: new URLSearchParams({ subsession_id: currentSubsessionId }),
+            });
+        }
         if (sessionId) {
             const newSessionID = await createSubsession(sessionId);
             setCurrentSubsessionId(newSessionID);
@@ -1017,7 +1026,16 @@ const QRScanner = () => {
 
             formData.append("blur_values_history", JSON.stringify(blurValuesHistory.current));
 
-            const response = await fetch("https://staging-api.witomark.com/api/scan_requests/", {
+            debouncedCreateEvent({
+                session_id: sessionId!,
+                subsession_id: currentSubsessionId!,
+                event_type: EventType.REQUEST,
+                event_details: {
+                    fingerprint_id: scanId,
+                },
+            });
+
+            const response = await fetch(`${baseURL}/scan_requests/`, {
                 method: "POST",
                 body: formData,
             });
@@ -1035,6 +1053,16 @@ const QRScanner = () => {
             const data = await response.json();
             console.log("Response", data);
             setAnalysisResults(data);
+
+            debouncedCreateEvent({
+                session_id: sessionId!,
+                subsession_id: currentSubsessionId!,
+                event_type: EventType.RESULT,
+                event_details: {
+                    authentication_result: 1,
+                    processing_successful: true,
+                },
+            });
         } catch (error) {
             if (error instanceof Error) {
                 handleError(`${error.message}`, "scan_api_request_error");
@@ -2088,8 +2116,6 @@ const QRScanner = () => {
         setSelectedDeviceId(deviceId);
         setUiSelectedDeviceId(deviceId);
     };
-
-    const debouncedCreateEvent = debounce(createEvent, 300);
 
     const handleError = (error: string, error_type: string) => {
         setError(error);

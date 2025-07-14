@@ -28,7 +28,7 @@ function startInterval() {
             session_id: sessionIdRef,
             subsession_id: subsessionIdRef,
             event_type: EventType.IDLE,
-            event_details: { idle_duration: 15, page, idleCount },
+            event_details: { idle_duration: 15, page, idle_count: idleCount },
         });
 
         idleCount += 1;

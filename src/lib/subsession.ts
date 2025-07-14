@@ -1,17 +1,18 @@
 import cuid from "cuid";
+import { baseURL } from "@/utils/constants";
 
 export async function createSubsession(sessionId: string): Promise<string> {
     const subsessionId = cuid();
 
     const formData = new FormData();
-    formData.append("sessionId", sessionId);
-    formData.append("subsessionId", subsessionId);
+    formData.append("session_id", sessionId);
+    formData.append("subsession_id", subsessionId);
 
     try {
-        // await fetch("/api/init-subsesson", {
-        //     method: "POST",
-        //     body: formData,
-        // });
+        await fetch(`${baseURL}/analytics/start-subsession/`, {
+            method: "POST",
+            body: formData,
+        });
 
         console.log("Subsession Created:", subsessionId);
     } catch (err) {
