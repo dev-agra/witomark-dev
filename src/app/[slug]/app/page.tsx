@@ -408,7 +408,7 @@ const QRScanner = () => {
         resetState();
         resetIdleLoopTimer();
         if (currentSubsessionId) {
-            fetch(`${baseURL}/analytics/end-subsession/`, {
+            await fetch(`${baseURL}/analytics/end-subsession/`, {
                 method: "POST",
                 body: new URLSearchParams({ subsession_id: currentSubsessionId }),
             });
