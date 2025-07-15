@@ -19,7 +19,7 @@ import { useParams } from "next/navigation";
 import { useSession } from "@/lib/session-context";
 import { useRouter } from "next/navigation";
 import { debounce } from "@/utils/debounce";
-import { createEvent, EventType } from "@/lib/events";
+import { EventType } from "@/lib/events";
 import { resetIdleLoopTimer, updateSubsessionId } from "@/lib/idle-tracker";
 import { createSubsession } from "@/lib/subsession";
 import { baseURL } from "@/utils/constants";
@@ -149,7 +149,7 @@ const QRScanner = () => {
 
     const params = useParams();
     const router = useRouter();
-    const { sessionId, currentSubsessionId, setCurrentSubsessionId } = useSession();
+    const { sessionId, currentSubsessionId, createEvent, setCurrentSubsessionId } = useSession();
     const debouncedCreateEvent = debounce(createEvent, 300);
 
     //----setting up----
@@ -407,18 +407,6 @@ const QRScanner = () => {
         try {
             setShowScanAgain(false);
             resetState();
-            resetIdleLoopTimer();
-            if (currentSubsessionId) {
-                await fetch(`${baseURL}/analytics/end-subsession/`, {
-                    method: "POST",
-                    body: new URLSearchParams({ subsession_id: currentSubsessionId }),
-                });
-            }
-            if (sessionId) {
-                const newSubsessionID = await createSubsession(sessionId);
-                setCurrentSubsessionId(newSubsessionID);
-                updateSubsessionId(newSubsessionID);
-            }
 
             requestAnimationFrame(() => {
                 if (videoRef.current) {
@@ -431,6 +419,26 @@ const QRScanner = () => {
         } catch (error) {
             handleError("ErrorOccured", "processing_error");
         }
+    };
+
+    const restartSubsession = async () => {
+        resetIdleLoopTimer();
+        if (currentSubsessionId) {
+            await fetch(`${baseURL}/analytics/end-subsession/`, {
+                method: "POST",
+                body: new URLSearchParams({ subsession_id: currentSubsessionId }),
+            });
+        }
+        if (sessionId) {
+            const newSubsessionID = await createSubsession(sessionId);
+            setCurrentSubsessionId(newSubsessionID);
+            updateSubsessionId(newSubsessionID);
+        }
+    };
+
+    const handleScanAgain = async () => {
+        await restartSubsession();
+        await startNewScan();
     };
 
     const cleanup = async () => {
@@ -1031,8 +1039,6 @@ const QRScanner = () => {
             formData.append("blur_values_history", JSON.stringify(blurValuesHistory.current));
 
             debouncedCreateEvent({
-                session_id: sessionId!,
-                subsession_id: currentSubsessionId!,
                 event_type: EventType.REQUEST,
                 event_details: {
                     fingerprint_id: scanId,
@@ -1059,8 +1065,6 @@ const QRScanner = () => {
             setAnalysisResults(data);
 
             debouncedCreateEvent({
-                session_id: sessionId!,
-                subsession_id: currentSubsessionId!,
                 event_type: EventType.RESULT,
                 event_details: {
                     authentication_result: data.authentication_result,
@@ -2125,8 +2129,6 @@ const QRScanner = () => {
         setError(error);
         if (sessionId && currentSubsessionId) {
             debouncedCreateEvent({
-                session_id: sessionId,
-                subsession_id: currentSubsessionId,
                 event_type: EventType.ERROR,
                 event_details: {
                     error_type,
@@ -2289,7 +2291,7 @@ const QRScanner = () => {
                         {showScanAgain && !postScanStatus.isProcessing && (
                             <>
                                 <button
-                                    onClick={startNewScan}
+                                    onClick={handleScanAgain}
                                     className="mt-4 px-[3rem] mx-auto py-[1rem] flex justify-center items-center gap-2 text-[1rem] bg-[#4553ED] text-white rounded-full hover:bg-[#3644DE] transition-colors"
                                 >
                                     Scan Again

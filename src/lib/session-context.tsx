@@ -12,6 +12,7 @@ interface SessionContextType {
     sessionId: string | null;
     currentSubsessionId: string | null;
     setCurrentSubsessionId: (id: string) => void;
+    createEvent: (payload: EventPayload) => void;
     metadata: {
         userAgent: string;
         latitude: string | null;
@@ -21,10 +22,25 @@ interface SessionContextType {
     } | null;
 }
 
+export enum EventType {
+    CTA = "CTA",
+    ERROR = "ERROR",
+    IDLE = "IDLE",
+    REQUEST = "REQUEST",
+    RESULT = "RESULT",
+}
+
+interface EventPayload {
+    event_type: EventType;
+    scan_id?: string;
+    event_details?: Record<string, any>;
+}
+
 const SessionContext = createContext<SessionContextType>({
     sessionId: null,
     currentSubsessionId: null,
     setCurrentSubsessionId: () => {},
+    createEvent: () => {},
     metadata: null,
 });
 
@@ -40,6 +56,35 @@ export const SessionProvider = ({ children }: { children: React.ReactNode }) => 
         currentSubsessionIdRef.current = id;
         setCurrentSubsessionIdState(id);
     };
+
+    async function createEvent(payload: EventPayload): Promise<void> {
+        const formData = new FormData();
+        if (sessionId) {
+            formData.append("session_id", sessionId);
+        }
+        if (currentSubsessionIdRef.current) {
+            formData.append("subsession_id", currentSubsessionIdRef.current);
+        }
+        formData.append("event_type", payload.event_type);
+
+        if (payload.scan_id) {
+            formData.append("scan_id", payload.scan_id);
+        }
+
+        if (payload.event_details) {
+            formData.append("event_details", JSON.stringify(payload.event_details));
+        }
+
+        try {
+            await fetch(`${baseURL}/analytics/create-event/`, {
+                method: "POST",
+                body: formData,
+            });
+            console.log("Event Occured", payload);
+        } catch (error) {
+            console.error("Failed to log event:", error);
+        }
+    }
 
     useEffect(() => {
         const startSession = async () => {
@@ -146,6 +191,7 @@ export const SessionProvider = ({ children }: { children: React.ReactNode }) => 
                 sessionId,
                 currentSubsessionId,
                 setCurrentSubsessionId,
+                createEvent,
                 metadata,
             }}
         >
