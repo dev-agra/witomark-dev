@@ -30,10 +30,16 @@ const SessionContext = createContext<SessionContextType>({
 
 export const SessionProvider = ({ children }: { children: React.ReactNode }) => {
     const [sessionId, setSessionId] = useState<string | null>(null);
+    const [currentSubsessionId, setCurrentSubsessionIdState] = useState<string | null>(null);
     const [metadata, setMetadata] = useState<SessionContextType["metadata"]>(null);
-    const [currentSubsessionId, setCurrentSubsessionId] = useState<string | null>(null);
 
+    const currentSubsessionIdRef = useRef<string | null>(null);
     const sessionStarted = useRef(false);
+
+    const setCurrentSubsessionId = (id: string) => {
+        currentSubsessionIdRef.current = id;
+        setCurrentSubsessionIdState(id);
+    };
 
     useEffect(() => {
         const startSession = async () => {
@@ -75,8 +81,8 @@ export const SessionProvider = ({ children }: { children: React.ReactNode }) => 
             setCurrentSubsessionId(newSubId);
             createIdleLoop(newSessionId, newSubId);
         };
-        if (sessionStarted.current) return;
 
+        if (sessionStarted.current) return;
         sessionStarted.current = true;
         startSession();
     }, []);
@@ -87,12 +93,14 @@ export const SessionProvider = ({ children }: { children: React.ReactNode }) => 
                 try {
                     fetch(`${baseURL}/analytics/end-session/`, {
                         method: "POST",
-                        body: new URLSearchParams({ session_id: sessionId || "" }),
+                        body: new URLSearchParams({ session_id: sessionId }),
                     });
-                    if (currentSubsessionId) {
+                    if (currentSubsessionIdRef.current) {
                         fetch(`${baseURL}/analytics/end-subsession/`, {
                             method: "POST",
-                            body: new URLSearchParams({ subsession_id: currentSubsessionId }),
+                            body: new URLSearchParams({
+                                subsession_id: currentSubsessionIdRef.current,
+                            }),
                         });
                     }
                     console.log("Session ended:", sessionId);
@@ -103,14 +111,18 @@ export const SessionProvider = ({ children }: { children: React.ReactNode }) => 
         };
 
         const handleBeforeUnload = () => {
-            navigator.sendBeacon(
-                `${baseURL}/analytics/end-session/`,
-                new URLSearchParams({ session_id: sessionId || "" })
-            );
-            navigator.sendBeacon(
-                `${baseURL}/analytics/end-subsession/`,
-                new URLSearchParams({ subsession_id: currentSubsessionId! })
-            );
+            if (sessionId) {
+                navigator.sendBeacon(
+                    `${baseURL}/analytics/end-session/`,
+                    new URLSearchParams({ session_id: sessionId })
+                );
+            }
+            if (currentSubsessionIdRef.current) {
+                navigator.sendBeacon(
+                    `${baseURL}/analytics/end-subsession/`,
+                    new URLSearchParams({ subsession_id: currentSubsessionIdRef.current })
+                );
+            }
         };
 
         const handleVisibilityChange = () => {
@@ -130,7 +142,12 @@ export const SessionProvider = ({ children }: { children: React.ReactNode }) => 
 
     return (
         <SessionContext.Provider
-            value={{ sessionId, currentSubsessionId, setCurrentSubsessionId, metadata }}
+            value={{
+                sessionId,
+                currentSubsessionId,
+                setCurrentSubsessionId,
+                metadata,
+            }}
         >
             {children}
         </SessionContext.Provider>
