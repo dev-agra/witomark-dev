@@ -1059,8 +1059,8 @@ const QRScanner = () => {
                 subsession_id: currentSubsessionId!,
                 event_type: EventType.RESULT,
                 event_details: {
-                    authentication_result: 1,
-                    processing_successful: true,
+                    authentication_result: data.authentication_result,
+                    processing_successful: data.authentication_result === 1 ? true : false,
                 },
             });
         } catch (error) {
