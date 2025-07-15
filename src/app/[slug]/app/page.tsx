@@ -429,7 +429,7 @@ const QRScanner = () => {
                 }
             });
         } catch (error) {
-            handleError("ErrorOccured" + error, "processing_error");
+            handleError("ErrorOccured", "processing_error");
         }
     };
 
