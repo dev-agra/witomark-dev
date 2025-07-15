@@ -404,29 +404,33 @@ const QRScanner = () => {
     };
 
     const startNewScan = async () => {
-        setShowScanAgain(false);
-        resetState();
-        resetIdleLoopTimer();
-        if (currentSubsessionId) {
-            await fetch(`${baseURL}/analytics/end-subsession/`, {
-                method: "POST",
-                body: new URLSearchParams({ subsession_id: currentSubsessionId }),
-            });
-        }
-        if (sessionId) {
-            const newSessionID = await createSubsession(sessionId);
-            setCurrentSubsessionId(newSessionID);
-            updateSubsessionId(newSessionID);
-        }
-
-        requestAnimationFrame(() => {
-            if (videoRef.current) {
-                setupCamera(); // async
-            } else {
-                // Retry in next frame
-                setTimeout(startNewScan, 100);
+        try {
+            setShowScanAgain(false);
+            resetState();
+            resetIdleLoopTimer();
+            if (currentSubsessionId) {
+                await fetch(`${baseURL}/analytics/end-subsession/`, {
+                    method: "POST",
+                    body: new URLSearchParams({ subsession_id: currentSubsessionId }),
+                });
             }
-        });
+            if (sessionId) {
+                const newSubsessionID = await createSubsession(sessionId);
+                setCurrentSubsessionId(newSubsessionID);
+                updateSubsessionId(newSubsessionID);
+            }
+
+            requestAnimationFrame(() => {
+                if (videoRef.current) {
+                    setupCamera(); // async
+                } else {
+                    // Retry in next frame
+                    setTimeout(startNewScan, 100);
+                }
+            });
+        } catch (error) {
+            handleError("ErrorOccured" + error, "processing_error");
+        }
     };
 
     const cleanup = async () => {
