@@ -1,7 +1,6 @@
 "use client";
 
 import { useParams } from "next/navigation";
-import Image from "next/image";
 import { useEffect } from "react";
 import ActiveQRLandingPage from "@/components/ActiveQRLandingPage";
 
@@ -19,14 +18,13 @@ export default function Landing() {
     });
 
     return (
-        <div
-            className={`absolute inset-0 bg-white overflow-hidden 
-                }`}
-        >
-            <div className="w-full flex items-center justify-center p-4">
-                <Image src="/witomark-logo.png" alt="sentinel-logo" width={160} height={160} />
-            </div>
-            <ActiveQRLandingPage slug={params.slug as string} status="Compromised" />
+        <div className="bg-gray-100 h-screen">
+            <ActiveQRLandingPage
+                slug={params.slug as string}
+                status="Active"
+                productName=""
+                productDetails=""
+            />
         </div>
     );
 }
