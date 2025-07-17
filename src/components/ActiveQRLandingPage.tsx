@@ -50,7 +50,7 @@ const ActiveQRLandingPage: React.FC<Props> = ({
 
                 {/* Left side - Image */}
                 <div className="w-full md:w-1/2 flex flex-col items-center justify-center">
-                    <div className="w-full max-h-[350px]">
+                    <div className="w-full">
                         {productName && (
                             <div
                                 className={`text-black bg-white p-4 px-6 border-t-2 border-t-gray-300 ${
@@ -58,21 +58,9 @@ const ActiveQRLandingPage: React.FC<Props> = ({
                                 }`}
                             >
                                 <h1 className="text-xl font-bold mb-1 line-clamp-1">
-                                    Test Product
+                                    {productName}
                                 </h1>
-                                {productDetails && (
-                                    <p className="line-clamp-3">
-                                        This saklfhaklhdkljhs ashdkshd kailskhfdjklasds sklhfah
-                                        sihdajsh shdfjsh shdhas shdjsh sdhjakshd hsdhsjdh hsdhajk
-                                        hsdjhsj shdjs hs h sjdhs sdh shdjhs shdj This
-                                        saklfhaklhdkljhs ashdkshd kailskhfdjklasds sklhfah sihdajsh
-                                        shdfjsh shdhas shdjsh sdhjakshd hsdhsjdh hsdhajk hsdjhsj
-                                        shdjs hs h sjdhs sdh shdjhs shdj This saklfhaklhdkljhs
-                                        ashdkshd kailskhfdjklasds sklhfah sihdajsh shdfjsh shdhas
-                                        shdjsh sdhjakshd hsdhsjdh hsdhajk hsdjhsj shdjs hs h sjdhs
-                                        sdh shdjhs shdj{" "}
-                                    </p>
-                                )}
+                                {productDetails && <p className="line-clamp-3">{productDetails}</p>}
                             </div>
                         )}
                         {productName ? (
@@ -81,7 +69,7 @@ const ActiveQRLandingPage: React.FC<Props> = ({
                                     <img
                                         src={productImage}
                                         alt="hero-image"
-                                        className="object-cover w-full h-auto md:h-screen "
+                                        className="object-cover w-full h-auto md:h-screen max-h-[205px]"
                                     />
                                 </div>
                             ) : null
@@ -90,25 +78,24 @@ const ActiveQRLandingPage: React.FC<Props> = ({
                                 <img
                                     src={"/witomark-image.jpg"}
                                     alt="hero-image"
-                                    className="object-cover w-full h-auto md:h-screen h-300"
+                                    className="object-cover w-full h-auto md:h-screen max-h-[340px]"
                                 />
                             </div>
                         )}
                     </div>
                 </div>
-
+                {status === "Compromised" && (
+                    <div className="bg-[#ad494b] text-white w-full p-4 py-2">
+                        <p>
+                            <b>Warning!</b> This QR was compromised, be extra <br />
+                            cautious. The product could be fake even if <br />
+                            verification shows it as genuine
+                        </p>
+                    </div>
+                )}
                 {/* Right side - Content */}
                 <div className="w-full md:w-1/2 flex flex-col items-center md:items-start justify-center">
-                    {status === "Compromised" && (
-                        <div className="bg-red-600 text-white w-full p-2">
-                            <p>
-                                <b>Warning!</b> This QR was compromised, be extra <br />
-                                cautious. The product could be fake even if <br />
-                                verification shows it as genuine
-                            </p>
-                        </div>
-                    )}
-                    <div className={`flex gap-4 ${status === "Active" ? "mt-15" : "mt-8"}`}>
+                    <div className={`flex gap-4 mt-8`}>
                         <Image src="/witomark-qr.jpg" alt="QR" width={70} height={60} />
 
                         <p className="text-[#3D3D3D] text-left md:text-left">
