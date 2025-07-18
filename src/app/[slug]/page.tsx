@@ -24,7 +24,7 @@ export default function Landing() {
             const data = await response.json();
             setProduct({
                 productName: data.product_name,
-                productDetails: data.product_details.details,
+                productDetails: data.product_details?.details,
                 status: data.status,
                 productImage: data.product_image_url,
             });

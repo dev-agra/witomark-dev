@@ -1,6 +1,6 @@
 "use client";
 
-import { createEvent, EventType } from "@/lib/events";
+import { EventType } from "@/lib/events";
 import { useSession } from "@/lib/session-context";
 import { debounce } from "@/utils/debounce";
 import { useEffect, useState } from "react";
@@ -11,7 +11,7 @@ const PermissionStatus = () => {
     const [cameraStatus, setCameraStatus] = useState<PermissionState>("prompt");
     const [locationStatus, setLocationStatus] = useState<PermissionState>("prompt");
 
-    const { sessionId, currentSubsessionId } = useSession();
+    const { sessionId, currentSubsessionId, createEvent } = useSession();
     const debouncedCreateEvent = debounce(createEvent, 300);
 
     useEffect(() => {
@@ -57,8 +57,6 @@ const PermissionStatus = () => {
     const handleError = (error: string, error_type: string) => {
         if (sessionId && currentSubsessionId) {
             debouncedCreateEvent({
-                session_id: sessionId,
-                subsession_id: currentSubsessionId,
                 event_type: EventType.ERROR,
                 event_details: {
                     error_type,
