@@ -25,7 +25,7 @@ const InActiveQRLandingPage: React.FC<Props> = ({ status }) => {
                         <h1 className="text-xl font-bold mb-2">QR Expired</h1>
                         <p className="text-md">
                             The QR code you scanned is no longer valid and <br />
-                            cannot be processed. QR codes mayh expire for <br />
+                            cannot be processed. QR codes may expire for <br />
                             security reasons or when the linked
                         </p>
                     </div>
