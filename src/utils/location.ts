@@ -37,6 +37,7 @@ export async function reverseGeocode(lat: number, lon: number): Promise<string |
             `https://nominatim.openstreetmap.org/reverse?lat=${lat}&lon=${lon}&format=json`
         );
         const data = await res.json();
+        // console.log(data.display_name);
         return data?.display_name ?? null;
     } catch (err) {
         console.warn("Error reverse geocoding:", err);

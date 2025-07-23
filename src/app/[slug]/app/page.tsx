@@ -13,7 +13,7 @@ import { BrowserQRCodeReader } from "@zxing/browser";
 import LongPressButton from "../../../components/LongPressButton";
 import ZoomSlider from "../../../components/ZoomSlider";
 
-import { getUserLocation, Coordinates } from "../../../utils/location";
+import { getUserLocation, Coordinates, reverseGeocode } from "../../../utils/location";
 import PermissionStatus from "../../../components/PermissionStatus";
 import { useParams } from "next/navigation";
 import { useSession } from "@/lib/session-context";
@@ -514,6 +514,20 @@ const QRScanner = () => {
         if (location) {
             locationRef.current = location;
             //console.log("User location:", location);
+            const locationString = await reverseGeocode(location.latitude, location.longitude);
+            const formData = new FormData();
+
+            formData.append("latitude", location.latitude.toString());
+            formData.append("longitude", location.longitude.toString());
+            if (locationString) {
+                formData.append("location_string", locationString);
+            }
+            fetch(`${baseURL}/analytics/session/${sessionId}/location/`, {
+                method: "PATCH",
+                body: formData,
+            }).catch((err) => {
+                console.error("Background PATCH error:", err);
+            });
         }
     };
 

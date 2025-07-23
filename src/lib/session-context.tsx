@@ -3,7 +3,6 @@
 import React, { createContext, useContext, useEffect, useRef, useState } from "react";
 import cuid from "cuid";
 import { getIpAddress } from "@/utils/ip";
-import { reverseGeocode, getUserLocation } from "@/utils/location";
 import { createSubsession } from "./subsession";
 import { createIdleLoop } from "./idle-tracker";
 import { baseURL } from "@/utils/constants";
@@ -15,9 +14,9 @@ interface SessionContextType {
     createEvent: (payload: EventPayload) => void;
     metadata: {
         userAgent: string;
-        latitude: string | null;
-        longitude: string | null;
-        location: string | null;
+        latitude?: string | null;
+        longitude?: string | null;
+        location?: string | null;
         ipAddress: string | null;
     } | null;
 }
@@ -92,27 +91,14 @@ export const SessionProvider = ({ children }: { children: React.ReactNode }) => 
             setSessionId(newSessionId);
 
             const userAgent = navigator.userAgent;
-            let latitude: string | null = null;
-            let longitude: string | null = null;
-            let location: string | null = null;
             let ipAddress: string | null = null;
 
-            const coords = await getUserLocation();
-            if (coords) {
-                latitude = coords.latitude.toString();
-                longitude = coords.longitude.toString();
-                location = await reverseGeocode(coords.latitude, coords.longitude);
-            }
-
             ipAddress = await getIpAddress();
-            setMetadata({ userAgent, latitude, longitude, location, ipAddress });
+            setMetadata({ userAgent, ipAddress });
 
             const formData = new FormData();
             formData.append("session_id", newSessionId);
             formData.append("user_agent", userAgent);
-            if (latitude) formData.append("latitude", latitude);
-            if (longitude) formData.append("longitude", longitude);
-            if (location) formData.append("location", location);
             if (ipAddress) formData.append("ipAddress", ipAddress);
 
             console.log("Session Created:", newSessionId);
