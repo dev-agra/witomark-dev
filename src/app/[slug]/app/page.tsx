@@ -2171,7 +2171,7 @@ const QRScanner = () => {
                             <h1 className="text-2xl font-bold text-gray-800">Scan and verify</h1>
                             <p
                                 className="text-[1rem] text-gray-600 mt-1"
-                                onDoubleClick={() => setShowHiddenFeatures((prev) => !prev)}
+                                // onDoubleClick={() => setShowHiddenFeatures((prev) => !prev)}
                             >
                                 Fit the Sentinel QR Fingerprint in the <br /> square guide and keep
                                 it in focus

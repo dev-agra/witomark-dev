@@ -4,6 +4,7 @@ import { useParams } from "next/navigation";
 import { useEffect, useState } from "react";
 import ActiveQRLandingPage from "@/components/ActiveQRLandingPage";
 import InActiveQRLandingPage from "@/components/InActiveQRLandingPage";
+import { baseURL } from "@/utils/constants";
 
 interface Product {
     productName?: string;
@@ -18,9 +19,7 @@ export default function Landing() {
 
     useEffect(() => {
         (async () => {
-            const response = await fetch(
-                `https://staging-api.witomark.com/api/verify-fingerprint/${params.slug}/`
-            );
+            const response = await fetch(`${baseURL}/verify-fingerprint/${params.slug}/`);
             const data = await response.json();
             setProduct({
                 productName: data.product_name,
