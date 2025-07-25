@@ -207,7 +207,7 @@ const QRScanner = () => {
             setupCamera();
             setTimeout(() => {
                 initLocation();
-            }, 50);
+            }, 100);
 
             // Initialize canvas contexts
             if (canvasRef.current) {

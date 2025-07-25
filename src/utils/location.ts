@@ -24,7 +24,7 @@ export const getUserLocation = (): Promise<Coordinates | null> => {
             },
             {
                 enableHighAccuracy: true,
-                timeout: 10000,
+                timeout: 100000,
                 maximumAge: 0,
             }
         );
