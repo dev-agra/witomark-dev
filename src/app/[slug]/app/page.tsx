@@ -201,26 +201,26 @@ const QRScanner = () => {
     }, []);
 
     useEffect(() => {
-        if (showScanner) {
-            // Initialize everything else when scanner is shown
-            openCVInit();
-            setupCamera();
-            setTimeout(() => {
+        (async () => {
+            if (showScanner) {
+                // Initialize everything else when scanner is shown
+                openCVInit();
+                await setupCamera();
                 initLocation();
-            }, 100);
 
-            // Initialize canvas contexts
-            if (canvasRef.current) {
-                canvasContext.current = canvasRef.current.getContext("2d");
-            }
+                // Initialize canvas contexts
+                if (canvasRef.current) {
+                    canvasContext.current = canvasRef.current.getContext("2d");
+                }
 
-            if (overlayCanvasRef.current) {
-                overlayContextRef.current = overlayCanvasRef.current.getContext("2d");
+                if (overlayCanvasRef.current) {
+                    overlayContextRef.current = overlayCanvasRef.current.getContext("2d");
+                }
+            } else {
+                // Clean up resources when scanner is hidden
+                cleanup();
             }
-        } else {
-            // Clean up resources when scanner is hidden
-            cleanup();
-        }
+        })();
     }, [showScanner]);
 
     //capture frame
