@@ -2232,19 +2232,21 @@ const QRScanner = () => {
                                         productImage={product.productImage}
                                         setShowScanner={handleScanClick}
                                     />
-                                    <button
-                                        onClick={handleScanClick}
-                                        className="mt-6 w-60 h-12 flex justify-center items-center gap-2 text-sm bg-[#02bc5f] 
+                                    <div className="w-full flex justify-center items-center">
+                                        <button
+                                            onClick={handleScanClick}
+                                            className="mt-6 w-60 h-12 flex justify-center items-center gap-2 text-sm bg-[#02bc5f] 
                                         text-white rounded-full hover:bg-green-600 transition-colors"
-                                    >
-                                        <img
-                                            src="/camera.png"
-                                            alt="camera"
-                                            width="23"
-                                            height="23"
-                                        />
-                                        Scan QR Fingerprint
-                                    </button>
+                                        >
+                                            <img
+                                                src="/camera.png"
+                                                alt="camera"
+                                                width="23"
+                                                height="23"
+                                            />
+                                            Scan QR Fingerprint
+                                        </button>
+                                    </div>
                                 </div>
                             ) : (
                                 <InActiveQRLandingPage status={product.status} />

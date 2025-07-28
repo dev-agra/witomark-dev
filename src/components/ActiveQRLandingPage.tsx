@@ -101,13 +101,12 @@ const ActiveQRLandingPage: React.FC<Props> = ({
                     </div>
                 )}
                 {/* Right side - Content */}
-                <div className="w-full md:w-1/2 flex flex-col items-center md:items-start justify-center">
-                    <div className={`flex gap-4 mt-8`}>
+                <div className="w-full flex flex-col">
+                    <div className={`flex gap-4 mt-8 px-6`}>
                         <Image src="/placeholder-fingerprint.png" alt="QR" width={70} height={60} />
 
                         <p className="text-[#3D3D3D] text-left md:text-left">
-                            Scan the QR Fingerprint and <br className="md:hidden" /> verify whether
-                            the product is <br className="md:hidden" /> genuine or not
+                            Scan the QR Fingerprint and verify whether the product is genuine or not
                         </p>
                     </div>
                     {/* <Link
