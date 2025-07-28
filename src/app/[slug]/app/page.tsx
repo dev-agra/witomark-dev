@@ -23,12 +23,21 @@ import { EventType } from "@/lib/events";
 import { resetIdleLoopTimer, updateSubsessionId } from "@/lib/idle-tracker";
 import { createSubsession } from "@/lib/subsession";
 import { baseURL } from "@/utils/constants";
+import ActiveQRLandingPage from "@/components/ActiveQRLandingPage";
+import InActiveQRLandingPage from "@/components/InActiveQRLandingPage";
 //import UAInspector from "./components/UAInspector";
 
 declare global {
     interface Window {
         cv: any;
     }
+}
+
+interface Product {
+    productName?: string;
+    productDetails?: string;
+    productImage?: string;
+    status: string;
 }
 
 interface ScanHistoryEntry {
@@ -93,6 +102,7 @@ const QRScanner = () => {
     const [dimen, setDimen] = useState<CameraDimensions | string | null>(null);
     const [showHiddenFeatures, setShowHiddenFeatures] = useState(false);
     const [showScanner, setShowScanner] = useState(true);
+    const [product, setProduct] = useState<Product | null>(null);
 
     const [zoomLevel, setZoomLevel] = useState(() => {
         return SETTINGS.INITIAL_ZOOM_LEVEL;
@@ -181,6 +191,20 @@ const QRScanner = () => {
             document.body.removeChild(script);
         };
     };
+
+    useEffect(() => {
+        (async () => {
+            const response = await fetch(`${baseURL}/verify-fingerprint/${params.slug}/`);
+            const data = await response.json();
+            setProduct({
+                productName: data.product_name,
+                productDetails: data.product_details?.details,
+                status: data.status,
+                productImage: data.product_image_url,
+            });
+            console.log(data);
+        })();
+    }, []);
 
     //qr-scanner engine
     useEffect(() => {
@@ -2174,6 +2198,31 @@ const QRScanner = () => {
 
     return (
         <div className="relative w-full min-h-screen overflow-hidden bg-white">
+            {/* Homepage (visible when showScanner is false) */}
+            <div
+                className={`absolute inset-0 bg-white overflow-hidden ${
+                    showScanner ? "hidden" : "block"
+                }`}
+            >
+                <div className="bg-gray-100 h-screen">
+                    {product && (
+                        <div>
+                            {product.status === "Active" || product.status === "Compromised" ? (
+                                <ActiveQRLandingPage
+                                    slug={params.slug as string}
+                                    status={product.status}
+                                    productName={product.productName}
+                                    productDetails={product.productDetails}
+                                    productImage={product.productImage}
+                                    setShowScanner={setShowScanner}
+                                />
+                            ) : (
+                                <InActiveQRLandingPage status={product.status} />
+                            )}
+                        </div>
+                    )}
+                </div>
+            </div>
             {/* Scanner App (visible when showScanner is true) */}
             <div className={`absolute inset-0 overflow-auto ${showScanner ? "block" : "hidden"}`}>
                 <div className="min-h-screen bg-gray-50">

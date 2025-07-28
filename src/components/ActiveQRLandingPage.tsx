@@ -11,6 +11,7 @@ interface Props {
     productImage?: string;
     productName?: string;
     productDetails?: string;
+    setShowScanner: React.Dispatch<React.SetStateAction<boolean>>;
 }
 
 const ActiveQRLandingPage: React.FC<Props> = ({
@@ -19,12 +20,14 @@ const ActiveQRLandingPage: React.FC<Props> = ({
     productImage,
     productDetails,
     productName,
+    setShowScanner,
 }) => {
     const { sessionId, currentSubsessionId } = useSession();
     const debouncedCreateEvent = debounce(createEvent, 300);
 
     const handleClick = async () => {
         if (sessionId && currentSubsessionId) {
+            setShowScanner(true);
             resetIdleLoopTimer();
             debouncedCreateEvent({
                 session_id: sessionId,
@@ -104,7 +107,7 @@ const ActiveQRLandingPage: React.FC<Props> = ({
                         </p>
                     </div>
                     <Link
-                        href={`/${slug}/app`}
+                        href={``}
                         onClick={handleClick}
                         className="mt-6 w-60 h-12 flex justify-center items-center gap-2 text-sm bg-[#7cb370] 
                         text-white rounded-full hover:bg-[#7ca370] transition-colors"

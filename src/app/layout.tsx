@@ -27,10 +27,10 @@ export default function RootLayout({
     return (
         <html lang="en">
             <body className={`${geistSans.variable} ${geistMono.variable} antialiased`}>
-                <DeviceAndBrowserGate>
+                {/* <DeviceAndBrowserGate>
                     <SessionProvider>{children}</SessionProvider>
-                </DeviceAndBrowserGate>
-                {/* <SessionProvider>{children}</SessionProvider> */}
+                </DeviceAndBrowserGate> */}
+                <SessionProvider>{children}</SessionProvider>
             </body>
         </html>
     );
