@@ -69,19 +69,23 @@ const ActiveQRLandingPage: React.FC<Props> = ({
                         {productName ? (
                             productImage ? (
                                 <div>
-                                    <img
+                                    <Image
                                         src={productImage}
                                         alt="hero-image"
-                                        className="object-cover w-full h-auto md:h-screen max-h-[205px]"
+                                        className="object-cover w-full md:h-screen h-[205px]"
+                                        width={300}
+                                        height={300}
                                     />
                                 </div>
                             ) : null
                         ) : (
                             <div>
-                                <img
+                                <Image
                                     src={"/witomark-image.jpg"}
                                     alt="hero-image"
                                     className="object-cover w-full h-auto md:h-screen max-h-[340px]"
+                                    width={300}
+                                    height={300}
                                 />
                             </div>
                         )}
@@ -99,7 +103,7 @@ const ActiveQRLandingPage: React.FC<Props> = ({
                 {/* Right side - Content */}
                 <div className="w-full md:w-1/2 flex flex-col items-center md:items-start justify-center">
                     <div className={`flex gap-4 mt-8`}>
-                        <Image src="/witomark-qr.jpg" alt="QR" width={70} height={60} />
+                        <Image src="/placeholder-fingerprint.png" alt="QR" width={70} height={60} />
 
                         <p className="text-[#3D3D3D] text-left md:text-left">
                             Scan the QR Fingerprint and <br className="md:hidden" /> verify whether
@@ -109,8 +113,8 @@ const ActiveQRLandingPage: React.FC<Props> = ({
                     <Link
                         href={``}
                         onClick={handleClick}
-                        className="mt-6 w-60 h-12 flex justify-center items-center gap-2 text-sm bg-[#7cb370] 
-                        text-white rounded-full hover:bg-[#7ca370] transition-colors"
+                        className="mt-6 w-60 h-12 flex justify-center items-center gap-2 text-sm bg-[#02bc5f] 
+                        text-white rounded-full hover:bg-green-600 transition-colors"
                     >
                         Scan QR Fingerprint
                     </Link>

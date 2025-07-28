@@ -194,15 +194,19 @@ const QRScanner = () => {
 
     useEffect(() => {
         (async () => {
-            const response = await fetch(`${baseURL}/verify-fingerprint/${params.slug}/`);
-            const data = await response.json();
-            setProduct({
-                productName: data.product_name,
-                productDetails: data.product_details?.details,
-                status: data.status,
-                productImage: data.product_image_url,
-            });
-            console.log(data);
+            try {
+                const response = await fetch(`${baseURL}/verify-fingerprint/${params.slug}/`);
+                const data = await response.json();
+                setProduct({
+                    productName: data.product_name,
+                    productDetails: data.product_details?.details,
+                    status: data.status,
+                    productImage: data.product_image,
+                });
+                console.log(data);
+            } catch (error) {
+                handleError(`Error: ${error}`, "fingerprint_validity_error");
+            }
         })();
     }, []);
 
@@ -227,33 +231,26 @@ const QRScanner = () => {
     }, []);
 
     useEffect(() => {
-        (async () => {
-            if (showScanner) {
-                // Initialize everything else when scanner is shown
-                try {
-                    openCVInit();
-                    await setupCamera();
-                    initLocation();
-                } catch (error) {
-                    handleError(
-                        `Error occured during camera or locaiton setup: ${error}`,
-                        "setup-error"
-                    );
-                }
+        if (showScanner) {
+            // Initialize everything else when scanner is shown
+            openCVInit();
+            setupCamera();
+            setTimeout(() => {
+                initLocation();
+            }, 300);
 
-                // Initialize canvas contexts
-                if (canvasRef.current) {
-                    canvasContext.current = canvasRef.current.getContext("2d");
-                }
-
-                if (overlayCanvasRef.current) {
-                    overlayContextRef.current = overlayCanvasRef.current.getContext("2d");
-                }
-            } else {
-                // Clean up resources when scanner is hidden
-                cleanup();
+            // Initialize canvas contexts
+            if (canvasRef.current) {
+                canvasContext.current = canvasRef.current.getContext("2d");
             }
-        })();
+
+            if (overlayCanvasRef.current) {
+                overlayContextRef.current = overlayCanvasRef.current.getContext("2d");
+            }
+        } else {
+            // Clean up resources when scanner is hidden
+            cleanup();
+        }
     }, [showScanner]);
 
     //capture frame
@@ -2251,7 +2248,7 @@ const QRScanner = () => {
                                 className="text-[1rem] text-gray-600 mt-1"
                                 // onDoubleClick={() => setShowHiddenFeatures((prev) => !prev)}
                             >
-                                Fit the Sentinel QR Fingerprint in the <br /> square guide and keep
+                                Fit the Witomark QR Fingerprint in the <br /> square guide and keep
                                 it in focus
                             </p>
                         </div>
@@ -2391,7 +2388,8 @@ const QRScanner = () => {
                             <>
                                 <button
                                     onClick={handleScanAgain}
-                                    className="mt-4 px-[3rem] mx-auto py-[1rem] flex justify-center items-center gap-2 text-[1rem] bg-[#4553ED] text-white rounded-full hover:bg-[#3644DE] transition-colors"
+                                    className="mt-4 px-[3rem] mx-auto py-[1rem] flex justify-center items-center gap-2 text-[1rem] bg-[#02bc5f] 
+                                    text-white rounded-full hover:bg-green-600 transition-colors"
                                 >
                                     Scan Again
                                 </button>

@@ -5,6 +5,9 @@ const nextConfig: NextConfig = {
     eslint: {
         ignoreDuringBuilds: true,
     },
+    images: {
+        domains: ["sentinel-core-staging.blr1.digitaloceanspaces.com"],
+    },
 };
 
 export default nextConfig;
