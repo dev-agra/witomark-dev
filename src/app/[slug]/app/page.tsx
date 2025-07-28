@@ -204,16 +204,16 @@ const QRScanner = () => {
         (async () => {
             if (showScanner) {
                 // Initialize everything else when scanner is shown
-                try {
-                    openCVInit();
-                    await setupCamera();
-                    initLocation();
-                } catch (error) {
-                    handleError(
-                        `Error occured during camera or locaiton setup: ${error}`,
-                        "setup-error"
-                    );
-                }
+                // try {
+                //     openCVInit();
+                //     await setupCamera();
+                //     initLocation();
+                // } catch (error) {
+                //     handleError(
+                //         `Error occured during camera or locaiton setup: ${error}`,
+                //         "setup-error"
+                //     );
+                // }
 
                 // Initialize canvas contexts
                 if (canvasRef.current) {
@@ -296,6 +296,17 @@ const QRScanner = () => {
             cleanup();
         };
     }, []);
+
+    const handleStartCamera = async () => {
+        try {
+            await openCVInit();
+            await setupCamera(); // now called as a result of user gesture
+            initLocation();
+            setShowScanner(true);
+        } catch (error) {
+            console.error("Camera setup failed:", error);
+        }
+    };
 
     const setupCamera = async () => {
         try {
@@ -2222,6 +2233,12 @@ const QRScanner = () => {
                                 />
                             </div>
                         )}
+                        <button
+                            onClick={handleStartCamera}
+                            className="mt-4 bg-blue-500 text-white p-2"
+                        >
+                            Start Scanning
+                        </button>
                         {backCameraDevices.length > 1 && (
                             <div className="mt-1">
                                 <p className="text-center text-md text-gray-700">
@@ -2250,6 +2267,7 @@ const QRScanner = () => {
                                 </div>
                             </div>
                         )}
+
                         {/* Error Display - Always visible */}
                         {error && (
                             <div className="bg-red-50 mt-5 border border-red-200 rounded-2xl p-4 animate-fadeIn">
