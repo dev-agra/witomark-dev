@@ -339,16 +339,16 @@ const QRScanner = () => {
                 constraints = {
                     video: {
                         deviceId: { exact: deviceId },
-                        width: { ideal: 1600 },
-                        height: { ideal: 1600 },
+                        width: { ideal: 1800 },
+                        height: { ideal: 1800 },
                     },
                 };
             } else {
                 constraints = {
                     video: {
                         facingMode: "environment",
-                        width: { ideal: 1600 },
-                        height: { ideal: 1600 },
+                        width: { ideal: 1800 },
+                        height: { ideal: 1800 },
                     },
                 };
             }
@@ -397,8 +397,8 @@ const QRScanner = () => {
         try {
             const videoConstraints: MediaTrackConstraints = {
                 deviceId: { exact: deviceId },
-                width: { ideal: 1600 },
-                height: { ideal: 1600 },
+                width: { ideal: 1800 },
+                height: { ideal: 1800 },
             };
 
             if (videoRef.current?.srcObject) {
