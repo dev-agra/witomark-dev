@@ -116,6 +116,7 @@ const ActiveQRLandingPage: React.FC<Props> = ({
                         className="mt-6 w-60 h-12 flex justify-center items-center gap-2 text-sm bg-[#02bc5f] 
                         text-white rounded-full hover:bg-green-600 transition-colors"
                     >
+                        <img src="/camera.png" alt="camera" width="23" height="23" />
                         Scan QR Fingerprint
                     </Link>
                 </div>

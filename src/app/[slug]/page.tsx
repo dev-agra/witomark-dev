@@ -199,7 +199,7 @@ const QRScanner = () => {
                 const data = await response.json();
                 setProduct({
                     productName: data.product_name,
-                    productDetails: data.product_details?.details,
+                    productDetails: data?.product_description,
                     status: data.status,
                     productImage: data.product_image,
                 });
