@@ -204,9 +204,16 @@ const QRScanner = () => {
         (async () => {
             if (showScanner) {
                 // Initialize everything else when scanner is shown
-                openCVInit();
-                await setupCamera();
-                initLocation();
+                try {
+                    openCVInit();
+                    await setupCamera();
+                    initLocation();
+                } catch (error) {
+                    handleError(
+                        `Error occured during camera or locaiton setup: ${error}`,
+                        "setup-error"
+                    );
+                }
 
                 // Initialize canvas contexts
                 if (canvasRef.current) {
@@ -348,7 +355,7 @@ const QRScanner = () => {
                 setUiSelectedDeviceId(filteredDevices[0].deviceId);
             }
         } catch (error) {
-            console.error("Failed to access camera:", error);
+            handleError(`Failed to start camera ${error}`, "camera-access-error");
         }
     };
 
