@@ -2187,6 +2187,15 @@ const QRScanner = () => {
             setSelectedDeviceId(deviceId);
             setUiSelectedDeviceId(deviceId);
         }
+        resetIdleLoopTimer();
+        debouncedCreateEvent({
+            event_type: EventType.CTA,
+            event_details: {
+                action: "moved_to_scan_app",
+                button_id: "scan_button",
+                page: "landing_page",
+            },
+        });
     };
 
     const handleError = (error: string, error_type: string) => {
