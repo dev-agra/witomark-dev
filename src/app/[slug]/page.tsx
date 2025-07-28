@@ -2214,14 +2214,29 @@ const QRScanner = () => {
                     {product && (
                         <div>
                             {product.status === "Active" || product.status === "Compromised" ? (
-                                <ActiveQRLandingPage
-                                    slug={params.slug as string}
-                                    status={product.status}
-                                    productName={product.productName}
-                                    productDetails={product.productDetails}
-                                    productImage={product.productImage}
-                                    setShowScanner={handleScanClick}
-                                />
+                                <div>
+                                    <ActiveQRLandingPage
+                                        slug={params.slug as string}
+                                        status={product.status}
+                                        productName={product.productName}
+                                        productDetails={product.productDetails}
+                                        productImage={product.productImage}
+                                        setShowScanner={handleScanClick}
+                                    />
+                                    <button
+                                        onClick={handleScanClick}
+                                        className="mt-6 w-60 h-12 flex justify-center items-center gap-2 text-sm bg-[#02bc5f] 
+                                        text-white rounded-full hover:bg-green-600 transition-colors"
+                                    >
+                                        <img
+                                            src="/camera.png"
+                                            alt="camera"
+                                            width="23"
+                                            height="23"
+                                        />
+                                        Scan QR Fingerprint
+                                    </button>
+                                </div>
                             ) : (
                                 <InActiveQRLandingPage status={product.status} />
                             )}
