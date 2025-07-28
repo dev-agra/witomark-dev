@@ -2183,6 +2183,15 @@ const QRScanner = () => {
         setUiSelectedDeviceId(deviceId);
     };
 
+    const handleScanClick = () => {
+        setShowScanner(true);
+        const deviceId = localStorage.getItem("deviceId");
+        if (deviceId) {
+            setSelectedDeviceId(deviceId);
+            setUiSelectedDeviceId(deviceId);
+        }
+    };
+
     const handleError = (error: string, error_type: string) => {
         setError(error);
         if (sessionId && currentSubsessionId) {
@@ -2214,7 +2223,7 @@ const QRScanner = () => {
                                     productName={product.productName}
                                     productDetails={product.productDetails}
                                     productImage={product.productImage}
-                                    setShowScanner={setShowScanner}
+                                    setShowScanner={handleScanClick}
                                 />
                             ) : (
                                 <InActiveQRLandingPage status={product.status} />
