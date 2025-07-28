@@ -186,6 +186,8 @@ const QRScanner = () => {
     useEffect(() => {
         engineRef.current = QrScanner.createQrEngine(QrScanner.WORKER_PATH);
 
+        localStorage.clear();
+
         const deviceId = localStorage.getItem("deviceId");
         if (deviceId) {
             setSelectedDeviceId(deviceId);
