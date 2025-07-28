@@ -212,14 +212,14 @@ const QRScanner = () => {
 
         // localStorage.clear();
 
-        const deviceId = localStorage.getItem("deviceId");
-        if (deviceId) {
-            setSelectedDeviceId(deviceId);
-            setUiSelectedDeviceId(deviceId);
-        }
-        if (!sessionId) {
-            router.push(("/" + params.slug) as string);
-        }
+        // const deviceId = localStorage.getItem("deviceId");
+        // if (deviceId) {
+        //     setSelectedDeviceId(deviceId);
+        //     setUiSelectedDeviceId(deviceId);
+        // }
+        // if (!sessionId) {
+        //     router.push(("/" + params.slug) as string);
+        // }
 
         return () => {
             engineRef.current?.then((worker) => worker.terminate());
