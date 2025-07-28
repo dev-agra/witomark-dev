@@ -339,16 +339,16 @@ const QRScanner = () => {
                 constraints = {
                     video: {
                         deviceId: { exact: deviceId },
-                        width: { ideal: 1400, max: 2160 },
-                        height: { ideal: 1400, max: 2160 },
+                        width: { ideal: 1600 },
+                        height: { ideal: 1600 },
                     },
                 };
             } else {
                 constraints = {
                     video: {
                         facingMode: "environment",
-                        width: { ideal: 1400, max: 2160 },
-                        height: { ideal: 1400, max: 2160 },
+                        width: { ideal: 1600 },
+                        height: { ideal: 1600 },
                     },
                 };
             }
@@ -397,8 +397,8 @@ const QRScanner = () => {
         try {
             const videoConstraints: MediaTrackConstraints = {
                 deviceId: { exact: deviceId },
-                width: { ideal: 1400, max: 2160 },
-                height: { ideal: 1400, max: 2160 },
+                width: { ideal: 1600 },
+                height: { ideal: 1600 },
             };
 
             if (videoRef.current?.srcObject) {
@@ -2272,7 +2272,7 @@ const QRScanner = () => {
                             <h1 className="text-2xl font-bold text-gray-800">Scan and verify</h1>
                             <p
                                 className="text-[1rem] text-gray-600 mt-1"
-                                // onDoubleClick={() => setShowHiddenFeatures((prev) => !prev)}
+                                onDoubleClick={() => setShowHiddenFeatures((prev) => !prev)}
                             >
                                 Fit the Witomark QR Fingerprint in the <br /> square guide and keep
                                 it in focus
