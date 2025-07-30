@@ -75,17 +75,19 @@ const ActiveQRLandingPage: React.FC<Props> = ({
                                         className="object-cover w-full md:h-screen h-[205px]"
                                         width={300}
                                         height={300}
+                                        priority
                                     />
                                 </div>
                             ) : null
                         ) : (
                             <div>
                                 <Image
-                                    src={"/witomark-image.jpg"}
+                                    src={"/witomark-image-optimised.jpg"}
                                     alt="hero-image"
                                     className="object-cover w-full h-auto md:h-screen max-h-[340px]"
                                     width={300}
                                     height={300}
+                                    priority
                                 />
                             </div>
                         )}
