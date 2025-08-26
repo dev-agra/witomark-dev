@@ -2,10 +2,10 @@ const Header = () => {
     const handleGetInTouch = () => {
         window.scrollTo({ top: document.body.scrollHeight, behavior: "smooth" });
     };
-    // @ts-ignore
-    const handleLogin = () => {
-        window.location.href = "https://dashboard.witomark.com/login";
-    };
+
+    // const handleLogin = () => {
+    //     window.location.href = "https://dashboard.witomark.com/login";
+    // };
 
     return (
         <header className="bg-white shadow-sm">
