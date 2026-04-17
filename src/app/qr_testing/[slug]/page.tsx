@@ -1339,9 +1339,11 @@ const QRScanner = () => {
   };
 
   // Extract slug from a scanned QR URL (first path segment), or use raw value if not a URL.
+  // Handles both https://witomark.com/XXXXXXXX and https://witomark.com/qr_testing/XXXXXXXX
   const extractSlug = (qrData: string): string => {
     try {
       const parts = new URL(qrData).pathname.split('/').filter(Boolean);
+      if (parts[0] === 'qr_testing') return parts[1] ?? qrData;
       return parts[0] ?? qrData;
     } catch {
       return qrData;
@@ -1357,7 +1359,7 @@ const QRScanner = () => {
   const extractGridSizeFromUrl = (qrData: string): number | null => {
     try {
       const parts = new URL(qrData).pathname.split('/').filter(Boolean);
-      const letter = parts[1];
+      const letter = parts[0] === 'qr_testing' ? parts[2] : parts[1];
       if (!letter) return null;
       return NOISE_LETTER_MAP[letter] ?? null;
     } catch { return null; }
@@ -1743,12 +1745,12 @@ const QRScanner = () => {
   };
 
   function isValidAlemeno(url: string): boolean {
-    const pattern = /https:\/\/witomark\.com\/[A-Za-z0-9#@&*]{8}(\/[a-p])?/;
+    const pattern = /https:\/\/witomark\.com\/(qr_testing\/)?[A-Za-z0-9#@&*]{8}(\/[a-p])?/;
     return pattern.test(url);
   }
 
   function extractAlememoId(url: string): string | null {
-    const pattern = /https:\/\/witomark\.com\/([A-Za-z0-9#@&*]{8})/;
+    const pattern = /https:\/\/witomark\.com\/(?:qr_testing\/)?([A-Za-z0-9#@&*]{8})/;
     const match = pattern.exec(url);
     return match ? match[1] : null;
   }
