@@ -16,6 +16,9 @@ import { resetIdleLoopTimer, updateSubsessionId } from '@/lib/idle-tracker';
 import { createSubsession } from '@/lib/subsession';
 import { baseURL } from '@/utils/constants';
 import qrcode from 'qrcode-generator';
+import { useParams } from 'next/navigation';
+import ActiveQRLandingPage from '@/components/ActiveQRLandingPage';
+import InActiveQRLandingPage from '@/components/InActiveQRLandingPage';
 
 declare global {
   interface Window {
@@ -55,6 +58,13 @@ interface CameraDimensions {
 interface AnalysisResults {
   authentication_result?: number;
   reference_id?: string;
+}
+
+interface Product {
+  productName?: string;
+  productDetails?: string;
+  productImage?: string;
+  status: string;
 }
 
 interface ScanningSettings {
@@ -98,7 +108,8 @@ const QRScanner = () => {
   const [error, setError] = useState<string | null>(null);
   const [dimen, setDimen] = useState<CameraDimensions | string | null>(null);
   const idealResolutionRef = useRef<number>(3000);
-  const [showScanner] = useState<boolean>(true);
+  const [showScanner, setShowScanner] = useState<boolean>(false);
+  const [product, setProduct] = useState<Product | null>(null);
 
   const [zoomLevel, setZoomLevel] = useState(() => SETTINGS.INITIAL_ZOOM_LEVEL);
   const savedZoomLevel = zoomLevel;
@@ -177,6 +188,8 @@ const QRScanner = () => {
   const capabilitiesRetryAttempted = useRef<boolean>(false);
   const [isFlashOn, setIsFlashOn] = useState<boolean>(false);
 
+  const params = useParams();
+
   const {
     sessionId,
     currentSubsessionId,
@@ -184,6 +197,43 @@ const QRScanner = () => {
     setCurrentSubsessionId,
   } = useSession();
   const debouncedCreateEvent = debounce(createEvent, 300);
+
+  // ---- Product fetch ----
+
+  useEffect(() => {
+    (async () => {
+      try {
+        const response = await fetch(`${baseURL}/verify-fingerprint/${params.slug}/`);
+        const data = await response.json();
+        setProduct({
+          productName: data.product_name,
+          productDetails: data?.product_description,
+          status: data.status,
+          productImage: data.product_image,
+        });
+      } catch (error) {
+        console.error('Error fetching product:', error);
+      }
+    })();
+  }, []);
+
+  const handleScanClick = () => {
+    setShowScanner(true);
+    const deviceId = localStorage.getItem('deviceId');
+    if (deviceId) {
+      setSelectedDeviceId(deviceId);
+      setUiSelectedDeviceId(deviceId);
+    }
+    resetIdleLoopTimer();
+    debouncedCreateEvent({
+      event_type: EventType.CTA,
+      event_details: {
+        action: 'moved_to_scan_app',
+        button_id: 'scan_button',
+        page: 'landing_page',
+      },
+    });
+  };
 
   // ---- Initialization ----
 
@@ -2091,6 +2141,47 @@ const QRScanner = () => {
 
   return (
     <div className="relative w-full min-h-screen overflow-hidden bg-white">
+
+      {/* Homepage (visible when showScanner is false) */}
+      <div
+        className={`absolute inset-0 bg-white overflow-hidden ${
+          showScanner ? 'hidden' : 'block'
+        }`}
+      >
+        <div className="bg-gray-100 h-screen">
+          {product && (
+            <div>
+              {product.status === 'Active' || product.status === 'Compromised' ? (
+                <div>
+                  <ActiveQRLandingPage
+                    slug={params.slug as string}
+                    status={product.status}
+                    productName={product.productName}
+                    productDetails={product.productDetails}
+                    productImage={product.productImage}
+                    setShowScanner={handleScanClick}
+                  />
+                  <div className="w-full flex justify-center items-center">
+                    <button
+                      onClick={handleScanClick}
+                      className="mt-6 w-60 h-12 flex justify-center items-center gap-2 text-sm bg-[#02bc5f]
+                        text-white rounded-full hover:bg-green-600 transition-colors"
+                    >
+                      <img src="/camera.png" alt="camera" width="23" height="23" />
+                      Scan QR Fingerprint
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                <InActiveQRLandingPage status={product.status} />
+              )}
+            </div>
+          )}
+        </div>
+      </div>
+
+      {/* Scanner (visible when showScanner is true) */}
+      <div className={`absolute inset-0 overflow-auto ${showScanner ? 'block' : 'hidden'}`}>
       <div className="min-h-screen bg-gray-50">
         {/* Main Content */}
         <div className="max-w-md mx-auto p-4">
@@ -2329,6 +2420,7 @@ const QRScanner = () => {
           {/* Hidden Canvas */}
           <canvas ref={canvasRef} className="hidden" />
         </div>
+      </div>
       </div>
     </div>
   );
