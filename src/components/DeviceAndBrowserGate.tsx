@@ -35,6 +35,23 @@ const isStrictChrome = () => {
     );
 };
 
+const isSafari = () => {
+    if (typeof navigator === "undefined") return false;
+    const ua = navigator.userAgent;
+    // iOS Safari: contains "Safari" and "AppleWebKit", excludes Chrome/CriOS/FxiOS/EdgiOS/OPiOS and other in-app webviews
+    const isIOS = /iPhone|iPad|iPod/i.test(ua);
+    if (!isIOS) return false;
+    return (
+        ua.includes("Safari") &&
+        ua.includes("AppleWebKit") &&
+        !ua.includes("CriOS") &&
+        !ua.includes("FxiOS") &&
+        !ua.includes("EdgiOS") &&
+        !ua.includes("OPiOS") &&
+        !ua.includes("GSA/")
+    );
+};
+
 export default function DeviceAndBrowserGate({ children }: { children: React.ReactNode }) {
     const [allowed, setAllowed] = useState<boolean | null>(null);
     const [mobile, setMobile] = useState(false);
@@ -43,9 +60,10 @@ export default function DeviceAndBrowserGate({ children }: { children: React.Rea
     useEffect(() => {
         const isMob = isMobile();
         const isChr = isStrictChrome();
+        const isSaf = isSafari();
         setMobile(isMob);
-        setChrome(isChr);
-        setAllowed(isMob && isChr);
+        setChrome(isChr || isSaf);
+        setAllowed(isMob && (isChr || isSaf));
     }, []);
 
     if (allowed === null) return null;

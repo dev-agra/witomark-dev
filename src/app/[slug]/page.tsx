@@ -187,6 +187,7 @@ const QRScanner = () => {
     useState<boolean>(false);
   const capabilitiesRetryAttempted = useRef<boolean>(false);
   const [isFlashOn, setIsFlashOn] = useState<boolean>(false);
+  const [slowNetworkWarning, setSlowNetworkWarning] = useState<boolean>(false);
 
   const params = useParams();
 
@@ -485,129 +486,118 @@ const QRScanner = () => {
 
   // ---- Camera Functions ----
 
-  const rankCameraByCapabilities = async (
+  // Fetch capabilities for a single camera by briefly opening a stream.
+  const fetchCameraCapabilities = async (
     deviceId: string,
     label: string,
-  ): Promise<{
-    deviceId: string;
-    label: string;
-    score: number;
-    capabilities: any;
-    error?: string;
-  }> => {
+  ): Promise<{ deviceId: string; label: string; capabilities: any; error?: string }> => {
     try {
       const stream = await navigator.mediaDevices.getUserMedia({
-        video: {
-          deviceId: { exact: deviceId },
-          width: { ideal: 4096 },
-          height: { ideal: 4096 },
-        },
+        video: { deviceId: { exact: deviceId }, width: { ideal: 4096 }, height: { ideal: 4096 } },
       });
       const track = stream.getVideoTracks()[0];
       const capabilities = track.getCapabilities();
-      const settings = track.getSettings();
-
-      const actualWidth = settings.width || 1920;
-      const actualHeight = settings.height || 1080;
-      const minDimension = Math.min(actualWidth, actualHeight);
-      idealResolutionRef.current = minDimension;
-
       track.stop();
       stream.getTracks().forEach((t) => t.stop());
-
-      let score = 0;
-
-      const maxWidth = capabilities.width?.max || settings.width || 0;
-      const maxHeight = capabilities.height?.max || settings.height || 0;
-      const resolution = maxWidth * maxHeight;
-      score += resolution / 1000000;
-
-      const maxZoom = (capabilities as any).zoom?.max || 1;
-      if (maxZoom > 1) {
-        score += maxZoom * 10;
-      }
-
-      const focusModes = (capabilities as any).focusMode || [];
-      if (focusModes.includes('continuous') || focusModes.includes('auto')) {
-        score += 20;
-      }
-
-      const lowerLabel = label.toLowerCase();
-      let closeRangePenalty = 0;
-
-      if (lowerLabel.includes('ultra') || lowerLabel.includes('wide')) {
-        closeRangePenalty = -15;
-      } else if (lowerLabel.includes('tele')) {
-        closeRangePenalty = -10;
-      } else if (lowerLabel.includes('macro')) {
-        closeRangePenalty = +20;
-      } else if (
-        lowerLabel.includes('main') ||
-        lowerLabel.includes('primary')
-      ) {
-        closeRangePenalty = +10;
-      }
-
-      const finalScore = score + closeRangePenalty;
-
-      return { deviceId, label, score: finalScore, capabilities };
+      return { deviceId, label, capabilities };
     } catch (error: any) {
-      const errorMessage = error?.message || 'Unknown error';
-      console.error(`Failed to get capabilities for ${label}:`, {
-        deviceId,
-        error: errorMessage,
-        errorType: error?.name,
-      });
-      return {
-        deviceId,
-        label,
-        score: 0,
-        capabilities: null,
-        error: errorMessage,
-      };
+      console.error(`Failed to get capabilities for ${label}:`, error?.message);
+      return { deviceId, label, capabilities: null, error: error?.message };
     }
   };
 
+  // Select the best back camera using a deterministic 5-step filter:
+  // 1. All back cameras
+  // 2. Eliminate those below 3000px min resolution
+  // 3. Eliminate those with focusDistance.min > 0.20 (telephoto)
+  // 4. Pick highest focus range; if max unavailable use label heuristic
+  // 5. If selected camera's minFocus > 0.15, bump zoom to 3.2x
   const selectBestCamera = async (
     devices: MediaDeviceInfo[],
-  ): Promise<string> => {
-    if (devices.length === 0) return '';
+  ): Promise<{ deviceId: string; zoomOverride: number | null }> => {
+    if (devices.length === 0) return { deviceId: '', zoomOverride: null };
 
-    if (devices.length === 1) {
-      const ranking = await rankCameraByCapabilities(
-        devices[0].deviceId,
-        devices[0].label,
-      );
-      setCameraCapabilities([ranking]);
-      return devices[0].deviceId;
-    }
-
-    const rankings = [];
-
+    const results: { deviceId: string; label: string; capabilities: any; error?: string }[] = [];
     for (const device of devices) {
-      const ranking = await rankCameraByCapabilities(
-        device.deviceId,
-        device.label,
-      );
-      rankings.push(ranking);
+      const result = await fetchCameraCapabilities(device.deviceId, device.label);
+      results.push(result);
       await new Promise((resolve) => setTimeout(resolve, 100));
     }
 
-    rankings.sort((a, b) => b.score - a.score);
+    setCameraCapabilities(results.map(r => ({ deviceId: r.deviceId, label: r.label, capabilities: r.capabilities, score: 0, error: r.error })));
 
-    setCameraCapabilities(rankings);
-    return rankings[0].deviceId;
+    const validResults = results.filter(r => r.capabilities !== null);
+
+    const MIN_RES = 3000;
+    const highResResults = validResults.filter(r => {
+      const maxW = r.capabilities.width?.max ?? 0;
+      const maxH = r.capabilities.height?.max ?? 0;
+      return Math.min(maxW, maxH) >= MIN_RES;
+    });
+
+    if (highResResults.length === 0) {
+      handleError('Your device camera does not meet the minimum resolution requirement for scanning.', 'camera_resolution_unsupported');
+      return { deviceId: '', zoomOverride: null };
+    }
+
+    const focusResults = highResResults.filter(r => {
+      const focusMin = r.capabilities.focusDistance?.min;
+      if (focusMin === undefined) return false;
+      return focusMin <= 0.20;
+    });
+
+    if (focusResults.length === 0) {
+      handleError('No suitable camera found on this device. Please try a different device.', 'camera_focus_unsupported');
+      return { deviceId: '', zoomOverride: null };
+    }
+
+    const hasMaxFocus = focusResults.some(r => r.capabilities.focusDistance?.max !== undefined);
+
+    let selected: { deviceId: string; label: string; capabilities: any };
+    if (hasMaxFocus) {
+      selected = focusResults.reduce((best, r) => {
+        const rMax = r.capabilities.focusDistance?.max;
+        const rMin = r.capabilities.focusDistance?.min ?? 0;
+        const rRange = rMax !== undefined ? rMax - rMin : -1;
+        const bMax = best.capabilities.focusDistance?.max;
+        const bMin = best.capabilities.focusDistance?.min ?? 0;
+        const bRange = bMax !== undefined ? bMax - bMin : -1;
+        return rRange > bRange ? r : best;
+      });
+    } else {
+      const excluded = ['ultra wide', 'wide', 'dual wide', 'telephoto'];
+      const isClean = (label: string) => {
+        const l = label.toLowerCase();
+        return !excluded.some(e => l.includes(e));
+      };
+      const backCamera = focusResults.find(r => r.label.toLowerCase() === 'back camera');
+      const cleanCamera = focusResults.find(r => isClean(r.label));
+      selected = backCamera ?? cleanCamera ?? focusResults[0];
+    }
+
+    console.log(`[Camera] Selected: "${selected.label}" (deviceId: ${selected.deviceId})`);
+
+    const minFocus = selected.capabilities.focusDistance?.min ?? 0;
+    let zoomOverride: number | null = null;
+    if (minFocus > 0.15) {
+      const maxZoom = selected.capabilities.zoom?.max ?? 3.2;
+      zoomOverride = Math.min(3.2, maxZoom);
+      console.log(`[Camera] minFocus=${minFocus} > 0.15, bumping zoom to ${zoomOverride}x`);
+    }
+
+    const maxW = selected.capabilities.width?.max ?? idealResolutionRef.current;
+    const maxH = selected.capabilities.height?.max ?? idealResolutionRef.current;
+    idealResolutionRef.current = Math.min(maxW, maxH);
+
+    setBestCameraId(selected.deviceId);
+    return { deviceId: selected.deviceId, zoomOverride };
   };
 
   const setupCamera = async () => {
     try {
-      const savedDeviceId = localStorage.getItem('deviceId');
-
       const initialConstraints = {
         video: {
-          ...(savedDeviceId
-            ? { deviceId: { exact: savedDeviceId } }
-            : { facingMode: 'environment' }),
+          facingMode: 'environment',
           width: { ideal: idealResolutionRef.current },
           height: { ideal: idealResolutionRef.current },
         },
@@ -625,14 +615,19 @@ const QRScanner = () => {
 
       setBackCameraDevices(filteredDevices);
 
-      let deviceId = savedDeviceId;
-      if (filteredDevices.length > 0 && !savedDeviceId) {
+      let deviceId: string | null = null;
+      let zoomToApply = savedZoomLevel;
+
+      if (filteredDevices.length > 0) {
         mediaStream.getTracks().forEach((track) => track.stop());
 
         try {
-          const bestId = await selectBestCamera(filteredDevices);
-          setBestCameraId(bestId);
+          const { deviceId: bestId, zoomOverride } = await selectBestCamera(filteredDevices);
+          if (!bestId) return;
           deviceId = bestId;
+          if (zoomOverride !== null) {
+            zoomToApply = zoomOverride;
+          }
         } catch (capabilityError) {
           console.error('Error fetching camera capabilities:', capabilityError);
           deviceId = filteredDevices[0].deviceId;
@@ -640,7 +635,7 @@ const QRScanner = () => {
 
         const constraints = {
           video: {
-            deviceId: { exact: deviceId },
+            deviceId: { exact: deviceId as string },
             width: { ideal: idealResolutionRef.current },
             height: { ideal: idealResolutionRef.current },
           },
@@ -684,9 +679,9 @@ const QRScanner = () => {
 
         if ('zoom' in capabilities) {
           await track.applyConstraints({
-            advanced: [{ zoom: savedZoomLevel } as any],
+            advanced: [{ zoom: zoomToApply } as any],
           });
-          setZoomLevel(savedZoomLevel);
+          setZoomLevel(zoomToApply);
         }
 
         if ((capabilities as any).focusMode) {
@@ -971,6 +966,7 @@ const QRScanner = () => {
     setDimen(null);
 
     setIsFlashOn(false);
+    setSlowNetworkWarning(false);
     setPostScanStatus({ stage: '', progress: 0, isProcessing: false });
     // Hybrid state reset
     setAuthResult(null);
@@ -1649,12 +1645,12 @@ const QRScanner = () => {
       }
 
       // Wait for OpenCV WASM to be fully functional.
-      // On some devices (e.g. S24 Ultra) WASM compilation can take 15-20s,
-      // so we wait up to 30s and verify by creating a test Mat.
+      // Up to 90s total: after 30s, surface a "slow network" sub-message;
+      // at 90s, fail with a retry prompt.
       {
         let cvWaits = 0;
         let cvReady = false;
-        while (cvWaits < 300) { // up to 30 seconds
+        while (cvWaits < 900) { // up to 90 seconds
           if (window.cv && window.cv.findTransformECC) {
             try {
               const t = new window.cv.Mat(1, 1, window.cv.CV_8UC1);
@@ -1663,9 +1659,13 @@ const QRScanner = () => {
               break; // WASM is functional
             } catch { /* still initialising */ }
           }
+          if (cvWaits === 300) {
+            setSlowNetworkWarning(true);
+          }
           await new Promise(r => setTimeout(r, 100));
           cvWaits++;
         }
+        setSlowNetworkWarning(false);
         if (!cvReady) {
           setPostScanStatus({ stage: '', progress: 0, isProcessing: false });
           handleError('OpenCV failed to load. Please check your connection and try refreshing the page.', 'opencv_load_failed');
@@ -2374,6 +2374,11 @@ const QRScanner = () => {
                 <h4 className="text-[#000000] text-center font-bold text-[1.2rem]">
                   Analyzing QR Fingerprint
                 </h4>
+                {slowNetworkWarning && (
+                  <p className="text-gray-500 text-xs mt-1">
+                    Taking longer due to poor network connection
+                  </p>
+                )}
               </div>
             </div>
           ) : authResult === true ? (
