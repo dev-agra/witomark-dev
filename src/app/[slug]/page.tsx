@@ -13,11 +13,6 @@ import {
   reverseGeocode,
 } from "../../utils/location";
 import PermissionStatus from "../../components/PermissionStatus";
-import { useSession } from "@/lib/session-context";
-import { debounce } from "@/utils/debounce";
-import { EventType } from "@/lib/events";
-import { resetIdleLoopTimer, updateSubsessionId } from "@/lib/idle-tracker";
-import { createSubsession } from "@/lib/subsession";
 import { baseURL } from "@/utils/constants";
 import qrcode from "qrcode-generator";
 import { useParams } from "next/navigation";
@@ -205,14 +200,6 @@ const QRScanner = () => {
 
   const params = useParams();
 
-  const {
-    sessionId,
-    currentSubsessionId,
-    createEvent,
-    setCurrentSubsessionId,
-  } = useSession();
-  const debouncedCreateEvent = debounce(createEvent, 300);
-
   // ---- Product fetch ----
 
   useEffect(() => {
@@ -236,20 +223,6 @@ const QRScanner = () => {
 
   const handleScanClick = () => {
     setShowScanner(true);
-    const deviceId = localStorage.getItem("deviceId");
-    if (deviceId) {
-      setSelectedDeviceId(deviceId);
-      setUiSelectedDeviceId(deviceId);
-    }
-    resetIdleLoopTimer();
-    debouncedCreateEvent({
-      event_type: EventType.CTA,
-      event_details: {
-        action: "moved_to_scan_app",
-        button_id: "scan_button",
-        page: "landing_page",
-      },
-    });
   };
 
   // ---- Initialization ----
@@ -944,23 +917,7 @@ const QRScanner = () => {
     }
   };
 
-  const restartSubsession = async () => {
-    resetIdleLoopTimer();
-    if (currentSubsessionId) {
-      await fetch(`${baseURL}/analytics/end-subsession/`, {
-        method: "POST",
-        body: new URLSearchParams({ subsession_id: currentSubsessionId }),
-      });
-    }
-    if (sessionId) {
-      const newSubsessionID = await createSubsession(sessionId);
-      setCurrentSubsessionId(newSubsessionID);
-      updateSubsessionId(newSubsessionID);
-    }
-  };
-
   const handleScanAgain = async () => {
-    await restartSubsession();
     await startNewScan();
   };
 
@@ -1077,12 +1034,6 @@ const QRScanner = () => {
       if (locationString) {
         formData.append("location_string", locationString);
       }
-      fetch(`${baseURL}/analytics/session/${sessionId}/location/`, {
-        method: "PATCH",
-        body: formData,
-      }).catch((err) => {
-        console.error("Background PATCH error:", err);
-      });
     }
   };
 
@@ -1183,7 +1134,6 @@ const QRScanner = () => {
       if (!result) {
         throw new Error("No QR code found");
       }
-      resetIdleLoopTimer();
 
       if (overlayCanvasRef.current && overlayContextRef.current) {
         const overlay = overlayCanvasRef.current;
@@ -1504,13 +1454,6 @@ const QRScanner = () => {
         if (embeddedGridSize !== null) {
           gridSizeRef.current = embeddedGridSize;
           console.log(`[Hybrid] Grid size from URL: ${embeddedGridSize}`);
-        } else {
-          const resp = await fetch(
-            `${baseURL}/fingerprints/${slug}/reference_noise/`,
-          );
-          if (!resp.ok) throw new Error(`reference_noise API ${resp.status}`);
-          const data = await resp.json();
-          gridSizeRef.current = data.grid_size;
         }
         if (qrUrl) {
           referenceQRRef.current = generateReferenceQRCanvas(qrUrl);
@@ -2080,88 +2023,6 @@ const QRScanner = () => {
     return pattern.test(url);
   }
 
-  function extractAlememoId(url: string): string | null {
-    const pattern =
-      /https:\/\/witomark\.com\/(?:qr_testing\/)?([A-Za-z0-9#@&*]{8})/;
-    const match = pattern.exec(url);
-    return match ? match[1] : null;
-  }
-
-  const sendToAPI = async (
-    imageFile: string | Blob,
-    qrData: string,
-    location: Coordinates | null,
-  ) => {
-    resetIdleLoopTimer();
-    try {
-      const scanId = extractAlememoId(qrData);
-      if (!scanId) {
-        throw new Error("Failed to extract scan ID");
-      }
-
-      const formData = new FormData();
-      formData.append("input_image", imageFile);
-      formData.append("extracted_fingerprint_id", scanId);
-
-      if (location) {
-        formData.append("location", JSON.stringify(location));
-      }
-
-      formData.append("blur_values_history", JSON.stringify([]));
-
-      debouncedCreateEvent({
-        event_type: EventType.REQUEST,
-        event_details: {
-          fingerprint_id: scanId,
-        },
-      });
-
-      const response = await fetch(`${baseURL}/scan_requests/`, {
-        method: "POST",
-        body: formData,
-      });
-
-      if (response.status === 408) {
-        throw new Error("Invalid QR");
-      }
-
-      if (!response.ok) {
-        const error = await response.json();
-        throw new Error(
-          `Failed to analyze image: ${response.status} ${error.details}`,
-        );
-      }
-
-      const data = await response.json();
-
-      debouncedCreateEvent({
-        event_type: EventType.RESULT,
-        event_details: {
-          authentication_result: data.authentication_result,
-          processing_successful:
-            data.authentication_result === 1 ? true : false,
-        },
-      });
-    } catch (error) {
-      if (error instanceof Error) {
-        handleError(
-          "Something went wrong. Please try again.",
-          "scan_api_request_error",
-        );
-      } else {
-        handleError(
-          "Something went wrong. Please try again.",
-          "scan_api_request_error",
-        );
-      }
-      setPostScanStatus({
-        stage: "Error during analysis",
-        progress: 0,
-        isProcessing: false,
-      });
-    }
-    resetIdleLoopTimer();
-  };
 
   // ---- Image Processing ----
 
@@ -2431,15 +2292,7 @@ const QRScanner = () => {
 
   const handleError = (error: string, error_type: string) => {
     setError(error);
-    if (sessionId && currentSubsessionId) {
-      debouncedCreateEvent({
-        event_type: EventType.ERROR,
-        event_details: {
-          error_type,
-          error_message: error,
-        },
-      });
-    }
+    console.error(`[Error] ${error_type}: ${error}`);
   };
 
   // ---- Render ----
