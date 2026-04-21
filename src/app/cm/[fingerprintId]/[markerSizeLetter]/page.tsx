@@ -832,7 +832,6 @@ const CMPage = ({ params }: { params: Promise<{ fingerprintId: string; markerSiz
         <div className="max-w-md mx-auto p-4">
           <div className="text-center mb-6">
             {/* eslint-disable-next-line @next/next/no-img-element */}
-            <img src="/fasiculus-logo.png" alt="Fasiculus" className="h-8 mx-auto mb-3" />
             <h1 className="text-2xl font-bold text-gray-800">Scan and verify</h1>
             <p className="text-[1rem] text-gray-600 mt-1">Fit the marker perfectly in the square guide</p>
           </div>
