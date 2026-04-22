@@ -4,7 +4,17 @@
 
 import React, { useRef, useState, useEffect, useCallback, use } from "react";
 import { RefreshCw, Loader } from "lucide-react";
-import { getUserLocation, Coordinates } from "@/utils/location";
+import { getUserLocation, Coordinates, checkLocationPermission } from "@/utils/location";
+import { baseURL } from "@/utils/constants";
+import PermissionStatus from "@/components/PermissionStatus";
+import ActiveQRLandingPage from "@/components/ActiveQRLandingPage";
+import InActiveQRLandingPage from "@/components/InActiveQRLandingPage";
+import {
+  selectBestCamera as selectBestCameraShared,
+  CameraCapabilityResult,
+  MIN_CAMERA_RESOLUTION,
+} from "@/lib/camera";
+import { drawGuideMessage } from "@/lib/scanner-ui";
 
 declare global {
   interface Window { cv: any; }
@@ -203,16 +213,29 @@ function eccGrayToCanvas(gray: Float32Array, W: number, H: number): HTMLCanvasEl
 const DEFAULT_MIN_PX    = 500;
 const DEFAULT_MAX_PX    = 700;
 const DEFAULT_TARGET_PX = 600;
+const MAX_FRAMES        = 20;
+const CENTER_ZONE       = 1000;
+
+interface Product {
+  productName?: string;
+  productDetails?: string;
+  productImage?: string;
+  status: string;
+}
 
 // ─────────────────────────────────────────────────────────────────────────────
 
 const CMPage = ({ params }: { params: Promise<{ fingerprintId: string; markerSizeLetter: string }> }) => {
   const { fingerprintId, markerSizeLetter } = use(params);
-  const sizeConfig = MARKER_SIZE_MAP[markerSizeLetter] ?? { markerSize: 125, borderWidth: 9, whiteBorderWidth: 5, smallBlackSquareSize: 18, alignmentMultiple: 4, alignmentSize: 500 };
+  const sizeConfig = MARKER_SIZE_MAP[markerSizeLetter];
+  const isValidLetter = Boolean(sizeConfig);
 
   const videoRef    = useRef<HTMLVideoElement>(null);
   const canvasRef   = useRef<HTMLCanvasElement>(null);
   const overlayRef  = useRef<HTMLCanvasElement>(null);
+
+  const [showScanner, setShowScanner] = useState<boolean>(false);
+  const [product, setProduct] = useState<Product | null>(null);
 
   const [status, setStatus] = useState<"init"|"capturing"|"processing"|"done"|"error">("init");
   const [captureCount, setCaptureCount] = useState(0);
@@ -225,6 +248,17 @@ const CMPage = ({ params }: { params: Promise<{ fingerprintId: string; markerSiz
   const [referenceId, setReferenceId] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const locationRef = useRef<Coordinates | null>(null);
+
+  const [backCameraDevices, setBackCameraDevices] = useState<MediaDeviceInfo[]>([]);
+  const [selectedDeviceId, setSelectedDeviceId] = useState<string | null>(null);
+  const [uiSelectedDeviceId, setUiSelectedDeviceId] = useState<string | null>(null);
+  const [bestCameraId, setBestCameraId] = useState<string | null>(null);
+  const [locationPermissionDenied, setLocationPermissionDenied] = useState<boolean>(false);
+  const [cameraPermissionDenied, setCameraPermissionDenied] = useState<boolean>(false);
+  const [isFlashOn, setIsFlashOn] = useState<boolean>(false);
+  const [slowNetworkWarning, setSlowNetworkWarning] = useState<boolean>(false);
+
+  const idealResolutionRef = useRef<number>(3000);
 
   const [showDebug, setShowDebug] = useState(false);
   const [referenceUrl, setReferenceUrl] = useState<string | null>(null);
@@ -259,9 +293,39 @@ const CMPage = ({ params }: { params: Promise<{ fingerprintId: string; markerSiz
   const detectionCanvasRef = useRef<HTMLCanvasElement|null>(null);
   const detectionCtxRef    = useRef<CanvasRenderingContext2D|null>(null);
 
+  // ─── Helpers ──────────────────────────────────────────────────────────────
+
+  const handleError = (msg: string, code: string) => {
+    console.error(`[CM Error] ${code}: ${msg}`);
+    setErrorMsg(msg);
+  };
+
+  // ─── Product fetch ────────────────────────────────────────────────────────
+
   useEffect(() => {
+    if (!isValidLetter) return;
+    (async () => {
+      try {
+        const response = await fetch(`${baseURL}/verify-fingerprint/${fingerprintId}/`);
+        const data = await response.json();
+        setProduct({
+          productName: data.product_name,
+          productDetails: data?.product_description,
+          status: data.status,
+          productImage: data.product_image,
+        });
+      } catch (error) {
+        console.error("Error fetching product:", error);
+        setProduct({ status: "Invalid" });
+      }
+    })();
+  }, [fingerprintId, isValidLetter]);
+
+  // ─── Reference canvas (marker template) ──────────────────────────────────
+
+  useEffect(() => {
+    if (!isValidLetter || !sizeConfig) return;
     const { alignmentSize, alignmentMultiple, borderWidth, whiteBorderWidth, smallBlackSquareSize } = sizeConfig;
-    // All pixel dimensions scaled up by alignmentMultiple to match the alignmentSize canvas
     const bw  = borderWidth       * alignmentMultiple;
     const wbw = whiteBorderWidth  * alignmentMultiple;
     const sq  = smallBlackSquareSize * alignmentMultiple;
@@ -275,29 +339,94 @@ const CMPage = ({ params }: { params: Promise<{ fingerprintId: string; markerSiz
     ctx.fillRect(0, alignmentSize - bw, alignmentSize, bw);
     ctx.fillRect(0, bw, bw, alignmentSize - 2 * bw);
     ctx.fillRect(alignmentSize - bw, bw, bw, alignmentSize - 2 * bw);
-    // Small black orientation square at top-left inside border
     ctx.fillRect(bw + wbw, bw + wbw, sq, sq);
     referenceCanvasRef.current = c;
     refGrayNormRef.current = null;
     setReferenceUrl(c.toDataURL());
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [isValidLetter]);
+
+  // ─── OpenCV load with slow-network warning ───────────────────────────────
 
   useEffect(() => {
+    if (!showScanner) return;
     if (window.cv?.Mat) { cvReady.current = true; setStatus('capturing'); return; }
+
+    let warningTimer: ReturnType<typeof setTimeout> | null = null;
+    let failTimer: ReturnType<typeof setTimeout> | null = null;
+    let check: ReturnType<typeof setInterval> | null = null;
+
+    const cleanup = () => {
+      if (warningTimer) clearTimeout(warningTimer);
+      if (failTimer) clearTimeout(failTimer);
+      if (check) clearInterval(check);
+    };
+
     const script = document.createElement('script');
     script.src = 'https://docs.opencv.org/4.8.0/opencv.js';
     script.async = true;
     script.onload = () => {
-      const check = setInterval(() => {
-        if (window.cv?.Mat) { cvReady.current = true; clearInterval(check); setStatus('capturing'); }
+      check = setInterval(() => {
+        if (window.cv?.Mat) {
+          cvReady.current = true;
+          cleanup();
+          setSlowNetworkWarning(false);
+          setStatus('capturing');
+        }
       }, 100);
     };
-    document.body.appendChild(script);
-    return () => { if (animationFrameId.current) cancelAnimationFrame(animationFrameId.current); };
-  }, []);
 
-  useEffect(() => { if (status === 'capturing' && cvReady.current) startCamera(); }, [status]);
+    warningTimer = setTimeout(() => {
+      if (!cvReady.current) setSlowNetworkWarning(true);
+    }, 30_000);
+
+    failTimer = setTimeout(() => {
+      if (!cvReady.current) {
+        cleanup();
+        setSlowNetworkWarning(false);
+        handleError(
+          "OpenCV failed to load. Please check your connection and try refreshing the page.",
+          "opencv_load_failed",
+        );
+        setStatus('error');
+      }
+    }, 90_000);
+
+    document.body.appendChild(script);
+    return () => {
+      cleanup();
+      if (animationFrameId.current) cancelAnimationFrame(animationFrameId.current);
+    };
+  }, [showScanner]);
+
+  // ─── Permission + camera bootstrap when scanner starts ───────────────────
+
+  useEffect(() => {
+    if (!showScanner) return;
+    (async () => {
+      const hasLocation = await checkLocationPermission();
+      if (!hasLocation) {
+        setLocationPermissionDenied(true);
+        handleError(
+          "Location access is needed to verify this product. Please enable it in your settings.",
+          "location_permission_error",
+        );
+        return;
+      }
+      setLocationPermissionDenied(false);
+      setTimeout(() => initLocation(), 300);
+    })();
+  }, [showScanner]);
+
+  useEffect(() => {
+    if (status === 'capturing' && cvReady.current && showScanner) startCamera();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [status, showScanner]);
+
+  useEffect(() => {
+    if (selectedDeviceId) changeStream(selectedDeviceId);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selectedDeviceId]);
 
   // ─── Location ────────────────────────────────────────────────────────────
 
@@ -308,50 +437,110 @@ const CMPage = ({ params }: { params: Promise<{ fingerprintId: string; markerSiz
 
   // ─── Camera ──────────────────────────────────────────────────────────────
 
-  const rankCamera = async (deviceId: string, label: string): Promise<{deviceId:string;score:number}> => {
-    try {
-      const stream = await navigator.mediaDevices.getUserMedia({ video: { deviceId:{exact:deviceId}, width:{ideal:4096}, height:{ideal:4096} } });
-      const track = stream.getVideoTracks()[0];
-      const caps = track.getCapabilities();
-      track.stop(); stream.getTracks().forEach(t => t.stop());
-      let score = ((caps.width?.max??0)*(caps.height?.max??0))/1_000_000;
-      const maxZoom = (caps as any).zoom?.max ?? 1;
-      if (maxZoom > 1) score += maxZoom * 10;
-      const focusModes: string[] = (caps as any).focusMode ?? [];
-      if (focusModes.includes('continuous') || focusModes.includes('auto')) score += 20;
-      const lower = label.toLowerCase();
-      if (lower.includes('ultra')||lower.includes('wide')) score -= 15;
-      else if (lower.includes('tele')) score -= 10;
-      else if (lower.includes('macro')) score += 20;
-      else if (lower.includes('main')||lower.includes('primary')) score += 10;
-      return { deviceId, score };
-    } catch { return { deviceId, score: 0 }; }
+  const selectBestCamera = async (
+    devices: MediaDeviceInfo[],
+  ): Promise<{ deviceId: string; zoomOverride: number | null }> => {
+    const result = await selectBestCameraShared(
+      devices,
+      (_results: CameraCapabilityResult[]) => { /* capabilities logged by helper */ },
+      (message, reason) => handleError(message, reason),
+    );
+    if (result.deviceId) {
+      if (result.maxResolution !== null) {
+        idealResolutionRef.current = result.maxResolution;
+      }
+      setBestCameraId(result.deviceId);
+    }
+    return { deviceId: result.deviceId, zoomOverride: result.zoomOverride };
+  };
+
+  const applyTrackTuning = async (
+    track: MediaStreamTrack,
+    zoomTarget: number,
+  ) => {
+    const capabilities = track.getCapabilities();
+    if ("zoom" in capabilities) {
+      await track.applyConstraints({ advanced: [{ zoom: zoomTarget } as any] }).catch(() => {});
+      setZoomLevel(zoomTarget);
+      zoomLatestRef.current = zoomTarget;
+    }
+    const modes: string[] = (capabilities as any).focusMode ?? [];
+    const mode = modes.includes('continuous') ? 'continuous' : modes.includes('auto') ? 'auto' : null;
+    if (mode) await track.applyConstraints({ advanced: [{ focusMode: mode } as any] }).catch(() => {});
+    if ((capabilities as any).torch) {
+      await track.applyConstraints({ advanced: [{ torch: false } as any] }).catch(() => {});
+      setIsFlashOn(false);
+    }
+    const zoomCap = (capabilities as any).zoom;
+    if (zoomCap) {
+      setZoomRange({ min: zoomCap.min ?? 1, max: zoomCap.max ?? 8 });
+    }
+  };
+
+  const enforceMinResolution = (track: MediaStreamTrack, stream: MediaStream): boolean => {
+    const settings = track.getSettings();
+    const w = settings.width, h = settings.height;
+    if (w !== undefined && h !== undefined && Math.min(w, h) < MIN_CAMERA_RESOLUTION) {
+      stream.getTracks().forEach(t => t.stop());
+      if (videoRef.current) videoRef.current.srcObject = null;
+      handleError(
+        `Your camera's resolution (${w}×${h}px) is too low for accurate scanning. Please use a device with a higher-resolution camera.`,
+        "camera_resolution_unsupported",
+      );
+      setStatus('error');
+      return false;
+    }
+    if (w !== undefined && h !== undefined) {
+      setVideoDimensions({ width: w, height: h });
+    }
+    return true;
   };
 
   const startCamera = async () => {
     try {
-      const initial = await navigator.mediaDevices.getUserMedia({ video: { facingMode:'environment', width:{ideal:3000}, height:{ideal:3000} } });
+      const initial = await navigator.mediaDevices.getUserMedia({
+        video: { facingMode: 'environment', width: { ideal: idealResolutionRef.current }, height: { ideal: idealResolutionRef.current } },
+      });
+
       const allDevices = await navigator.mediaDevices.enumerateDevices();
-      const backCameras = allDevices.filter(d => d.kind==='videoinput' && d.label.toLowerCase().includes('back'));
-      let chosenId: string|null = null;
-      if (backCameras.length > 1) {
+      const backCameras = allDevices.filter(
+        d => d.kind === 'videoinput' && d.label.toLowerCase().includes('back'),
+      );
+      setBackCameraDevices(backCameras);
+
+      let chosenId: string | null = null;
+      let zoomTarget = 4.8;
+
+      if (backCameras.length > 0) {
         initial.getTracks().forEach(t => t.stop());
-        const rankings = await Promise.all(backCameras.map(d => rankCamera(d.deviceId, d.label)));
-        rankings.sort((a,b) => b.score-a.score);
-        chosenId = rankings[0].deviceId;
+        const { deviceId, zoomOverride } = await selectBestCamera(backCameras);
+        if (!deviceId) return;
+        chosenId = deviceId;
+        if (zoomOverride !== null) zoomTarget = zoomOverride;
       }
+
       const stream = chosenId
-        ? await navigator.mediaDevices.getUserMedia({ video: { deviceId:{exact:chosenId}, width:{ideal:3000}, height:{ideal:3000} } })
+        ? await navigator.mediaDevices.getUserMedia({
+            video: { deviceId: { exact: chosenId }, width: { ideal: idealResolutionRef.current }, height: { ideal: idealResolutionRef.current } },
+          })
         : initial;
-      const video = videoRef.current!;
+
+      const video = videoRef.current;
+      if (!video) return;
       video.srcObject = stream;
+
+      const track = stream.getVideoTracks()[0];
+      activeTrackRef.current = track;
+      if (!enforceMinResolution(track, stream)) return;
+
+      if (chosenId) setUiSelectedDeviceId(chosenId);
+
       video.onloadedmetadata = async () => {
         video.play();
         canvasRef.current!.width  = video.videoWidth;
         canvasRef.current!.height = video.videoHeight;
         overlayRef.current!.width  = video.videoWidth;
         overlayRef.current!.height = video.videoHeight;
-        setVideoDimensions({ width: video.videoWidth, height: video.videoHeight });
 
         minPxRef.current = DEFAULT_MIN_PX;
         maxPxRef.current = DEFAULT_MAX_PX;
@@ -361,27 +550,74 @@ const CMPage = ({ params }: { params: Promise<{ fingerprintId: string; markerSiz
         detectionCanvasRef.current = dc;
         detectionCtxRef.current = dc.getContext('2d', { willReadFrequently: true })!;
 
-        const track = stream.getVideoTracks()[0];
-        activeTrackRef.current = track;
-        const caps = track.getCapabilities?.() as any;
-        if (caps?.zoom) {
-          const min = caps.zoom.min??1, max = caps.zoom.max??8;
-          setZoomRange({ min, max });
-          const init = Math.min(4.8, max);
-          setZoomLevel(init);
-          await track.applyConstraints({ advanced:[{zoom:init} as any] }).catch(()=>{});
-        }
-        if (caps?.focusMode) {
-          const modes: string[] = caps.focusMode;
-          const mode = modes.includes('continuous')?'continuous':modes.includes('auto')?'auto':null;
-          if (mode) await track.applyConstraints({ advanced:[{focusMode:mode} as any] }).catch(()=>{});
-        }
+        const maxZoom = (track.getCapabilities() as any).zoom?.max ?? 8;
+        await applyTrackTuning(track, Math.min(zoomTarget, maxZoom));
+
         isRunning.current = true;
         if (animationFrameId.current) cancelAnimationFrame(animationFrameId.current);
         animationFrameId.current = requestAnimationFrame(loop);
-        setTimeout(() => initLocation(), 300);
       };
-    } catch(e) { console.error('Camera error:', e); }
+    } catch (e) {
+      if (e instanceof Error && e.name === "NotAllowedError") {
+        setCameraPermissionDenied(true);
+      } else {
+        handleError(
+          "Unable to start the camera. Make sure no other app is using it, then try again.",
+          "camera_access_error",
+        );
+      }
+    }
+  };
+
+  const changeStream = async (deviceId: string) => {
+    try {
+      if (isFlashOn && videoRef.current?.srcObject) {
+        const oldStream = videoRef.current.srcObject as MediaStream;
+        const oldTrack = oldStream.getVideoTracks()[0];
+        if (oldTrack) await oldTrack.applyConstraints({ advanced: [{ torch: false } as any] }).catch(() => {});
+        setIsFlashOn(false);
+      }
+
+      if (videoRef.current?.srcObject) {
+        const oldStream = videoRef.current.srcObject as MediaStream;
+        oldStream.getTracks().forEach(t => t.stop());
+      }
+
+      const stream = await navigator.mediaDevices.getUserMedia({
+        video: { deviceId: { exact: deviceId }, width: { ideal: idealResolutionRef.current }, height: { ideal: idealResolutionRef.current } },
+        audio: false,
+      });
+
+      if (!videoRef.current) return;
+      videoRef.current.srcObject = stream;
+      const track = stream.getVideoTracks()[0];
+      activeTrackRef.current = track;
+      if (!enforceMinResolution(track, stream)) return;
+      await applyTrackTuning(track, zoomLatestRef.current || 4.8);
+
+      try { localStorage.setItem("cm_deviceId", deviceId); } catch {}
+    } catch (err) {
+      console.error("Failed to start video stream:", err);
+    }
+  };
+
+  const handleDeviceChange = (deviceId: string) => {
+    setSelectedDeviceId(deviceId);
+    setUiSelectedDeviceId(deviceId);
+  };
+
+  const toggleFlash = async () => {
+    const track = activeTrackRef.current;
+    if (!track) return;
+    const caps = track.getCapabilities() as any;
+    if (!caps?.torch) return;
+    const next = !isFlashOn;
+    try {
+      await track.applyConstraints({ advanced: [{ torch: next } as any] });
+      setIsFlashOn(next);
+    } catch (e) {
+      console.error("Failed to toggle flash:", e);
+    }
   };
 
   const handleZoomChange = (val: number) => {
@@ -392,7 +628,7 @@ const CMPage = ({ params }: { params: Promise<{ fingerprintId: string; markerSiz
       const track = activeTrackRef.current;
       if (!track) { zoomPendingRef.current = false; return; }
       zoomPendingRef.current = true;
-      track.applyConstraints({ advanced:[{zoom:v} as any] }).catch(()=>{}).finally(() => {
+      track.applyConstraints({ advanced: [{ zoom: v } as any] }).catch(() => {}).finally(() => {
         zoomPendingRef.current = false;
         if (zoomLatestRef.current !== v) applyZoom(zoomLatestRef.current);
       });
@@ -400,12 +636,12 @@ const CMPage = ({ params }: { params: Promise<{ fingerprintId: string; markerSiz
     applyZoom(val);
   };
 
-  // ─── CV Pipeline ─────────────────────────────────────────────────────────
+  // ─── CV Pipeline (unchanged) ─────────────────────────────────────────────
 
   const applyPerspective = (
     sourceCanvas: HTMLCanvasElement, corners: any, cropRect: any,
   ): HTMLCanvasElement | null => {
-    if (!window.cv) return null;
+    if (!window.cv || !sizeConfig) return null;
     const cv = window.cv;
     const T = sizeConfig.alignmentSize;
     let srcMat: any, srcPts: any, dstPts: any, M: any, dst: any;
@@ -427,6 +663,7 @@ const CMPage = ({ params }: { params: Promise<{ fingerprintId: string; markerSiz
   };
 
   const correctOrientation = (canvas: HTMLCanvasElement, orientation: number): HTMLCanvasElement => {
+    if (!sizeConfig) return canvas;
     const T = sizeConfig.alignmentSize;
     if (orientation === 0) return canvas;
     const out = document.createElement('canvas');
@@ -441,12 +678,11 @@ const CMPage = ({ params }: { params: Promise<{ fingerprintId: string; markerSiz
   };
 
   const eccAlign = (oriented: HTMLCanvasElement): HTMLCanvasElement => {
-    if (!referenceCanvasRef.current) return oriented;
-    const W      = sizeConfig.alignmentSize;   // full working size (e.g. 500 for 'f')
-    const ECC_S  = sizeConfig.markerSize;      // downscale for ECC  (e.g. 125 for 'f')
-    const ECC_SCALE = sizeConfig.alignmentMultiple; // translation scale-back (e.g. 4)
+    if (!referenceCanvasRef.current || !sizeConfig) return oriented;
+    const W      = sizeConfig.alignmentSize;
+    const ECC_S  = sizeConfig.markerSize;
+    const ECC_SCALE = sizeConfig.alignmentMultiple;
 
-    // Lazy-init normalised reference at ECC_S resolution
     if (!refGrayNormRef.current) {
       const refSmall = document.createElement('canvas');
       refSmall.width = refSmall.height = ECC_S;
@@ -478,7 +714,6 @@ const CMPage = ({ params }: { params: Promise<{ fingerprintId: string; markerSiz
       }
     }
 
-    // Scale translations from ECC_S space back to full alignmentSize space
     const pFull = [...p];
     pFull[2] *= ECC_SCALE;
     pFull[5] *= ECC_SCALE;
@@ -488,9 +723,8 @@ const CMPage = ({ params }: { params: Promise<{ fingerprintId: string; markerSiz
     return eccGrayToCanvas(aligned, W, W);
   };
 
-  // ─── Binary extraction ───────────────────────────────────────────────────
-
   const binarizeAndExtract = (aligned: HTMLCanvasElement): number[] | null => {
+    if (!sizeConfig) return null;
     const cv = window.cv;
     const A  = sizeConfig.alignmentSize;
     const S  = sizeConfig.markerSize;
@@ -521,8 +755,6 @@ const CMPage = ({ params }: { params: Promise<{ fingerprintId: string; markerSiz
   const computeFrameMetadata = (frames: number[][]): { fft_magnitude: number; ecc_score: number; std_dev: number; snr: number; entropy: number }[] => {
     if (frames.length === 0) return [];
     const n = frames[0].length;
-
-    // Mean frame for ecc_score (cosine similarity reference)
     const meanFrame = new Float32Array(n);
     for (const frame of frames)
       for (let i = 0; i < n; i++) meanFrame[i] += frame[i] / frames.length;
@@ -563,7 +795,7 @@ const CMPage = ({ params }: { params: Promise<{ fingerprintId: string; markerSiz
       body.latitude  = locationRef.current.latitude;
       body.longitude = locationRef.current.longitude;
     }
-    const res = await fetch('https://api.witomark.com/api/fingerprints/cm/frames/', {
+    const res = await fetch(`${baseURL}/fingerprints/cm/frames/`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body),
@@ -574,23 +806,6 @@ const CMPage = ({ params }: { params: Promise<{ fingerprintId: string; markerSiz
   };
 
   // ─── Detection ───────────────────────────────────────────────────────────
-
-  const drawGuideMessage = (ctx: CanvasRenderingContext2D, message: string, width: number, height: number, bg: string) => {
-    const sf = Math.min(width, height) / 1600;
-    const fs = 60*sf, pad = 80*sf, bm = 100*sf, r = 30*sf, btnH = 100*sf;
-    ctx.font = `bold ${fs}px Arial, sans-serif`;
-    const tw = ctx.measureText(message).width;
-    const btnW = Math.min(Math.max(tw+pad, 200*sf), width-40);
-    const btnX = (width-btnW)/2, btnY = height-btnH-bm;
-    ctx.save();
-    ctx.shadowColor = 'rgba(0,0,0,0.2)'; ctx.shadowBlur = 8*sf; ctx.shadowOffsetY = 2*sf;
-    ctx.fillStyle = bg;
-    ctx.beginPath(); ctx.roundRect(btnX, btnY, btnW, btnH, r); ctx.fill();
-    ctx.shadowColor = 'transparent';
-    ctx.fillStyle = '#000000'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
-    ctx.fillText(message, btnX+btnW/2, btnY+btnH/2);
-    ctx.restore();
-  };
 
   const detectMarker = (cv: any, imageData: ImageData): any => {
     let src: any, small: any, gray: any, edges: any, contours: any, hierarchy: any;
@@ -696,13 +911,40 @@ const CMPage = ({ params }: { params: Promise<{ fingerprintId: string; markerSiz
       if (overlayCtx) {
         overlayCtx.clearRect(0, 0, overlayRef.current!.width, overlayRef.current!.height);
         if (detection) {
-          if (detection.size < minPxRef.current)
+          if (detection.size < minPxRef.current) {
             drawGuideMessage(overlayCtx, 'Move closer', video.videoWidth, video.videoHeight, '#FF9500');
-          else if (detection.size > maxPxRef.current)
+          } else if (detection.size > maxPxRef.current) {
             drawGuideMessage(overlayCtx, 'Move back', video.videoWidth, video.videoHeight, '#9747FF');
+          } else {
+            // Marker-in-center check
+            const cx = (detection.corners[0].x + detection.corners[1].x + detection.corners[2].x + detection.corners[3].x) / 4;
+            const cy = (detection.corners[0].y + detection.corners[1].y + detection.corners[2].y + detection.corners[3].y) / 4;
+            const left = (video.videoWidth - CENTER_ZONE) / 2;
+            const top = (video.videoHeight - CENTER_ZONE) / 2;
+            const centered = cx >= left && cx <= left + CENTER_ZONE && cy >= top && cy <= top + CENTER_ZONE;
+            if (!centered) {
+              drawGuideMessage(overlayCtx, 'Center the marker', video.videoWidth, video.videoHeight, '#FF9500');
+            } else if (captureCount > 0) {
+              const pct = Math.round((captureCount / MAX_FRAMES) * 100);
+              drawGuideMessage(overlayCtx, `Scanning... ${pct}%`, video.videoWidth, video.videoHeight, '#1CE882', pct);
+            }
+          }
         }
       }
+
       if (detection && detection.size >= minPxRef.current && detection.size <= maxPxRef.current) {
+        // Center check gates capture too
+        const cx = (detection.corners[0].x + detection.corners[1].x + detection.corners[2].x + detection.corners[3].x) / 4;
+        const cy = (detection.corners[0].y + detection.corners[1].y + detection.corners[2].y + detection.corners[3].y) / 4;
+        const left = (video.videoWidth - CENTER_ZONE) / 2;
+        const top = (video.videoHeight - CENTER_ZONE) / 2;
+        const centered = cx >= left && cx <= left + CENTER_ZONE && cy >= top && cy <= top + CENTER_ZONE;
+        if (!centered) {
+          consecutiveRef.current = 0;
+          animationFrameId.current = requestAnimationFrame(loop);
+          return;
+        }
+
         consecutiveRef.current++;
         if (consecutiveRef.current >= 2) {
           consecutiveRef.current = 0;
@@ -729,7 +971,7 @@ const CMPage = ({ params }: { params: Promise<{ fingerprintId: string; markerSiz
 
           const n = capturedFramesRef.current.length;
           setCaptureCount(n);
-          if (n >= 20) { isRunning.current = false; setStatus('processing'); return; }
+          if (n >= MAX_FRAMES) { isRunning.current = false; setStatus('processing'); return; }
         }
       } else {
         consecutiveRef.current = 0;
@@ -769,7 +1011,7 @@ const CMPage = ({ params }: { params: Promise<{ fingerprintId: string; markerSiz
     }
 
     if (allBinaryArrays.length === 0) {
-      setErrorMsg('Processing failed — no frames could be analyzed');
+      handleError('Processing failed — no frames could be analyzed', 'cm_process_error');
       setStatus('error');
       return;
     }
@@ -777,7 +1019,10 @@ const CMPage = ({ params }: { params: Promise<{ fingerprintId: string; markerSiz
     try {
       const data = await sendBatch(fingerprintId, allBinaryArrays);
       if (data?.error || !data?.final_auth_result) {
-        setErrorMsg(typeof data?.error === 'string' ? data.error : 'Verification failed — please try again');
+        handleError(
+          typeof data?.error === 'string' ? data.error : 'Verification failed — please try again',
+          'cm_api_error',
+        );
         setStatus('error');
         return;
       }
@@ -792,21 +1037,24 @@ const CMPage = ({ params }: { params: Promise<{ fingerprintId: string; markerSiz
           setStatus('done');
           break;
         case 'blurred':
-          setErrorMsg('Blurred scan — try again with better lighting or focus');
+          handleError('Blurred scan — try again with better lighting or focus', 'cm_blurry');
           setStatus('error');
           break;
         default:
-          setErrorMsg('Unknown result — please try again');
+          handleError('Unknown result — please try again', 'cm_unknown_verdict');
           setStatus('error');
       }
     } catch(e) {
       console.error('[API]', e);
-      setErrorMsg('Network error — check your connection and try again');
+      handleError('Network error — check your connection and try again', 'cm_api_error');
       setStatus('error');
     }
   };
 
-  useEffect(() => { if (status === 'processing') processAndSendAllFrames(); }, [status]);
+  useEffect(() => {
+    if (status === 'processing') processAndSendAllFrames();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [status]);
 
   const reset = () => {
     capturedFramesRef.current.forEach(f => { try { f.canvas.width=0; f.canvas.height=0; } catch(_){} });
@@ -823,7 +1071,60 @@ const CMPage = ({ params }: { params: Promise<{ fingerprintId: string; markerSiz
 
   // ─── Render ──────────────────────────────────────────────────────────────
 
-  const guideDimen  = videoDimensions ? Math.min(videoDimensions.width, videoDimensions.height) : 3000;
+  // Invalid-URL gate: marker-size letter must be in MARKER_SIZE_MAP (a-t).
+  if (!isValidLetter) {
+    return (
+      <div className="relative w-full min-h-screen overflow-hidden bg-white">
+        <div className="bg-gray-100 min-h-screen">
+          <InActiveQRLandingPage status="Invalid" />
+        </div>
+      </div>
+    );
+  }
+
+  // Pre-scan landing pages (before showScanner flips true)
+  if (!showScanner) {
+    if (!product) {
+      return (
+        <div className="flex items-center justify-center min-h-screen bg-gray-100">
+          <Loader className="w-8 h-8 animate-spin text-gray-600" />
+        </div>
+      );
+    }
+    if (product.status === 'Active' || product.status === 'Compromised') {
+      return (
+        <div className="relative w-full min-h-screen overflow-hidden bg-white">
+          <div className="bg-gray-100 min-h-screen">
+            <ActiveQRLandingPage
+              status={product.status}
+              productName={product.productName}
+              productDetails={product.productDetails}
+              productImage={product.productImage}
+            />
+            <div className="w-full flex justify-center items-center">
+              <button
+                onClick={() => setShowScanner(true)}
+                className="mt-6 w-60 h-12 flex justify-center items-center gap-2 text-sm bg-[#02bc5f] text-white rounded-full hover:bg-green-600 transition-colors"
+              >
+                {/* eslint-disable-next-line @next/next/no-img-element */}
+                <img src="/camera.png" alt="camera" width="23" height="23" />
+                Scan Marker Fingerprint
+              </button>
+            </div>
+          </div>
+        </div>
+      );
+    }
+    return (
+      <div className="relative w-full min-h-screen overflow-hidden bg-white">
+        <div className="bg-gray-100 min-h-screen">
+          <InActiveQRLandingPage status={product.status} />
+        </div>
+      </div>
+    );
+  }
+
+  const guideDimen = videoDimensions ? Math.min(videoDimensions.width, videoDimensions.height) : 3000;
   const guideSizePx = (DEFAULT_TARGET_PX / guideDimen) * 384;
 
   return (
@@ -831,7 +1132,6 @@ const CMPage = ({ params }: { params: Promise<{ fingerprintId: string; markerSiz
       <div className="min-h-screen bg-gray-50">
         <div className="max-w-md mx-auto p-4">
           <div className="text-center mb-6">
-            {/* eslint-disable-next-line @next/next/no-img-element */}
             <h1 className="text-2xl font-bold text-gray-800">Scan and verify</h1>
             <p className="text-[1rem] text-gray-600 mt-1">Fit the marker perfectly in the square guide</p>
           </div>
@@ -854,7 +1154,109 @@ const CMPage = ({ params }: { params: Promise<{ fingerprintId: string; markerSiz
                 </div>
               </>
             )}
+
+            <PermissionStatus />
+
+            {locationPermissionDenied && (
+              <div className="absolute inset-0 z-50 bg-[#edeefe] text-gray-900 flex flex-col items-center justify-center p-10 rounded-xl">
+                <div className="flex gap-3">
+                  <div className="flex items-start">
+                    {/* eslint-disable-next-line @next/next/no-img-element */}
+                    <img src="/location.png" alt="location" width={60} height={30} />
+                  </div>
+                  <div className="flex flex-col items-start">
+                    <p className="font-semibold text-sm mb-1">Location access required</p>
+                    <p className="text-sm">
+                      To verify products, we need your location. On iPhone, location must be enabled in <strong>two places</strong>:
+                      Settings → Privacy → Location Services (master switch), and then for your browser under Settings → [Browser] → Location.
+                    </p>
+                    <a
+                      href={/Safari/.test(navigator.userAgent) && !/Chrome/.test(navigator.userAgent)
+                        ? "https://support.apple.com/guide/iphone/control-the-location-information-you-share-iph3dd5f9be/ios"
+                        : "https://support.google.com/chrome/answer/142065?hl=en"}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="text-blue-600 text-sm mt-2"
+                    >
+                      How do I enable location?
+                    </a>
+                    <button onClick={() => window.location.reload()} className="mt-4 px-4 py-2 bg-[#4553ED] text-white rounded-lg hover:bg-blue-700">
+                      Retry
+                    </button>
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {cameraPermissionDenied && (
+              <div className="absolute inset-0 z-50 bg-[#edeefe] text-gray-900 flex flex-col items-center justify-center p-10 rounded-xl">
+                <div className="flex gap-3">
+                  <div className="flex items-start">
+                    {/* eslint-disable-next-line @next/next/no-img-element */}
+                    <img src="/no-camera.png" alt="camera blocked" width={60} height={60} />
+                  </div>
+                  <div className="flex flex-col items-start">
+                    <p className="font-semibold text-sm mb-1">Camera access required</p>
+                    <p className="text-sm">
+                      {/CriOS/.test(navigator.userAgent)
+                        ? "Chrome needs camera permission on your iPhone. Go to iOS Settings → Chrome → Camera and enable it — or open this page in Safari instead (Safari has camera access by default)."
+                        : /iPhone|iPad|iPod/.test(navigator.userAgent)
+                          ? "Your browser needs camera access. Go to iOS Settings → [your browser] → Camera and enable it, then tap Retry."
+                          : "Camera access was denied. Please allow camera access in your browser or device settings, then tap Retry."}
+                    </p>
+                    <button onClick={() => window.location.reload()} className="mt-4 px-4 py-2 bg-[#4553ED] text-white rounded-lg hover:bg-blue-700">
+                      Retry
+                    </button>
+                  </div>
+                </div>
+              </div>
+            )}
           </div>
+
+          {/* Flash toggle */}
+          {activeTrackRef.current && (activeTrackRef.current.getCapabilities() as any)?.torch && (
+            <div className="flex justify-center mt-3">
+              <button
+                onClick={toggleFlash}
+                className={`px-4 py-2 text-sm rounded-full ${isFlashOn ? 'bg-yellow-400 text-black' : 'bg-gray-200 text-gray-700'}`}
+              >
+                {isFlashOn ? 'Flash: On' : 'Flash: Off'}
+              </button>
+            </div>
+          )}
+
+          {/* Camera picker */}
+          {backCameraDevices.length > 1 && (
+            <div className="mt-1">
+              <p className="text-center text-md text-gray-700">
+                Auto-selected best camera. Switch if needed.
+              </p>
+              <div className="grid grid-cols-3 gap-4 mt-4 px-10 w-full">
+                {backCameraDevices.map((device, index) => {
+                  const isActive = uiSelectedDeviceId === device.deviceId;
+                  const isBest = bestCameraId === device.deviceId;
+                  return (
+                    <button
+                      key={device.deviceId}
+                      onClick={() => handleDeviceChange(device.deviceId)}
+                      className={`relative py-2 rounded-full border transition ${
+                        isActive
+                          ? "border-[#4553ED] border-2 text-[#4553ED] bg-gray-200"
+                          : "border-transparent text-gray-500 bg-gray-200 hover:bg-gray-300"
+                      }`}
+                    >
+                      Cam {index + 1}
+                      {isBest && (
+                        <span className="absolute -top-2 -right-2 bg-green-500 text-white text-xs px-2 py-0.5 rounded-full font-semibold">
+                          Best
+                        </span>
+                      )}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
 
           {zoomRange.max > zoomRange.min && (
             <div className="mt-3 px-1">
@@ -867,25 +1269,23 @@ const CMPage = ({ params }: { params: Promise<{ fingerprintId: string; markerSiz
             </div>
           )}
 
-          {status === 'capturing' && captureCount > 0 && (
-            <div className="bg-white mt-5 border border-gray-300 rounded-2xl p-4">
-              <div className="flex items-center justify-between mb-2">
-                <span className="text-sm font-semibold text-black">Capturing frames</span>
-                <span className="text-sm font-bold text-black">{captureCount}/20</span>
-              </div>
-              <div className="w-full h-2 rounded-full bg-gray-200 overflow-hidden">
-                <div className="h-full rounded-full transition-all duration-200"
-                  style={{ width:`${Math.round((captureCount/20)*100)}%`, backgroundColor:'#1CE882' }} />
-              </div>
-            </div>
-          )}
-
           {status === 'processing' && (
             <div className="bg-white mt-5 border border-gray-300 rounded-2xl p-4 flex items-center gap-4">
               <div className="w-12 h-12 flex items-center justify-center">
                 <Loader className="w-8 h-8 animate-spin text-blue-500" />
               </div>
-              <h4 className="text-[#000000] text-center font-bold text-[1.2rem]">Analyzing Marker Fingerprint</h4>
+              <div>
+                <h4 className="text-[#000000] font-bold text-[1.2rem]">Analyzing Marker Fingerprint</h4>
+                {slowNetworkWarning && (
+                  <p className="text-gray-500 text-xs mt-1">Taking longer due to poor network connection</p>
+                )}
+              </div>
+            </div>
+          )}
+
+          {status === 'capturing' && slowNetworkWarning && (
+            <div className="bg-amber-50 mt-5 border border-amber-200 rounded-2xl p-4">
+              <p className="text-amber-700 text-sm">Taking longer than expected to load — check your connection.</p>
             </div>
           )}
 
@@ -929,10 +1329,19 @@ const CMPage = ({ params }: { params: Promise<{ fingerprintId: string; markerSiz
           )}
 
           {(status === 'done' || status === 'error') && (
-            <button onClick={reset}
-              className="mt-4 px-12 mx-auto py-4 flex justify-center items-center gap-2 text-[1rem] bg-[#02bc5f] text-white rounded-full hover:bg-green-600 transition-colors">
-              Scan Again
-            </button>
+            <div className="w-full flex justify-center items-center">
+              <button onClick={reset}
+                className="mt-4 px-[3rem] mx-auto py-[1rem] flex justify-center items-center gap-2 text-[1rem] bg-[#02bc5f] text-white rounded-full hover:bg-green-600 transition-colors">
+                Scan Again
+              </button>
+            </div>
+          )}
+
+          {referenceId && (status === 'done' || status === 'error') && (
+            <div className="my-4 text-xs text-gray-500 flex items-center justify-center gap-2">
+              <span className="tracking-wide">Ref ID:</span>
+              <span className="select-all">{referenceId}</span>
+            </div>
           )}
 
           {showDebug && (
