@@ -304,21 +304,23 @@ const CMPage = ({ params }: { params: Promise<{ fingerprintId: string; markerSiz
 
   useEffect(() => {
     if (!isValidLetter) return;
-    (async () => {
-      try {
-        const response = await fetch(`${baseURL}/verify-fingerprint/${fingerprintId}/`);
-        const data = await response.json();
-        setProduct({
-          productName: data.product_name,
-          productDetails: data?.product_description,
-          status: data.status,
-          productImage: data.product_image,
-        });
-      } catch (error) {
-        console.error("Error fetching product:", error);
-        setProduct({ status: "Invalid" });
-      }
-    })();
+    // TODO: re-enable once /verify-fingerprint/ supports CM fingerprint IDs on the backend.
+    // (async () => {
+    //   try {
+    //     const response = await fetch(`${baseURL}/verify-fingerprint/${fingerprintId}/`);
+    //     const data = await response.json();
+    //     setProduct({
+    //       productName: data.product_name,
+    //       productDetails: data?.product_description,
+    //       status: data.status,
+    //       productImage: data.product_image,
+    //     });
+    //   } catch (error) {
+    //     console.error("Error fetching product:", error);
+    //     setProduct({ status: "Invalid" });
+    //   }
+    // })();
+    setProduct({ status: "Active" });
   }, [fingerprintId, isValidLetter]);
 
   // ─── Reference canvas (marker template) ──────────────────────────────────
