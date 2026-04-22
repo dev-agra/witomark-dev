@@ -1,46 +1,18 @@
-import { createEvent, EventType } from "@/lib/events";
-import { resetIdleLoopTimer } from "@/lib/idle-tracker";
-import { useSession } from "@/lib/session-context";
-import { debounce } from "@/utils/debounce";
-import Link from "next/link";
 import Image from "next/image";
 
 interface Props {
-    slug: string;
     status: string;
     productImage?: string;
     productName?: string;
     productDetails?: string;
-    setShowScanner: React.Dispatch<React.SetStateAction<boolean>>;
 }
 
 const ActiveQRLandingPage: React.FC<Props> = ({
-    slug,
     status,
     productImage,
     productDetails,
     productName,
-    setShowScanner,
 }) => {
-    const { sessionId, currentSubsessionId } = useSession();
-    const debouncedCreateEvent = debounce(createEvent, 300);
-
-    const handleClick = async () => {
-        if (sessionId && currentSubsessionId) {
-            setShowScanner(true);
-            resetIdleLoopTimer();
-            debouncedCreateEvent({
-                session_id: sessionId,
-                subsession_id: currentSubsessionId,
-                event_type: EventType.CTA,
-                event_details: {
-                    action: "moved_to_scan_app",
-                    button_id: "scan_button",
-                    page: "landing_page",
-                },
-            });
-        }
-    };
     return (
         <div
             className={`bg-gray-100 overflow-hidden w-full text-black max-h-screen
@@ -111,15 +83,6 @@ const ActiveQRLandingPage: React.FC<Props> = ({
                             Scan the QR Fingerprint and verify whether the product is genuine or not
                         </p>
                     </div>
-                    {/* <Link
-                        href={``}
-                        onClick={handleClick}
-                        className="mt-6 w-60 h-12 flex justify-center items-center gap-2 text-sm bg-[#02bc5f] 
-                        text-white rounded-full hover:bg-green-600 transition-colors"
-                    >
-                        <img src="/camera.png" alt="camera" width="23" height="23" />
-                        Scan QR Fingerprint
-                    </Link> */}
                 </div>
             </div>
         </div>

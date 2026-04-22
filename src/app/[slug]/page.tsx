@@ -11,6 +11,7 @@ import {
   getUserLocation,
   Coordinates,
   reverseGeocode,
+  checkLocationPermission,
 } from "../../utils/location";
 import PermissionStatus from "../../components/PermissionStatus";
 import { baseURL } from "@/utils/constants";
@@ -18,6 +19,11 @@ import qrcode from "qrcode-generator";
 import { useParams } from "next/navigation";
 import ActiveQRLandingPage from "@/components/ActiveQRLandingPage";
 import InActiveQRLandingPage from "@/components/InActiveQRLandingPage";
+import {
+  selectBestCamera as selectBestCameraShared,
+  CameraCapabilityResult,
+} from "@/lib/camera";
+import { drawGuideMessage as drawGuideMessageShared } from "@/lib/scanner-ui";
 
 declare global {
   interface Window {
@@ -91,6 +97,13 @@ const SETTINGS: ScanningSettings = {
 };
 
 const MIN_CAMERA_RESOLUTION = 3000;
+
+// Valid QR grid-size letters — the route letter must be one of these, else
+// the URL is considered invalid and we render the inactive landing page.
+const VALID_QR_LETTERS = new Set([
+  "a", "b", "c", "d", "e", "f", "g", "h",
+  "i", "j", "k", "l", "m", "n", "o", "p",
+]);
 
 // QR constants
 const QR_MODULES = 37; // Version 5 QR = 37×37 modules
@@ -279,60 +292,18 @@ const QRScanner = () => {
   // ---- Effects ----
 
   useEffect(() => {
-    const verifyLocationWithGeolocation = (): Promise<boolean> => {
-      return new Promise((resolve) => {
-        navigator.geolocation.getCurrentPosition(
-          () => resolve(true),
-          (error) => resolve(error.code !== 1),
-          { timeout: 5000 },
+    const ensureLocationPermission = async () => {
+      const hasAccess = await checkLocationPermission();
+      if (!hasAccess) {
+        setLocationPermissionDenied(true);
+        handleError(
+          "Location access is needed to verify this product. Please enable it in your settings.",
+          "location_permission_error",
         );
-      });
-    };
-
-    const checkLocationPermission = async () => {
-      try {
-        const result = await navigator.permissions.query({
-          name: "geolocation",
-        });
-
-        if (result.state === "granted") {
-          // Trust the Permissions API — calling getCurrentPosition again triggers an extra iOS dialog
-          setLocationPermissionDenied(false);
-          return true;
-        }
-
-        if (result.state === "denied") {
-          // Safari sometimes reports 'denied' incorrectly — verify with actual call
-          const hasAccess = await verifyLocationWithGeolocation();
-          if (hasAccess) {
-            setLocationPermissionDenied(false);
-            return true;
-          }
-          setLocationPermissionDenied(true);
-          handleError(
-            "Location access is needed to verify this product. Please enable it in your settings.",
-            "location_permission_error",
-          );
-          return false;
-        }
-
-        // 'prompt' — trigger the permission dialog
-        const hasAccess = await verifyLocationWithGeolocation();
-        if (!hasAccess) {
-          setLocationPermissionDenied(true);
-          handleError(
-            "Location access is needed to verify this product. Please enable it in your settings.",
-            "location_permission_error",
-          );
-          return false;
-        }
+      } else {
         setLocationPermissionDenied(false);
-        return true;
-      } catch {
-        const hasAccess = await verifyLocationWithGeolocation();
-        if (!hasAccess) setLocationPermissionDenied(true);
-        return hasAccess;
       }
+      return hasAccess;
     };
 
     if (showScanner) {
@@ -342,7 +313,7 @@ const QRScanner = () => {
       openCVInit();
       zxingWasmInit();
 
-      checkLocationPermission().then((hasLocation) => {
+      ensureLocationPermission().then((hasLocation) => {
         if (!hasLocation) {
           console.error("Cannot proceed without location permission");
           return;
@@ -475,151 +446,31 @@ const QRScanner = () => {
 
   // ---- Camera Functions ----
 
-  // Fetch capabilities for a single camera by briefly opening a stream.
-  const fetchCameraCapabilities = async (
-    deviceId: string,
-    label: string,
-  ): Promise<{
-    deviceId: string;
-    label: string;
-    capabilities: any;
-    error?: string;
-  }> => {
-    try {
-      const stream = await navigator.mediaDevices.getUserMedia({
-        video: {
-          deviceId: { exact: deviceId },
-          width: { ideal: 4096 },
-          height: { ideal: 4096 },
-        },
-      });
-      const track = stream.getVideoTracks()[0];
-      const capabilities = track.getCapabilities();
-      track.stop();
-      stream.getTracks().forEach((t) => t.stop());
-      return { deviceId, label, capabilities };
-    } catch (error: any) {
-      console.error(`Failed to get capabilities for ${label}:`, error?.message);
-      return { deviceId, label, capabilities: null, error: error?.message };
-    }
-  };
-
-  // Select the best back camera using a deterministic 5-step filter:
-  // 1. All back cameras
-  // 2. Eliminate those below 3000px min resolution
-  // 3. Eliminate those with focusDistance.min > 0.20 (telephoto)
-  // 4. Pick highest focus range; if max unavailable use label heuristic
-  // 5. If selected camera's minFocus > 0.15, bump zoom to 3.2x
   const selectBestCamera = async (
     devices: MediaDeviceInfo[],
   ): Promise<{ deviceId: string; zoomOverride: number | null }> => {
-    if (devices.length === 0) return { deviceId: "", zoomOverride: null };
-
-    const results: {
-      deviceId: string;
-      label: string;
-      capabilities: any;
-      error?: string;
-    }[] = [];
-    for (const device of devices) {
-      const result = await fetchCameraCapabilities(
-        device.deviceId,
-        device.label,
-      );
-      results.push(result);
-      await new Promise((resolve) => setTimeout(resolve, 100));
-    }
-
-    setCameraCapabilities(
-      results.map((r) => ({
-        deviceId: r.deviceId,
-        label: r.label,
-        capabilities: r.capabilities,
-        score: 0,
-        error: r.error,
-      })),
+    const result = await selectBestCameraShared(
+      devices,
+      (results: CameraCapabilityResult[]) => {
+        setCameraCapabilities(
+          results.map((r) => ({
+            deviceId: r.deviceId,
+            label: r.label,
+            capabilities: r.capabilities,
+            score: 0,
+            error: r.error,
+          })),
+        );
+      },
+      (message, reason) => handleError(message, reason),
     );
-
-    const validResults = results.filter((r) => r.capabilities !== null);
-
-    const MIN_RES = 3000;
-    const highResResults = validResults.filter((r) => {
-      const maxW = r.capabilities.width?.max ?? 0;
-      const maxH = r.capabilities.height?.max ?? 0;
-      return Math.min(maxW, maxH) >= MIN_RES;
-    });
-
-    if (highResResults.length === 0) {
-      handleError(
-        "Your device camera does not meet the minimum resolution requirement for scanning.",
-        "camera_resolution_unsupported",
-      );
-      return { deviceId: "", zoomOverride: null };
+    if (result.deviceId) {
+      if (result.maxResolution !== null) {
+        idealResolutionRef.current = result.maxResolution;
+      }
+      setBestCameraId(result.deviceId);
     }
-
-    const focusResults = highResResults.filter((r) => {
-      const focusMin = r.capabilities.focusDistance?.min;
-      if (focusMin === undefined) return false;
-      return focusMin <= 0.2;
-    });
-
-    if (focusResults.length === 0) {
-      handleError(
-        "No suitable camera found on this device. Please try a different device.",
-        "camera_focus_unsupported",
-      );
-      return { deviceId: "", zoomOverride: null };
-    }
-
-    const hasMaxFocus = focusResults.some(
-      (r) => r.capabilities.focusDistance?.max !== undefined,
-    );
-
-    let selected: { deviceId: string; label: string; capabilities: any };
-    if (hasMaxFocus) {
-      selected = focusResults.reduce((best, r) => {
-        const rMax = r.capabilities.focusDistance?.max;
-        const rMin = r.capabilities.focusDistance?.min ?? 0;
-        const rRange = rMax !== undefined ? rMax - rMin : -1;
-        const bMax = best.capabilities.focusDistance?.max;
-        const bMin = best.capabilities.focusDistance?.min ?? 0;
-        const bRange = bMax !== undefined ? bMax - bMin : -1;
-        return rRange > bRange ? r : best;
-      });
-    } else {
-      const excluded = ["ultra wide", "wide", "dual wide", "telephoto"];
-      const isClean = (label: string) => {
-        const l = label.toLowerCase();
-        return !excluded.some((e) => l.includes(e));
-      };
-      const backCamera = focusResults.find(
-        (r) => r.label.toLowerCase() === "back camera",
-      );
-      const cleanCamera = focusResults.find((r) => isClean(r.label));
-      selected = backCamera ?? cleanCamera ?? focusResults[0];
-    }
-
-    console.log(
-      `[Camera] Selected: "${selected.label}" (deviceId: ${selected.deviceId})`,
-    );
-
-    const minFocus = selected.capabilities.focusDistance?.min ?? 0;
-    let zoomOverride: number | null = null;
-    if (minFocus > 0.15) {
-      const maxZoom = selected.capabilities.zoom?.max ?? 3.2;
-      zoomOverride = Math.min(3.2, maxZoom);
-      console.log(
-        `[Camera] minFocus=${minFocus} > 0.15, bumping zoom to ${zoomOverride}x`,
-      );
-    }
-
-    const maxW = selected.capabilities.width?.max ?? idealResolutionRef.current;
-    const maxH =
-      selected.capabilities.height?.max ?? idealResolutionRef.current;
-    idealResolutionRef.current = Math.min(maxW, maxH);
-
-    setBestCameraId(selected.deviceId);
-    return { deviceId: selected.deviceId, zoomOverride };
+    return { deviceId: result.deviceId, zoomOverride: result.zoomOverride };
   };
 
   const setupCamera = async () => {
@@ -2188,100 +2039,7 @@ const QRScanner = () => {
 
   // ---- Drawing ----
 
-  const drawGuideMessage = (
-    ctx: CanvasRenderingContext2D,
-    message: string,
-    width: number,
-    height: number,
-    bg: string,
-    progress?: number,
-  ) => {
-    const REFERENCE_RESOLUTION = 1600;
-    const scaleFactor = Math.min(width, height) / REFERENCE_RESOLUTION;
-
-    const fontSize = 60 * scaleFactor;
-    const padding = 80 * scaleFactor;
-    const minButtonWidth = 200 * scaleFactor;
-    const marginFromEdge = 40 * scaleFactor;
-    const baseButtonHeight = 100 * scaleFactor;
-    const extendedButtonHeight = 140 * scaleFactor;
-    const bottomMargin = 100 * scaleFactor;
-    const cornerRadius = 30 * scaleFactor;
-
-    ctx.font = `bold ${fontSize}px Arial, sans-serif`;
-
-    const textWidth = ctx.measureText(message).width;
-
-    const buttonWidth = Math.min(
-      Math.max(textWidth + padding, minButtonWidth),
-      width - marginFromEdge,
-    );
-    const buttonHeight =
-      progress !== undefined ? extendedButtonHeight : baseButtonHeight;
-    const buttonX = (width - buttonWidth) / 2;
-    const buttonY = height - buttonHeight - bottomMargin;
-
-    ctx.save();
-
-    ctx.imageSmoothingEnabled = true;
-    ctx.imageSmoothingQuality = "high";
-
-    ctx.shadowColor = "rgba(0, 0, 0, 0.2)";
-    ctx.shadowBlur = 8 * scaleFactor;
-    ctx.shadowOffsetY = 2 * scaleFactor;
-
-    ctx.fillStyle = bg;
-    ctx.beginPath();
-    ctx.roundRect(buttonX, buttonY, buttonWidth, buttonHeight, cornerRadius);
-    ctx.fill();
-
-    ctx.shadowColor = "transparent";
-
-    ctx.fillStyle = "#000000";
-    ctx.font = `bold ${fontSize}px Arial, sans-serif`;
-    ctx.textAlign = "center";
-    ctx.textBaseline = "middle";
-
-    const textY =
-      progress !== undefined
-        ? buttonY + 40 * scaleFactor
-        : buttonY + buttonHeight / 2;
-    ctx.fillText(message, buttonX + buttonWidth / 2, textY);
-
-    if (progress !== undefined) {
-      const progressBarPadding = 20 * scaleFactor;
-      const progressBarWidth = buttonWidth - 40 * scaleFactor;
-      const progressBarHeight = 20 * scaleFactor;
-      const progressBarX = buttonX + progressBarPadding;
-      const progressBarY = buttonY + buttonHeight - 50 * scaleFactor;
-      const progressBarRadius = 10 * scaleFactor;
-
-      ctx.fillStyle = "rgba(0, 0, 0, 0.2)";
-      ctx.beginPath();
-      ctx.roundRect(
-        progressBarX,
-        progressBarY,
-        progressBarWidth,
-        progressBarHeight,
-        progressBarRadius,
-      );
-      ctx.fill();
-
-      const progressWidth = (progressBarWidth * progress) / 100;
-      ctx.fillStyle = "#000000";
-      ctx.beginPath();
-      ctx.roundRect(
-        progressBarX,
-        progressBarY,
-        progressWidth,
-        progressBarHeight,
-        progressBarRadius,
-      );
-      ctx.fill();
-    }
-
-    ctx.restore();
-  };
+  const drawGuideMessage = drawGuideMessageShared;
 
   // ---- Handlers ----
 
@@ -2296,6 +2054,21 @@ const QRScanner = () => {
   };
 
   // ---- Render ----
+
+  // Invalid-URL gate: the prod QR URL shape is witomark.com/{id}/{letter}
+  // where {letter} is one of the valid grid-size letters (a-p). If the route
+  // letter is missing or not in the map, render the inactive landing page.
+  const routeLetter =
+    typeof params.letter === "string" ? params.letter : undefined;
+  if (!routeLetter || !VALID_QR_LETTERS.has(routeLetter)) {
+    return (
+      <div className="relative w-full min-h-screen overflow-hidden bg-white">
+        <div className="bg-gray-100 min-h-screen">
+          <InActiveQRLandingPage status="Invalid" />
+        </div>
+      </div>
+    );
+  }
 
   const guideDimen =
     typeof dimen === "object" &&
@@ -2321,12 +2094,10 @@ const QRScanner = () => {
               product.status === "Compromised" ? (
                 <div>
                   <ActiveQRLandingPage
-                    slug={params.slug as string}
                     status={product.status}
                     productName={product.productName}
                     productDetails={product.productDetails}
                     productImage={product.productImage}
-                    setShowScanner={handleScanClick}
                   />
                   <div className="w-full flex justify-center items-center">
                     <button
