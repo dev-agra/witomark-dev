@@ -9,12 +9,21 @@ import { Loader } from 'lucide-react';
 
 import { getUserLocation, Coordinates, reverseGeocode } from "../../../utils/location";
 import PermissionStatus from '../../../components/PermissionStatus';
-import { useSession } from '@/lib/session-context';
 import { debounce } from '@/utils/debounce';
-import { EventType } from '@/lib/events';
-import { resetIdleLoopTimer, updateSubsessionId } from '@/lib/idle-tracker';
-import { createSubsession } from '@/lib/subsession';
 import { baseURL } from '@/utils/constants';
+
+// Analytics removed from live flows. Local no-op shims keep testing routes compiling.
+enum EventType { CTA = "CTA", ERROR = "ERROR", IDLE = "IDLE", REQUEST = "REQUEST", RESULT = "RESULT" }
+const useSession = () => ({
+  sessionId: null as string | null,
+  currentSubsessionId: null as string | null,
+  createEvent: (_: unknown) => {},
+  setCurrentSubsessionId: (_: string) => {},
+  metadata: null as null,
+});
+const resetIdleLoopTimer = () => {};
+const updateSubsessionId = (_: string) => {};
+const createSubsession = async (_: string): Promise<string> => "";
 import qrcode from 'qrcode-generator';
 import { useParams } from 'next/navigation';
 import ActiveQRLandingPage from '@/components/ActiveQRLandingPage';
@@ -2154,12 +2163,10 @@ const QRScanner = () => {
               {product.status === 'Active' || product.status === 'Compromised' ? (
                 <div>
                   <ActiveQRLandingPage
-                    slug={params.slug as string}
                     status={product.status}
                     productName={product.productName}
                     productDetails={product.productDetails}
                     productImage={product.productImage}
-                    setShowScanner={handleScanClick}
                   />
                   <div className="w-full flex justify-center items-center">
                     <button
