@@ -238,7 +238,8 @@ const CMPage = ({ params }: { params: Promise<{ fingerprintId: string; markerSiz
   const [product, setProduct] = useState<Product | null>(null);
 
   const [status, setStatus] = useState<"init"|"capturing"|"processing"|"done"|"error">("init");
-  const [captureCount, setCaptureCount] = useState(0);
+  // Capture count is read from capturedFramesRef.current.length so the rAF loop
+  // closure stays fresh; no React state needed.
   const [videoDimensions, setVideoDimensions] = useState<{width:number;height:number}|null>(null);
   const [zoomLevel, setZoomLevel]   = useState(1);
   const [zoomRange, setZoomRange]   = useState({ min: 1, max: 8 });
@@ -608,20 +609,6 @@ const CMPage = ({ params }: { params: Promise<{ fingerprintId: string; markerSiz
     setUiSelectedDeviceId(deviceId);
   };
 
-  const toggleFlash = async () => {
-    const track = activeTrackRef.current;
-    if (!track) return;
-    const caps = track.getCapabilities() as any;
-    if (!caps?.torch) return;
-    const next = !isFlashOn;
-    try {
-      await track.applyConstraints({ advanced: [{ torch: next } as any] });
-      setIsFlashOn(next);
-    } catch (e) {
-      console.error("Failed to toggle flash:", e);
-    }
-  };
-
   const handleZoomChange = (val: number) => {
     setZoomLevel(val);
     zoomLatestRef.current = val;
@@ -910,15 +897,21 @@ const CMPage = ({ params }: { params: Promise<{ fingerprintId: string; markerSiz
 
     try {
       const detection = detectMarker(window.cv, imageData);
+      const capturedSoFar = capturedFramesRef.current.length;
+
       if (overlayCtx) {
         overlayCtx.clearRect(0, 0, overlayRef.current!.width, overlayRef.current!.height);
-        if (detection) {
+        // Once capture has started, prefer the progress message over guides so the
+        // bar doesn't blink in/out as detection drops between frames.
+        if (capturedSoFar > 0 && capturedSoFar < MAX_FRAMES) {
+          const pct = Math.round((capturedSoFar / MAX_FRAMES) * 100);
+          drawGuideMessage(overlayCtx, `Scanning... ${pct}%`, video.videoWidth, video.videoHeight, '#1CE882', pct);
+        } else if (detection) {
           if (detection.size < minPxRef.current) {
             drawGuideMessage(overlayCtx, 'Move closer', video.videoWidth, video.videoHeight, '#FF9500');
           } else if (detection.size > maxPxRef.current) {
             drawGuideMessage(overlayCtx, 'Move back', video.videoWidth, video.videoHeight, '#9747FF');
           } else {
-            // Marker-in-center check
             const cx = (detection.corners[0].x + detection.corners[1].x + detection.corners[2].x + detection.corners[3].x) / 4;
             const cy = (detection.corners[0].y + detection.corners[1].y + detection.corners[2].y + detection.corners[3].y) / 4;
             const left = (video.videoWidth - CENTER_ZONE) / 2;
@@ -926,9 +919,6 @@ const CMPage = ({ params }: { params: Promise<{ fingerprintId: string; markerSiz
             const centered = cx >= left && cx <= left + CENTER_ZONE && cy >= top && cy <= top + CENTER_ZONE;
             if (!centered) {
               drawGuideMessage(overlayCtx, 'Center the marker', video.videoWidth, video.videoHeight, '#FF9500');
-            } else if (captureCount > 0) {
-              const pct = Math.round((captureCount / MAX_FRAMES) * 100);
-              drawGuideMessage(overlayCtx, `Scanning... ${pct}%`, video.videoWidth, video.videoHeight, '#1CE882', pct);
             }
           }
         }
@@ -972,8 +962,16 @@ const CMPage = ({ params }: { params: Promise<{ fingerprintId: string; markerSiz
           });
 
           const n = capturedFramesRef.current.length;
-          setCaptureCount(n);
-          if (n >= MAX_FRAMES) { isRunning.current = false; setStatus('processing'); return; }
+          if (n >= MAX_FRAMES) {
+            isRunning.current = false;
+            // Clear the overlay so the "Scanning... 100%" pill doesn't linger.
+            const oc = overlayRef.current?.getContext('2d');
+            if (oc && overlayRef.current) {
+              oc.clearRect(0, 0, overlayRef.current.width, overlayRef.current.height);
+            }
+            setStatus('processing');
+            return;
+          }
         }
       } else {
         consecutiveRef.current = 0;
@@ -1061,7 +1059,6 @@ const CMPage = ({ params }: { params: Promise<{ fingerprintId: string; markerSiz
   const reset = () => {
     capturedFramesRef.current.forEach(f => { try { f.canvas.width=0; f.canvas.height=0; } catch(_){} });
     capturedFramesRef.current = [];
-    setCaptureCount(0);
     setAuthResult(null);
     setReferenceId(null);
     setErrorMsg(null);
@@ -1215,18 +1212,6 @@ const CMPage = ({ params }: { params: Promise<{ fingerprintId: string; markerSiz
             )}
           </div>
 
-          {/* Flash toggle */}
-          {activeTrackRef.current && (activeTrackRef.current.getCapabilities() as any)?.torch && (
-            <div className="flex justify-center mt-3">
-              <button
-                onClick={toggleFlash}
-                className={`px-4 py-2 text-sm rounded-full ${isFlashOn ? 'bg-yellow-400 text-black' : 'bg-gray-200 text-gray-700'}`}
-              >
-                {isFlashOn ? 'Flash: On' : 'Flash: Off'}
-              </button>
-            </div>
-          )}
-
           {/* Camera picker */}
           {backCameraDevices.length > 1 && (
             <div className="mt-1">
@@ -1256,17 +1241,6 @@ const CMPage = ({ params }: { params: Promise<{ fingerprintId: string; markerSiz
                     </button>
                   );
                 })}
-              </div>
-            </div>
-          )}
-
-          {zoomRange.max > zoomRange.min && (
-            <div className="mt-3 px-1">
-              <div className="flex items-center gap-3">
-                <span className="text-xs text-gray-500 w-10">Zoom</span>
-                <input type="range" min={zoomRange.min} max={zoomRange.max} step={0.1} value={zoomLevel}
-                  onChange={e => handleZoomChange(Number(e.target.value))} className="flex-1 accent-blue-600" />
-                <span className="text-xs font-mono text-gray-700 w-10 text-right">{zoomLevel.toFixed(1)}×</span>
               </div>
             </div>
           )}
@@ -1351,6 +1325,17 @@ const CMPage = ({ params }: { params: Promise<{ fingerprintId: string; markerSiz
               <p className="text-xs font-bold text-black uppercase tracking-widest text-center">
                 Debug panel · double-tap to hide
               </p>
+
+              {zoomRange.max > zoomRange.min && (
+                <div className="bg-white rounded-xl p-3 shadow-sm border border-gray-200">
+                  <p className="text-xs font-bold text-black mb-2">Zoom</p>
+                  <div className="flex items-center gap-3">
+                    <input type="range" min={zoomRange.min} max={zoomRange.max} step={0.1} value={zoomLevel}
+                      onChange={e => handleZoomChange(Number(e.target.value))} className="flex-1 accent-blue-600" />
+                    <span className="text-xs font-mono text-gray-700 w-10 text-right">{zoomLevel.toFixed(1)}×</span>
+                  </div>
+                </div>
+              )}
 
               <div className="bg-white rounded-xl p-3 shadow-sm border border-gray-200 space-y-1">
                 <p className="text-xs font-medium text-black">Fingerprint: <span className="font-mono">{fingerprintId}</span></p>
