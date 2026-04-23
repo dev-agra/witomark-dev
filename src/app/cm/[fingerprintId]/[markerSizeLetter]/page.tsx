@@ -305,23 +305,23 @@ const CMPage = ({ params }: { params: Promise<{ fingerprintId: string; markerSiz
 
   useEffect(() => {
     if (!isValidLetter) return;
-    // TODO: re-enable once /verify-fingerprint/ supports CM fingerprint IDs on the backend.
-    // (async () => {
-    //   try {
-    //     const response = await fetch(`${baseURL}/verify-fingerprint/${fingerprintId}/`);
-    //     const data = await response.json();
-    //     setProduct({
-    //       productName: data.product_name,
-    //       productDetails: data?.product_description,
-    //       status: data.status,
-    //       productImage: data.product_image,
-    //     });
-    //   } catch (error) {
-    //     console.error("Error fetching product:", error);
-    //     setProduct({ status: "Invalid" });
-    //   }
-    // })();
-    setProduct({ status: "Active" });
+    (async () => {
+      try {
+        const response = await fetch(
+          `${baseURL}/fingerprints/authenticate-cm-fingerprint/${fingerprintId}/`,
+        );
+        const data = await response.json();
+        setProduct({
+          productName: data.product_name,
+          productDetails: data?.product_description,
+          status: data.status,
+          productImage: data.product_image,
+        });
+      } catch (error) {
+        console.error("Error fetching product:", error);
+        setProduct({ status: "Invalid" });
+      }
+    })();
   }, [fingerprintId, isValidLetter]);
 
   // ─── Reference canvas (marker template) ──────────────────────────────────
@@ -784,7 +784,7 @@ const CMPage = ({ params }: { params: Promise<{ fingerprintId: string; markerSiz
       body.latitude  = locationRef.current.latitude;
       body.longitude = locationRef.current.longitude;
     }
-    const res = await fetch(`${baseURL}/fingerprints/cm/frames/`, {
+    const res = await fetch(`${baseURL}/fingerprints/cm-details/frames/`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body),
