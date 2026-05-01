@@ -219,7 +219,7 @@ const QRScanner = () => {
     (async () => {
       try {
         const response = await fetch(
-          `${baseURL}/verify-fingerprint/${params.slug}/`,
+          `${baseURL}/fingerprints/authenticate-qr-fingerprint/${params.slug}/`,
         );
         const data = await response.json();
         setProduct({
@@ -537,6 +537,18 @@ const QRScanner = () => {
       const activeStream = videoRef.current?.srcObject as MediaStream;
       if (activeStream) {
         const track = activeStream.getVideoTracks()[0];
+
+        const onTrackInterrupted = () => {
+          if (!shouldContinueProcessing.current) return;
+          shouldContinueProcessing.current = false;
+          handleError(
+            "Camera was interrupted — it may be in use in another tab or app. Tap Retry.",
+            "camera_interrupted",
+          );
+        };
+        track.onmute = onTrackInterrupted;
+        track.onended = onTrackInterrupted;
+
         const capabilities = track.getCapabilities();
 
         if (cameraCapabilities.length === 0 && filteredDevices.length > 0) {
@@ -626,6 +638,11 @@ const QRScanner = () => {
     } catch (error) {
       if (error instanceof Error && error.name === "NotAllowedError") {
         setCameraPermissionDenied(true);
+      } else if (error instanceof Error && error.name === "NotReadableError") {
+        handleError(
+          "Camera is in use in another tab or app. Close it and tap Retry.",
+          "camera_in_use",
+        );
       } else {
         handleError(
           "Unable to start the camera. Make sure no other app is using it, then try again.",
@@ -1651,7 +1668,7 @@ const QRScanner = () => {
       body.longitude = locationRef.current.longitude;
     }
 
-    const resp = await fetch(`${baseURL}/fingerprints/hybrid/frames/`, {
+    const resp = await fetch(`${baseURL}/fingerprints/qr-details/frames/`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(body),

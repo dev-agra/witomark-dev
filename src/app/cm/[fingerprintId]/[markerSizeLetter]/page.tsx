@@ -21,26 +21,26 @@ declare global {
 }
 
 const MARKER_SIZE_MAP: Record<string, { markerSize: number; borderWidth: number; whiteBorderWidth: number; smallBlackSquareSize: number; alignmentMultiple: number; alignmentSize: number }> = {
-  a: { markerSize: 152, borderWidth: 11, whiteBorderWidth: 7, smallBlackSquareSize: 22, alignmentMultiple: 3, alignmentSize: 456 },
-  b: { markerSize: 145, borderWidth: 10, whiteBorderWidth: 6, smallBlackSquareSize: 21, alignmentMultiple: 3, alignmentSize: 435 },
-  c: { markerSize: 140, borderWidth: 10, whiteBorderWidth: 6, smallBlackSquareSize: 20, alignmentMultiple: 4, alignmentSize: 560 },
-  d: { markerSize: 134, borderWidth: 10, whiteBorderWidth: 6, smallBlackSquareSize: 19, alignmentMultiple: 4, alignmentSize: 536 },
-  e: { markerSize: 129, borderWidth:  9, whiteBorderWidth: 6, smallBlackSquareSize: 19, alignmentMultiple: 4, alignmentSize: 516 },
-  f: { markerSize: 125, borderWidth:  9, whiteBorderWidth: 5, smallBlackSquareSize: 18, alignmentMultiple: 4, alignmentSize: 500 },
-  g: { markerSize: 120, borderWidth:  9, whiteBorderWidth: 5, smallBlackSquareSize: 17, alignmentMultiple: 4, alignmentSize: 480 },
-  h: { markerSize: 116, borderWidth:  8, whiteBorderWidth: 5, smallBlackSquareSize: 17, alignmentMultiple: 4, alignmentSize: 464 },
-  i: { markerSize: 112, borderWidth:  8, whiteBorderWidth: 5, smallBlackSquareSize: 16, alignmentMultiple: 4, alignmentSize: 448 },
-  j: { markerSize: 109, borderWidth:  8, whiteBorderWidth: 5, smallBlackSquareSize: 16, alignmentMultiple: 5, alignmentSize: 545 },
-  k: { markerSize: 106, borderWidth:  8, whiteBorderWidth: 5, smallBlackSquareSize: 15, alignmentMultiple: 5, alignmentSize: 530 },
-  l: { markerSize: 102, borderWidth:  7, whiteBorderWidth: 4, smallBlackSquareSize: 15, alignmentMultiple: 5, alignmentSize: 510 },
-  m: { markerSize: 100, borderWidth:  7, whiteBorderWidth: 4, smallBlackSquareSize: 14, alignmentMultiple: 5, alignmentSize: 500 },
-  n: { markerSize:  97, borderWidth:  7, whiteBorderWidth: 4, smallBlackSquareSize: 14, alignmentMultiple: 5, alignmentSize: 485 },
-  o: { markerSize:  94, borderWidth:  7, whiteBorderWidth: 4, smallBlackSquareSize: 14, alignmentMultiple: 5, alignmentSize: 470 },
-  p: { markerSize:  92, borderWidth:  7, whiteBorderWidth: 4, smallBlackSquareSize: 13, alignmentMultiple: 5, alignmentSize: 460 },
-  q: { markerSize:  89, borderWidth:  6, whiteBorderWidth: 4, smallBlackSquareSize: 13, alignmentMultiple: 6, alignmentSize: 534 },
-  r: { markerSize:  87, borderWidth:  6, whiteBorderWidth: 4, smallBlackSquareSize: 13, alignmentMultiple: 6, alignmentSize: 522 },
-  s: { markerSize:  85, borderWidth:  6, whiteBorderWidth: 4, smallBlackSquareSize: 12, alignmentMultiple: 6, alignmentSize: 510 },
-  t: { markerSize:  83, borderWidth:  6, whiteBorderWidth: 4, smallBlackSquareSize: 12, alignmentMultiple: 6, alignmentSize: 498 },
+  a: { markerSize: 152, borderWidth: 13, whiteBorderWidth: 11, smallBlackSquareSize: 26, alignmentMultiple: 3, alignmentSize: 456 },
+  b: { markerSize: 145, borderWidth: 13, whiteBorderWidth: 10, smallBlackSquareSize: 25, alignmentMultiple: 3, alignmentSize: 435 },
+  c: { markerSize: 140, borderWidth: 12, whiteBorderWidth: 10, smallBlackSquareSize: 24, alignmentMultiple: 4, alignmentSize: 560 },
+  d: { markerSize: 134, borderWidth: 12, whiteBorderWidth: 10, smallBlackSquareSize: 23, alignmentMultiple: 4, alignmentSize: 536 },
+  e: { markerSize: 129, borderWidth: 11, whiteBorderWidth:  9, smallBlackSquareSize: 22, alignmentMultiple: 4, alignmentSize: 516 },
+  f: { markerSize: 125, borderWidth: 11, whiteBorderWidth:  9, smallBlackSquareSize: 21, alignmentMultiple: 4, alignmentSize: 500 },
+  g: { markerSize: 120, borderWidth: 10, whiteBorderWidth:  9, smallBlackSquareSize: 21, alignmentMultiple: 4, alignmentSize: 480 },
+  h: { markerSize: 116, borderWidth: 10, whiteBorderWidth:  8, smallBlackSquareSize: 20, alignmentMultiple: 4, alignmentSize: 464 },
+  i: { markerSize: 112, borderWidth: 10, whiteBorderWidth:  8, smallBlackSquareSize: 19, alignmentMultiple: 4, alignmentSize: 448 },
+  j: { markerSize: 109, borderWidth:  9, whiteBorderWidth:  8, smallBlackSquareSize: 19, alignmentMultiple: 5, alignmentSize: 545 },
+  k: { markerSize: 106, borderWidth:  9, whiteBorderWidth:  8, smallBlackSquareSize: 18, alignmentMultiple: 5, alignmentSize: 530 },
+  l: { markerSize: 102, borderWidth:  9, whiteBorderWidth:  7, smallBlackSquareSize: 18, alignmentMultiple: 5, alignmentSize: 510 },
+  m: { markerSize: 100, borderWidth:  9, whiteBorderWidth:  7, smallBlackSquareSize: 17, alignmentMultiple: 5, alignmentSize: 500 },
+  n: { markerSize:  97, borderWidth:  8, whiteBorderWidth:  7, smallBlackSquareSize: 17, alignmentMultiple: 5, alignmentSize: 485 },
+  o: { markerSize:  94, borderWidth:  8, whiteBorderWidth:  7, smallBlackSquareSize: 16, alignmentMultiple: 5, alignmentSize: 470 },
+  p: { markerSize:  92, borderWidth:  8, whiteBorderWidth:  7, smallBlackSquareSize: 16, alignmentMultiple: 5, alignmentSize: 460 },
+  q: { markerSize:  89, borderWidth:  8, whiteBorderWidth:  6, smallBlackSquareSize: 15, alignmentMultiple: 6, alignmentSize: 534 },
+  r: { markerSize:  87, borderWidth:  8, whiteBorderWidth:  6, smallBlackSquareSize: 15, alignmentMultiple: 6, alignmentSize: 522 },
+  s: { markerSize:  85, borderWidth:  7, whiteBorderWidth:  6, smallBlackSquareSize: 15, alignmentMultiple: 6, alignmentSize: 510 },
+  t: { markerSize:  83, borderWidth:  7, whiteBorderWidth:  6, smallBlackSquareSize: 14, alignmentMultiple: 6, alignmentSize: 498 },
 };
 
 // ─── ECC helpers ─────────────────────────────────────────────────────────────
@@ -536,6 +536,18 @@ const CMPage = ({ params }: { params: Promise<{ fingerprintId: string; markerSiz
       activeTrackRef.current = track;
       if (!enforceMinResolution(track, stream)) return;
 
+      const onTrackInterrupted = () => {
+        if (!isRunning.current) return;
+        isRunning.current = false;
+        handleError(
+          "Camera was interrupted — it may be in use in another tab or app. Tap Retry.",
+          "camera_interrupted",
+        );
+        setStatus('error');
+      };
+      track.onmute = onTrackInterrupted;
+      track.onended = onTrackInterrupted;
+
       if (chosenId) setUiSelectedDeviceId(chosenId);
 
       video.onloadedmetadata = async () => {
@@ -563,11 +575,18 @@ const CMPage = ({ params }: { params: Promise<{ fingerprintId: string; markerSiz
     } catch (e) {
       if (e instanceof Error && e.name === "NotAllowedError") {
         setCameraPermissionDenied(true);
+      } else if (e instanceof Error && e.name === "NotReadableError") {
+        handleError(
+          "Camera is in use in another tab or app. Close it and tap Retry.",
+          "camera_in_use",
+        );
+        setStatus('error');
       } else {
         handleError(
           "Unable to start the camera. Make sure no other app is using it, then try again.",
           "camera_access_error",
         );
+        setStatus('error');
       }
     }
   };
@@ -596,6 +615,19 @@ const CMPage = ({ params }: { params: Promise<{ fingerprintId: string; markerSiz
       const track = stream.getVideoTracks()[0];
       activeTrackRef.current = track;
       if (!enforceMinResolution(track, stream)) return;
+
+      const onTrackInterrupted = () => {
+        if (!isRunning.current) return;
+        isRunning.current = false;
+        handleError(
+          "Camera was interrupted — it may be in use in another tab or app. Tap Retry.",
+          "camera_interrupted",
+        );
+        setStatus('error');
+      };
+      track.onmute = onTrackInterrupted;
+      track.onended = onTrackInterrupted;
+
       await applyTrackTuning(track, zoomLatestRef.current || 4.8);
 
       try { localStorage.setItem("cm_deviceId", deviceId); } catch {}
@@ -969,6 +1001,12 @@ const CMPage = ({ params }: { params: Promise<{ fingerprintId: string; markerSiz
             if (oc && overlayRef.current) {
               oc.clearRect(0, 0, overlayRef.current.width, overlayRef.current.height);
             }
+            // Stop the camera — no longer needed once all frames are captured.
+            if (videoRef.current?.srcObject) {
+              (videoRef.current.srcObject as MediaStream).getTracks().forEach(t => t.stop());
+              videoRef.current.srcObject = null;
+            }
+            activeTrackRef.current = null;
             setStatus('processing');
             return;
           }

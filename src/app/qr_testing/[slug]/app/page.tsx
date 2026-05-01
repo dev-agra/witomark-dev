@@ -1581,7 +1581,7 @@ const QRScanner = () => {
       body.longitude = locationRef.current.longitude;
     }
 
-    const resp = await fetch(`${baseURL}/fingerprints/hybrid/frames/`, {
+    const resp = await fetch(`${baseURL}/fingerprints/qr-details/frames/`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body),

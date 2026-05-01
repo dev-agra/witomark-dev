@@ -212,7 +212,7 @@ const QRScanner = () => {
   useEffect(() => {
     (async () => {
       try {
-        const response = await fetch(`${baseURL}/verify-fingerprint/${params.slug}/`);
+        const response = await fetch(`${baseURL}/fingerprints/authenticate-qr-fingerprint/${params.slug}/`);
         const data = await response.json();
         setProduct({
           productName: data.product_name,
@@ -1631,7 +1631,7 @@ const QRScanner = () => {
       body.longitude = locationRef.current.longitude;
     }
 
-    const resp = await fetch(`${baseURL}/fingerprints/hybrid/frames/`, {
+    const resp = await fetch(`${baseURL}/fingerprints/qr-details/frames/`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body),
