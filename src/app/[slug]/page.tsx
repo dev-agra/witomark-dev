@@ -534,8 +534,17 @@ const QRScanner = () => {
         }
       }
 
-      const activeStream = videoRef.current?.srcObject as MediaStream;
-      if (activeStream) {
+      const video = videoRef.current;
+      if (!video) return;
+
+      // Defer capability reads until the video is playing — on iOS/Safari,
+      // getCapabilities() returns empty until the track is active.
+      video.onloadedmetadata = async () => {
+        video.play().catch(() => {});
+
+        const activeStream = video.srcObject as MediaStream;
+        if (!activeStream) return;
+
         const track = activeStream.getVideoTracks()[0];
 
         const onTrackInterrupted = () => {
@@ -570,11 +579,14 @@ const QRScanner = () => {
           }
         }
 
+        const maxZoom = (capabilities as any).zoom?.max ?? zoomToApply;
         if ("zoom" in capabilities) {
-          await track.applyConstraints({
-            advanced: [{ zoom: zoomToApply } as any],
-          });
-          setZoomLevel(zoomToApply);
+          await track
+            .applyConstraints({
+              advanced: [{ zoom: Math.min(zoomToApply, maxZoom) } as any],
+            })
+            .catch(() => {});
+          setZoomLevel(Math.min(zoomToApply, maxZoom));
         }
 
         if ((capabilities as any).focusMode) {
@@ -614,11 +626,8 @@ const QRScanner = () => {
           h !== undefined &&
           Math.min(w, h) < MIN_CAMERA_RESOLUTION
         ) {
-          // Camera reports dimensions explicitly and they're below minimum — stop stream
           activeStream.getTracks().forEach((t) => t.stop());
-          if (videoRef.current) {
-            videoRef.current.srcObject = null;
-          }
+          video.srcObject = null;
           handleError(
             `Your camera's resolution (${w}×${h}px) is too low for accurate scanning. Please use a device with a higher-resolution camera.`,
             "camera_resolution_unsupported",
@@ -626,15 +635,12 @@ const QRScanner = () => {
           return;
         }
 
-        setDimen({
-          width: w ?? 0,
-          height: h ?? 0,
-        });
+        setDimen({ width: w ?? 0, height: h ?? 0 });
 
         if (deviceId) {
           setUiSelectedDeviceId(deviceId);
         }
-      }
+      };
     } catch (error) {
       if (error instanceof Error && error.name === "NotAllowedError") {
         setCameraPermissionDenied(true);
@@ -688,17 +694,24 @@ const QRScanner = () => {
         audio: false,
       });
 
-      if (videoRef.current) {
-        videoRef.current.srcObject = mediaStream;
+      const video = videoRef.current;
+      if (!video) return;
+      video.srcObject = mediaStream;
+
+      video.onloadedmetadata = async () => {
+        video.play().catch(() => {});
 
         const track = mediaStream.getVideoTracks()[0];
         const capabilities = track.getCapabilities();
+        const maxZoom = (capabilities as any).zoom?.max ?? savedZoomLevel;
 
         if ("zoom" in capabilities) {
-          await track.applyConstraints({
-            advanced: [{ zoom: savedZoomLevel } as any],
-          });
-          setZoomLevel(savedZoomLevel);
+          await track
+            .applyConstraints({
+              advanced: [{ zoom: Math.min(savedZoomLevel, maxZoom) } as any],
+            })
+            .catch(() => {});
+          setZoomLevel(Math.min(savedZoomLevel, maxZoom));
         }
 
         if ((capabilities as any).focusMode) {
@@ -739,9 +752,7 @@ const QRScanner = () => {
           Math.min(w, h) < MIN_CAMERA_RESOLUTION
         ) {
           mediaStream.getTracks().forEach((t) => t.stop());
-          if (videoRef.current) {
-            videoRef.current.srcObject = null;
-          }
+          video.srcObject = null;
           handleError(
             `Your camera's resolution (${w}×${h}px) is too low for accurate scanning. Please use a device with a higher-resolution camera.`,
             "camera_resolution_unsupported",
@@ -749,12 +760,8 @@ const QRScanner = () => {
           return;
         }
 
-        setDimen({
-          width: w ?? 0,
-          height: h ?? 0,
-        });
-      }
-      localStorage.setItem("deviceId", deviceId);
+        setDimen({ width: w ?? 0, height: h ?? 0 });
+      };
     } catch (err) {
       console.error("Failed to start video stream:", err);
     }
