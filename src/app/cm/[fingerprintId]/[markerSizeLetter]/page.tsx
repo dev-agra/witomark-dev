@@ -757,7 +757,7 @@ const CMPage = ({ params }: { params: Promise<{ fingerprintId: string; markerSiz
       gray = new cv.Mat();
       cv.cvtColor(mat, gray, cv.COLOR_RGBA2GRAY);
       binFull = new cv.Mat();
-      cv.threshold(gray, binFull, 0, 255, cv.THRESH_BINARY + cv.THRESH_OTSU);
+      cv.adaptiveThreshold(gray, binFull, 255, cv.ADAPTIVE_THRESH_GAUSSIAN_C, cv.THRESH_BINARY, 17, 1);
       small = new cv.Mat();
       cv.resize(binFull, small, new cv.Size(S, S), 0, 0, cv.INTER_AREA);
       bin = new cv.Mat();
