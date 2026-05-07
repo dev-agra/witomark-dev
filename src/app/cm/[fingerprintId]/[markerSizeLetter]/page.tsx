@@ -245,7 +245,8 @@ const CMPage = ({ params }: { params: Promise<{ fingerprintId: string; markerSiz
   const [zoomRange, setZoomRange]   = useState({ min: 1, max: 8 });
   const activeTrackRef = useRef<MediaStreamTrack | null>(null);
 
-  const [authResult, setAuthResult] = useState<boolean | null>(null);
+  type AuthVerdict = 'genuine' | 'counterfeit' | 'genuine_test' | 'counterfeit_test' | 'recorded' | null;
+  const [authResult, setAuthResult] = useState<AuthVerdict>(null);
   const [referenceId, setReferenceId] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const locationRef = useRef<Coordinates | null>(null);
@@ -1066,14 +1067,11 @@ const CMPage = ({ params }: { params: Promise<{ fingerprintId: string; markerSiz
       }
       if (data.reference_id) setReferenceId(data.reference_id);
       switch (data.final_auth_result) {
-        case 'genuine':
-          setAuthResult(true);
-          setStatus('done');
-          break;
-        case 'counterfeit':
-          setAuthResult(false);
-          setStatus('done');
-          break;
+        case 'genuine':          setAuthResult('genuine');          setStatus('done'); break;
+        case 'counterfeit':      setAuthResult('counterfeit');      setStatus('done'); break;
+        case 'genuine_test':     setAuthResult('genuine_test');     setStatus('done'); break;
+        case 'counterfeit_test': setAuthResult('counterfeit_test'); setStatus('done'); break;
+        case 'recorded':         setAuthResult('recorded');         setStatus('done'); break;
         case 'blurred':
           handleError('Blurred scan — try again with better lighting or focus', 'cm_blurry');
           setStatus('error');
@@ -1128,7 +1126,7 @@ const CMPage = ({ params }: { params: Promise<{ fingerprintId: string; markerSiz
         </div>
       );
     }
-    if (product.status === 'Active' || product.status === 'Compromised') {
+    if (['Active', 'Compromised', 'Calibration', 'Active_Test'].includes(product.status)) {
       return (
         <div className="relative w-full min-h-screen overflow-hidden bg-white">
           <div className="bg-gray-100 min-h-screen">
@@ -1305,7 +1303,7 @@ const CMPage = ({ params }: { params: Promise<{ fingerprintId: string; markerSiz
 
           {status === 'done' && authResult !== null && (
             <div className="bg-white mt-5 border border-gray-300 rounded-2xl p-4 flex flex-col">
-              {authResult === true && (
+              {authResult === 'genuine' && (
                 <div className="flex items-center gap-4">
                   {/* eslint-disable-next-line @next/next/no-img-element */}
                   <img src="/genuine.svg" alt="Genuine" className="w-12 h-12 shrink-0" />
@@ -1315,13 +1313,52 @@ const CMPage = ({ params }: { params: Promise<{ fingerprintId: string; markerSiz
                   </div>
                 </div>
               )}
-              {authResult === false && (
+              {authResult === 'counterfeit' && (
                 <div className="flex items-center gap-4">
                   {/* eslint-disable-next-line @next/next/no-img-element */}
                   <img src="/counterfeit.svg" alt="Counterfeit" className="w-12 h-12 shrink-0" />
                   <div>
                     <h4 className="text-black font-bold text-[1.2rem]">Tampering Detected</h4>
                     <p className="text-black text-sm">This product could not be verified</p>
+                  </div>
+                </div>
+              )}
+              {authResult === 'genuine_test' && (
+                <div className="flex items-center gap-4">
+                  {/* eslint-disable-next-line @next/next/no-img-element */}
+                  <img src="/genuine.svg" alt="Genuine" className="w-12 h-12 shrink-0" />
+                  <div>
+                    <div className="flex items-center gap-2 mb-0.5">
+                      <h4 className="text-black font-bold text-[1.2rem]">Genuine Product</h4>
+                      <span className="text-[0.6rem] font-bold uppercase tracking-wide bg-orange-100 text-orange-600 px-1.5 py-0.5 rounded-full">Demo</span>
+                    </div>
+                    <p className="text-black text-sm">This is a genuine product</p>
+                  </div>
+                </div>
+              )}
+              {authResult === 'counterfeit_test' && (
+                <div className="flex items-center gap-4">
+                  {/* eslint-disable-next-line @next/next/no-img-element */}
+                  <img src="/counterfeit.svg" alt="Counterfeit" className="w-12 h-12 shrink-0" />
+                  <div>
+                    <div className="flex items-center gap-2 mb-0.5">
+                      <h4 className="text-black font-bold text-[1.2rem]">Tampering Detected</h4>
+                      <span className="text-[0.6rem] font-bold uppercase tracking-wide bg-orange-100 text-orange-600 px-1.5 py-0.5 rounded-full">Demo</span>
+                    </div>
+                    <p className="text-black text-sm">This product could not be verified</p>
+                  </div>
+                </div>
+              )}
+              {authResult === 'recorded' && (
+                <div className="flex items-center gap-4">
+                  <div className="w-12 h-12 shrink-0 flex items-center justify-center rounded-full bg-blue-100">
+                    <svg className="w-7 h-7 text-blue-600" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                      <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M5 13l4 4L19 7" />
+                    </svg>
+                  </div>
+                  <div>
+                    <h4 className="text-black font-bold text-[1.2rem]">Values Recorded</h4>
+                    <p className="text-black text-sm">Scan values have been recorded, thank you.</p>
                   </div>
                 </div>
               )}

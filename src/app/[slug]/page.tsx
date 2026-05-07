@@ -181,8 +181,8 @@ const QRScanner = () => {
   });
 
   // Hybrid state
-  // authResult: true=genuine, false=counterfeit, null=pending
-  const [authResult, setAuthResult] = useState<boolean | null>(null);
+  type AuthVerdict = 'genuine' | 'counterfeit' | 'genuine_test' | 'counterfeit_test' | 'recorded' | null;
+  const [authResult, setAuthResult] = useState<AuthVerdict>(null);
   const [referenceId, setReferenceId] = useState<string | null>(null);
 
   const [showScanAgain, setShowScanAgain] = useState(false);
@@ -1820,15 +1820,21 @@ const QRScanner = () => {
       const authVerdict = data.final_auth_result.toLowerCase();
       if (authVerdict === "genuine") {
         setQrData(scannedQRDataRef.current);
-        setAuthResult(true);
-        setPostScanStatus({
-          stage: "Genuine!",
-          progress: 100,
-          isProcessing: false,
-        });
+        setAuthResult('genuine');
+        setPostScanStatus({ stage: "Genuine!", progress: 100, isProcessing: false });
       } else if (authVerdict === "counterfeit") {
-        setAuthResult(false);
+        setAuthResult('counterfeit');
         setPostScanStatus({ stage: "", progress: 0, isProcessing: false });
+      } else if (authVerdict === "genuine_test") {
+        setQrData(scannedQRDataRef.current);
+        setAuthResult('genuine_test');
+        setPostScanStatus({ stage: "Genuine Test!", progress: 100, isProcessing: false });
+      } else if (authVerdict === "counterfeit_test") {
+        setAuthResult('counterfeit_test');
+        setPostScanStatus({ stage: "", progress: 0, isProcessing: false });
+      } else if (authVerdict === "recorded") {
+        setAuthResult('recorded');
+        setPostScanStatus({ stage: "Recorded!", progress: 100, isProcessing: false });
       } else if (authVerdict === "blurred") {
         setPostScanStatus({ stage: "", progress: 0, isProcessing: false });
         handleError(
@@ -2114,8 +2120,7 @@ const QRScanner = () => {
         <div className="bg-gray-100 h-screen">
           {product && (
             <div>
-              {product.status === "Active" ||
-              product.status === "Compromised" ? (
+              {["Active", "Compromised", "Calibration", "Active_Test"].includes(product.status) ? (
                 <div>
                   <ActiveQRLandingPage
                     status={product.status}
@@ -2350,39 +2355,63 @@ const QRScanner = () => {
                   )}
                 </div>
               </div>
-            ) : authResult === true ? (
+            ) : authResult === 'genuine' ? (
               <div className="bg-white mt-5 border border-gray-300 rounded-2xl p-4 flex flex-col">
                 <div className="flex items-center gap-4">
-                  <img
-                    src="/genuine.svg"
-                    alt="Genuine product"
-                    className="w-12 h-12"
-                  />
+                  <img src="/genuine.svg" alt="Genuine product" className="w-12 h-12" />
                   <div>
-                    <h4 className="text-[#000000] font-bold text-[1.2rem]">
-                      Genuine Product
-                    </h4>
-                    <p className="text-black text-sm">
-                      This is a genuine product
-                    </p>
+                    <h4 className="text-[#000000] font-bold text-[1.2rem]">Genuine Product</h4>
+                    <p className="text-black text-sm">This is a genuine product</p>
                   </div>
                 </div>
               </div>
-            ) : authResult === false ? (
+            ) : authResult === 'counterfeit' ? (
               <div className="bg-white mt-5 border border-gray-300 rounded-2xl p-4 flex flex-col">
                 <div className="flex items-center gap-4">
-                  <img
-                    src="/counterfeit.svg"
-                    alt="Tampered product"
-                    className="w-12 h-12"
-                  />
+                  <img src="/counterfeit.svg" alt="Tampered product" className="w-12 h-12" />
                   <div>
-                    <h4 className="text-[#000000] font-bold text-[1.2rem]">
-                      Tampering Detected
-                    </h4>
-                    <p className="text-black text-sm">
-                      This product could not be verified
-                    </p>
+                    <h4 className="text-[#000000] font-bold text-[1.2rem]">Tampering Detected</h4>
+                    <p className="text-black text-sm">This product could not be verified</p>
+                  </div>
+                </div>
+              </div>
+            ) : authResult === 'genuine_test' ? (
+              <div className="bg-white mt-5 border border-gray-300 rounded-2xl p-4 flex flex-col">
+                <div className="flex items-center gap-4">
+                  <img src="/genuine.svg" alt="Genuine product" className="w-12 h-12" />
+                  <div>
+                    <div className="flex items-center gap-2 mb-0.5">
+                      <h4 className="text-[#000000] font-bold text-[1.2rem]">Genuine Product</h4>
+                      <span className="text-[0.6rem] font-bold uppercase tracking-wide bg-orange-100 text-orange-600 px-1.5 py-0.5 rounded-full">Demo</span>
+                    </div>
+                    <p className="text-black text-sm">This is a genuine product</p>
+                  </div>
+                </div>
+              </div>
+            ) : authResult === 'counterfeit_test' ? (
+              <div className="bg-white mt-5 border border-gray-300 rounded-2xl p-4 flex flex-col">
+                <div className="flex items-center gap-4">
+                  <img src="/counterfeit.svg" alt="Tampered product" className="w-12 h-12" />
+                  <div>
+                    <div className="flex items-center gap-2 mb-0.5">
+                      <h4 className="text-[#000000] font-bold text-[1.2rem]">Tampering Detected</h4>
+                      <span className="text-[0.6rem] font-bold uppercase tracking-wide bg-orange-100 text-orange-600 px-1.5 py-0.5 rounded-full">Demo</span>
+                    </div>
+                    <p className="text-black text-sm">This product could not be verified</p>
+                  </div>
+                </div>
+              </div>
+            ) : authResult === 'recorded' ? (
+              <div className="bg-white mt-5 border border-gray-300 rounded-2xl p-4 flex flex-col">
+                <div className="flex items-center gap-4">
+                  <div className="w-12 h-12 shrink-0 flex items-center justify-center rounded-full bg-blue-100">
+                    <svg className="w-7 h-7 text-blue-600" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                      <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M5 13l4 4L19 7" />
+                    </svg>
+                  </div>
+                  <div>
+                    <h4 className="text-[#000000] font-bold text-[1.2rem]">Values Recorded</h4>
+                    <p className="text-black text-sm">Scan values have been recorded, thank you.</p>
                   </div>
                 </div>
               </div>
