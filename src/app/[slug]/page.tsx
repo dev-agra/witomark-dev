@@ -1,32 +1,50 @@
 "use client";
 
-/* eslint-disable react-hooks/exhaustive-deps */
-/* eslint-disable prefer-const */
-/* eslint-disable @typescript-eslint/no-unused-vars */
-/* eslint-disable @typescript-eslint/no-explicit-any */
 import React, { useRef, useState, useEffect } from "react";
 import { Loader } from "lucide-react";
 
 import {
   getUserLocation,
-  Coordinates,
+  type Coordinates,
   reverseGeocode,
   checkLocationPermission,
 } from "../../utils/location";
 import PermissionStatus from "../../components/PermissionStatus";
 import { baseURL } from "@/utils/constants";
-import qrcode from "qrcode-generator";
 import { useParams } from "next/navigation";
 import ActiveQRLandingPage from "@/components/ActiveQRLandingPage";
 import InActiveQRLandingPage from "@/components/InActiveQRLandingPage";
 import {
   selectBestCamera as selectBestCameraShared,
-  CameraCapabilityResult,
+  type CameraCapabilityResult,
 } from "@/lib/camera";
 import { drawGuideMessage as drawGuideMessageShared } from "@/lib/scanner-ui";
+import type { QRScannerResult, CameraDimensions, Product, AuthVerdict } from "@/types/scanner";
+import { SETTINGS, MIN_CAMERA_RESOLUTION, MAX_BER_FRAMES } from "@/constants/scanner";
+import {
+  isValidAlemeno,
+  extractSlug,
+  extractGridSizeFromUrl,
+  VALID_QR_LETTERS,
+} from "@/lib/qr-validation";
+import {
+  generateReferenceQRCanvas,
+  applyPerspectiveCorrection,
+  eccAlignFullQR,
+  extractNoise324,
+  binarizeCanvas,
+  resizeToGridSize,
+  extractBinaryArray,
+} from "@/lib/qr-processing";
+import { sendBatch } from "@/lib/frame-api";
+import Image from "next/image";
 
+// OpenCV is loaded at runtime via a CDN script tag; its API has no bundled types.
+// TODO (security): serve opencv.js from public/ and verify with a static SRI hash
+//   instead of relying on the CDN. Same applies to the zxing-wasm CDN script below.
 declare global {
   interface Window {
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
     cv: any;
     ZXingWASM: {
       setZXingModuleOverrides: (config: {
@@ -50,75 +68,9 @@ declare global {
   }
 }
 
-interface QRScannerResult {
-  cornerPoints: { x: number; y: number }[];
-  data: string;
-}
-
-interface CameraDimensions {
-  width: number;
-  height: number;
-}
-
-interface AnalysisResults {
-  authentication_result?: number;
-  reference_id?: string;
-}
-
-interface Product {
-  productName?: string;
-  productDetails?: string;
-  productImage?: string;
-  status: string;
-}
-
-interface ScanningSettings {
-  FRAME_PROCESSING_INTERVAL: number;
-  BLUR_THRESHOLD: number;
-  TARGET_QR_SIZE: number;
-  MIN_QR_SIZE: number;
-  MAX_QR_SIZE: number;
-  INITIAL_ZOOM_LEVEL: number;
-  MAX_ZOOM: number;
-  BLUR_HISTORY_SIZE: number;
-  MIN_BLUR_THRESHOLD: number;
-}
-
-const SETTINGS: ScanningSettings = {
-  FRAME_PROCESSING_INTERVAL: 30,
-  BLUR_THRESHOLD: 999,
-  MIN_BLUR_THRESHOLD: 14,
-  TARGET_QR_SIZE: 700,
-  MIN_QR_SIZE: 600,
-  MAX_QR_SIZE: 800,
-  INITIAL_ZOOM_LEVEL: 2,
-  MAX_ZOOM: 8,
-  BLUR_HISTORY_SIZE: 20,
-};
-
-const MIN_CAMERA_RESOLUTION = 3000;
-
-// Valid QR grid-size letters — the route letter must be one of these, else
-// the URL is considered invalid and we render the inactive landing page.
-const VALID_QR_LETTERS = new Set([
-  "a", "b", "c", "d", "e", "f", "g", "h",
-  "i", "j", "k", "l", "m", "n", "o", "p",
-]);
-
-// QR constants
-const QR_MODULES = 37; // Version 5 QR = 37×37 modules
-const NOISE_MODULES_DIM = 15; // number of QR modules occupied by the noise area
-const WARP_SIZE = 703; // 37 * 19 = 703, perfect multiple of QR_MODULES for clean alignment
-
-// BER constants
-const DEFAULT_BER_THRESHOLD = 22; // default; overrideable via UI input
-const MAX_BER_FRAMES = 20; // need enough frames for accurate blur assessment
-const ECC_MAX_ITERATIONS = 20;
-
 const QRScanner = () => {
-  const [qrData, setQrData] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [dimen, setDimen] = useState<CameraDimensions | string | null>(null);
+  const [dimen, setDimen] = useState<CameraDimensions | null>(null);
   const idealResolutionRef = useRef<number>(3000);
   const [showScanner, setShowScanner] = useState<boolean>(false);
   const [product, setProduct] = useState<Product | null>(null);
@@ -126,17 +78,11 @@ const QRScanner = () => {
   const [zoomLevel, setZoomLevel] = useState(() => SETTINGS.INITIAL_ZOOM_LEVEL);
   const savedZoomLevel = zoomLevel;
 
-  const openCVReadyResolve = useRef<(() => void) | null>(null);
-  useRef<Promise<void>>(
-    new Promise((resolve) => {
-      openCVReadyResolve.current = resolve;
-    }),
-  );
   const zxingWasmLib = useRef<typeof window.ZXingWASM | null>(null);
+  const openCVLoadedRef = useRef(false);
 
   const videoRef = useRef<HTMLVideoElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
-  const openCVLoadedRef = useRef(false);
   const processingRef = useRef(false);
   const animationFrameId = useRef<number | null>(null);
   const shouldContinueProcessing = useRef(true);
@@ -148,28 +94,21 @@ const QRScanner = () => {
   const consecutiveNoQRDetections = useRef<number>(0);
 
   // BER refs
-  const berAttemptCount = useRef<number>(0);
   const referenceQRRef = useRef<HTMLCanvasElement | null>(null);
   const gridSizeRef = useRef<number>(90); // driven by API response grid_size
 
   // Hybrid refs
   const frameCount = useRef<number>(0);
   const storedFramesRef = useRef<
-    { canvas: HTMLCanvasElement; cornerPoints: any; qrData: string }[]
+    { canvas: HTMLCanvasElement; cornerPoints: { x: number; y: number }[]; qrData: string }[]
   >([]);
   const scannedQRDataRef = useRef<string>("");
   const pendingQRDataRef = useRef<string>("");
   const pendingFramesRef = useRef<
-    { canvas: HTMLCanvasElement; cornerPoints: any; qrData: string }[]
+    { canvas: HTMLCanvasElement; cornerPoints: { x: number; y: number }[]; qrData: string }[]
   >([]);
 
-  // Reference data (noise grid only used for QR canvas generation, not local BER)
-
   // Config state
-  const [detectedSlug, setDetectedSlug] = useState<string | null>(null);
-  const [referenceLoadStatus, setReferenceLoadStatus] = useState<
-    "idle" | "loading" | "ready" | "error"
-  >("idle");
   const referenceLoadPromiseRef = useRef<Promise<void> | null>(null);
 
   const locationRef = useRef<Coordinates | null>(null);
@@ -180,33 +119,26 @@ const QRScanner = () => {
     isProcessing: false,
   });
 
-  // Hybrid state
-  type AuthVerdict = 'genuine' | 'counterfeit' | 'genuine_test' | 'counterfeit_test' | 'recorded' | null;
   const [authResult, setAuthResult] = useState<AuthVerdict>(null);
   const [referenceId, setReferenceId] = useState<string | null>(null);
 
   const [showScanAgain, setShowScanAgain] = useState(false);
-  const [backCameraDevices, setBackCameraDevices] = useState<MediaDeviceInfo[]>(
-    [],
-  );
+  const [backCameraDevices, setBackCameraDevices] = useState<MediaDeviceInfo[]>([]);
   const [selectedDeviceId, setSelectedDeviceId] = useState<string | null>(null);
-  const [uiSelectedDeviceId, setUiSelectedDeviceId] = useState<string | null>(
-    null,
-  );
+  const [uiSelectedDeviceId, setUiSelectedDeviceId] = useState<string | null>(null);
   const [bestCameraId, setBestCameraId] = useState<string | null>(null);
   const [cameraCapabilities, setCameraCapabilities] = useState<
     Array<{
       deviceId: string;
       label: string;
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any -- MediaTrackCapabilities doesn't cover vendor extensions (zoom, torch, focusMode)
       capabilities: any;
       score: number;
       error?: string;
     }>
   >([]);
-  const [locationPermissionDenied, setLocationPermissionDenied] =
-    useState<boolean>(false);
-  const [cameraPermissionDenied, setCameraPermissionDenied] =
-    useState<boolean>(false);
+  const [locationPermissionDenied, setLocationPermissionDenied] = useState<boolean>(false);
+  const [cameraPermissionDenied, setCameraPermissionDenied] = useState<boolean>(false);
   const capabilitiesRetryAttempted = useRef<boolean>(false);
   const [isFlashOn, setIsFlashOn] = useState<boolean>(false);
   const [slowNetworkWarning, setSlowNetworkWarning] = useState<boolean>(false);
@@ -218,8 +150,9 @@ const QRScanner = () => {
   useEffect(() => {
     (async () => {
       try {
+        const slug = encodeURIComponent(params.slug as string);
         const response = await fetch(
-          `${baseURL}/fingerprints/authenticate-qr-fingerprint/${params.slug}/`,
+          `${baseURL}/fingerprints/authenticate-qr-fingerprint/${slug}/`,
         );
         const data = await response.json();
         setProduct({
@@ -228,11 +161,11 @@ const QRScanner = () => {
           status: data.status,
           productImage: data.product_image,
         });
-      } catch (error) {
-        console.error("Error fetching product:", error);
+      } catch (err) {
+        console.error("Error fetching product:", err);
       }
     })();
-  }, []);
+  }, []); // eslint-disable-line react-hooks/exhaustive-deps -- params.slug is stable for the lifetime of this page
 
   const handleScanClick = () => {
     setShowScanner(true);
@@ -245,18 +178,16 @@ const QRScanner = () => {
     openCVLoadedRef.current = true;
 
     if (window.cv && window.cv.onRuntimeInitialized) {
-      openCVReadyResolve.current?.();
       return;
     }
 
     const script = document.createElement("script");
+    // TODO (security §1.1): move opencv.js to public/ and add an integrity= SRI hash
     script.src = "https://docs.opencv.org/4.8.0/opencv.js";
     script.async = true;
     script.onload = () => {
       if (window.cv) {
-        window.cv.onRuntimeInitialized = () => {
-          openCVReadyResolve.current?.();
-        };
+        window.cv.onRuntimeInitialized = () => {};
       }
     };
 
@@ -271,6 +202,7 @@ const QRScanner = () => {
     if (zxingWasmLib.current) return;
 
     const script = document.createElement("script");
+    // TODO (security §1.1): move zxing-wasm to public/ and add an integrity= SRI hash
     script.src =
       "https://cdn.jsdelivr.net/npm/zxing-wasm@1.2.11/dist/iife/full/index.js";
     script.async = true;
@@ -319,7 +251,6 @@ const QRScanner = () => {
           return;
         }
 
-        // Reference data (noise grid + QR) is loaded on first QR detection
         setupCamera();
         setTimeout(() => {
           initLocation();
@@ -336,7 +267,7 @@ const QRScanner = () => {
     } else {
       cleanup();
     }
-  }, [showScanner]);
+  }, [showScanner]); // eslint-disable-line react-hooks/exhaustive-deps -- intentional: setupCamera/cleanup use refs, not state
 
   useEffect(() => {
     if (!showScanner) return;
@@ -371,8 +302,7 @@ const QRScanner = () => {
               const capabilities = track.getCapabilities();
               const settings = track.getSettings();
 
-              const mediaDevices =
-                await navigator.mediaDevices.enumerateDevices();
+              const mediaDevices = await navigator.mediaDevices.enumerateDevices();
               const currentDevice = mediaDevices.find(
                 (d) => d.deviceId === settings.deviceId,
               );
@@ -418,13 +348,13 @@ const QRScanner = () => {
       video.removeEventListener("canplay", handleVideoReady);
       cleanup();
     };
-  }, [showScanner]);
+  }, [showScanner]); // eslint-disable-line react-hooks/exhaustive-deps -- processFrame/cleanup read refs only; cameraCapabilities read via closure is intentional
 
   useEffect(() => {
     if (selectedDeviceId) {
       changeStream(selectedDeviceId);
     }
-  }, [selectedDeviceId]);
+  }, [selectedDeviceId]); // eslint-disable-line react-hooks/exhaustive-deps -- changeStream uses refs only
 
   useEffect(() => {
     if (canvasRef.current) {
@@ -442,7 +372,7 @@ const QRScanner = () => {
     return () => {
       cleanup();
     };
-  }, []);
+  }, []); // eslint-disable-line react-hooks/exhaustive-deps -- cleanup-on-unmount; intentionally empty deps
 
   // ---- Camera Functions ----
 
@@ -483,8 +413,7 @@ const QRScanner = () => {
         },
       };
 
-      const mediaStream =
-        await navigator.mediaDevices.getUserMedia(initialConstraints);
+      const mediaStream = await navigator.mediaDevices.getUserMedia(initialConstraints);
 
       const mediaDevices = await navigator.mediaDevices.enumerateDevices();
       const filteredDevices = mediaDevices.filter(
@@ -502,8 +431,7 @@ const QRScanner = () => {
         mediaStream.getTracks().forEach((track) => track.stop());
 
         try {
-          const { deviceId: bestId, zoomOverride } =
-            await selectBestCamera(filteredDevices);
+          const { deviceId: bestId, zoomOverride } = await selectBestCamera(filteredDevices);
           if (!bestId) return;
           deviceId = bestId;
           if (zoomOverride !== null) {
@@ -522,8 +450,7 @@ const QRScanner = () => {
           },
         };
 
-        const newStream =
-          await navigator.mediaDevices.getUserMedia(constraints);
+        const newStream = await navigator.mediaDevices.getUserMedia(constraints);
 
         if (videoRef.current) {
           videoRef.current.srcObject = newStream;
@@ -579,41 +506,49 @@ const QRScanner = () => {
           }
         }
 
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any -- zoom is a vendor extension not in the standard MediaTrackCapabilities type
         const maxZoom = (capabilities as any).zoom?.max ?? zoomToApply;
         if ("zoom" in capabilities) {
           await track
             .applyConstraints({
+              // eslint-disable-next-line @typescript-eslint/no-explicit-any -- zoom constraint is a vendor extension
               advanced: [{ zoom: Math.min(zoomToApply, maxZoom) } as any],
             })
             .catch(() => {});
           setZoomLevel(Math.min(zoomToApply, maxZoom));
         }
 
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any -- focusMode is a vendor extension
         if ((capabilities as any).focusMode) {
           try {
+            // eslint-disable-next-line @typescript-eslint/no-explicit-any
             const focusModes = (capabilities as any).focusMode;
             if (focusModes.includes("continuous")) {
               await track.applyConstraints({
+                // eslint-disable-next-line @typescript-eslint/no-explicit-any
                 advanced: [{ focusMode: "continuous" } as any],
               });
             } else if (focusModes.includes("single-shot")) {
               await track.applyConstraints({
+                // eslint-disable-next-line @typescript-eslint/no-explicit-any
                 advanced: [{ focusMode: "single-shot" } as any],
               });
             }
-          } catch (error) {
-            console.error("Failed to apply focus mode:", error);
+          } catch (err) {
+            console.error("Failed to apply focus mode:", err);
           }
         }
 
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any -- torch is a vendor extension
         if ((capabilities as any).torch) {
           try {
             await track.applyConstraints({
+              // eslint-disable-next-line @typescript-eslint/no-explicit-any
               advanced: [{ torch: false } as any],
             });
             setIsFlashOn(false);
-          } catch (error) {
-            console.error("Failed to set flash default:", error);
+          } catch (err) {
+            console.error("Failed to set flash default:", err);
           }
         }
 
@@ -641,10 +576,10 @@ const QRScanner = () => {
           setUiSelectedDeviceId(deviceId);
         }
       };
-    } catch (error) {
-      if (error instanceof Error && error.name === "NotAllowedError") {
+    } catch (err) {
+      if (err instanceof Error && err.name === "NotAllowedError") {
         setCameraPermissionDenied(true);
-      } else if (error instanceof Error && error.name === "NotReadableError") {
+      } else if (err instanceof Error && err.name === "NotReadableError") {
         handleError(
           "Camera is in use in another tab or app. Close it and tap Retry.",
           "camera_in_use",
@@ -666,14 +601,12 @@ const QRScanner = () => {
           const oldVideoTrack = oldStream.getVideoTracks()[0];
           if (oldVideoTrack) {
             await oldVideoTrack.applyConstraints({
+              // eslint-disable-next-line @typescript-eslint/no-explicit-any
               advanced: [{ torch: false } as any],
             });
           }
-        } catch (error) {
-          console.error(
-            "Failed to turn off flash during stream change:",
-            error,
-          );
+        } catch (err) {
+          console.error("Failed to turn off flash during stream change:", err);
         }
         setIsFlashOn(false);
       }
@@ -703,42 +636,50 @@ const QRScanner = () => {
 
         const track = mediaStream.getVideoTracks()[0];
         const capabilities = track.getCapabilities();
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
         const maxZoom = (capabilities as any).zoom?.max ?? savedZoomLevel;
 
         if ("zoom" in capabilities) {
           await track
             .applyConstraints({
+              // eslint-disable-next-line @typescript-eslint/no-explicit-any
               advanced: [{ zoom: Math.min(savedZoomLevel, maxZoom) } as any],
             })
             .catch(() => {});
           setZoomLevel(Math.min(savedZoomLevel, maxZoom));
         }
 
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
         if ((capabilities as any).focusMode) {
           try {
+            // eslint-disable-next-line @typescript-eslint/no-explicit-any
             const focusModes = (capabilities as any).focusMode;
             if (focusModes.includes("continuous")) {
               await track.applyConstraints({
+                // eslint-disable-next-line @typescript-eslint/no-explicit-any
                 advanced: [{ focusMode: "continuous" } as any],
               });
             } else if (focusModes.includes("single-shot")) {
               await track.applyConstraints({
+                // eslint-disable-next-line @typescript-eslint/no-explicit-any
                 advanced: [{ focusMode: "single-shot" } as any],
               });
             }
-          } catch (error) {
-            console.error("[Camera Switch] Failed to apply focus mode:", error);
+          } catch (err) {
+            console.error("[Camera Switch] Failed to apply focus mode:", err);
           }
         }
 
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
         if ((capabilities as any).torch) {
           try {
             await track.applyConstraints({
+              // eslint-disable-next-line @typescript-eslint/no-explicit-any
               advanced: [{ torch: false } as any],
             });
             setIsFlashOn(false);
-          } catch (error) {
-            console.error("Failed to set flash after camera change:", error);
+          } catch (err) {
+            console.error("Failed to set flash after camera change:", err);
           }
         }
 
@@ -768,8 +709,11 @@ const QRScanner = () => {
   };
 
   const stopCamera = async () => {
-    await cleanup();
-    setShowScanAgain(true);
+    try {
+      await cleanup();
+    } finally {
+      setShowScanAgain(true);
+    }
   };
 
   const startNewScan = async () => {
@@ -784,11 +728,8 @@ const QRScanner = () => {
           setTimeout(startNewScan, 100);
         }
       });
-    } catch (error) {
-      handleError(
-        "Something went wrong. Please try again.",
-        "processing_error",
-      );
+    } catch {
+      handleError("Something went wrong. Please try again.", "processing_error");
     }
   };
 
@@ -811,11 +752,12 @@ const QRScanner = () => {
         const videoTrack = stream.getVideoTracks()[0];
         if (videoTrack) {
           await videoTrack.applyConstraints({
+            // eslint-disable-next-line @typescript-eslint/no-explicit-any
             advanced: [{ torch: false } as any],
           });
         }
-      } catch (error) {
-        console.error("Failed to turn off flash during cleanup:", error);
+      } catch (err) {
+        console.error("Failed to turn off flash during cleanup:", err);
       }
       setIsFlashOn(false);
     }
@@ -837,12 +779,7 @@ const QRScanner = () => {
 
     if (canvasRef.current) {
       const context = canvasRef.current.getContext("2d");
-      context?.clearRect(
-        0,
-        0,
-        canvasRef.current.width,
-        canvasRef.current.height,
-      );
+      context?.clearRect(0, 0, canvasRef.current.width, canvasRef.current.height);
     }
   };
 
@@ -850,17 +787,14 @@ const QRScanner = () => {
     shouldContinueProcessing.current = true;
     consecutiveNoQRDetections.current = 0;
     capabilitiesRetryAttempted.current = false;
-    setQrData(null);
     setError(null);
     setDimen(null);
 
     setIsFlashOn(false);
     setSlowNetworkWarning(false);
     setPostScanStatus({ stage: "", progress: 0, isProcessing: false });
-    // Hybrid state reset
     setAuthResult(null);
     setReferenceId(null);
-    berAttemptCount.current = 0;
     frameCount.current = 0;
     // Aggressively release canvas GPU memory — set dimensions to 0 before removing
     storedFramesRef.current.forEach((f) => {
@@ -868,7 +802,9 @@ const QRScanner = () => {
         f.canvas.width = 0;
         f.canvas.height = 0;
         f.canvas.remove();
-      } catch (_) {}
+      } catch {
+        /* ignore */
+      }
     });
     storedFramesRef.current = [];
     scannedQRDataRef.current = "";
@@ -878,7 +814,9 @@ const QRScanner = () => {
         f.canvas.width = 0;
         f.canvas.height = 0;
         f.canvas.remove();
-      } catch (_) {}
+      } catch {
+        /* ignore */
+      }
     });
     pendingFramesRef.current = [];
     if (referenceQRRef.current) {
@@ -886,11 +824,12 @@ const QRScanner = () => {
         referenceQRRef.current.width = 0;
         referenceQRRef.current.height = 0;
         referenceQRRef.current.remove();
-      } catch (_) {}
+      } catch {
+        /* ignore */
+      }
     }
     referenceQRRef.current = null;
     referenceLoadPromiseRef.current = null;
-    setReferenceLoadStatus("idle");
   };
 
   // ---- Location ----
@@ -899,16 +838,7 @@ const QRScanner = () => {
     const location = await getUserLocation();
     if (location) {
       locationRef.current = location;
-      const locationString = await reverseGeocode(
-        location.latitude,
-        location.longitude,
-      );
-      const formData = new FormData();
-      formData.append("latitude", location.latitude.toString());
-      formData.append("longitude", location.longitude.toString());
-      if (locationString) {
-        formData.append("location_string", locationString);
-      }
+      await reverseGeocode(location.latitude, location.longitude);
     }
   };
 
@@ -948,8 +878,8 @@ const QRScanner = () => {
           { x: qr.position.bottomLeft.x, y: qr.position.bottomLeft.y },
         ],
       };
-    } catch (error) {
-      console.error("zxing-wasm scan error:", error);
+    } catch (err) {
+      console.error("zxing-wasm scan error:", err);
       return null;
     }
   };
@@ -1019,12 +949,7 @@ const QRScanner = () => {
           overlay.width = video.videoWidth;
           overlay.height = video.videoHeight;
         }
-        overlayContextRef.current.clearRect(
-          0,
-          0,
-          overlay.width,
-          overlay.height,
-        );
+        overlayContextRef.current.clearRect(0, 0, overlay.width, overlay.height);
       }
 
       if (
@@ -1063,7 +988,7 @@ const QRScanner = () => {
         }
 
         if (sizeStatus.valid) {
-          // Only scan if QR is in the center 1000x1000px of the video frame
+          // Only scan if QR is in the center 1000×1000 px of the video frame
           const pts = result.cornerPoints;
           const qrCenterX = (pts[0].x + pts[1].x + pts[2].x + pts[3].x) / 4;
           const qrCenterY = (pts[0].y + pts[1].y + pts[2].y + pts[3].y) / 4;
@@ -1103,10 +1028,11 @@ const QRScanner = () => {
           // Hard cap
           if (frameCount.current >= MAX_BER_FRAMES) return;
 
-          // Crop QR region from video using drawImage (GPU-accelerated, fast) — avoids storing full-res ImageData in JS heap
+          // Crop QR region from video using drawImage (GPU-accelerated, fast) —
+          // avoids storing full-res ImageData in the JS heap
           const framePts = result.cornerPoints;
-          const xs = framePts.map((p: any) => p.x),
-            ys = framePts.map((p: any) => p.y);
+          const xs = framePts.map((p) => p.x);
+          const ys = framePts.map((p) => p.y);
           const pad = 80;
           const cropX = Math.max(0, Math.floor(Math.min(...xs)) - pad);
           const cropY = Math.max(0, Math.floor(Math.min(...ys)) - pad);
@@ -1134,7 +1060,7 @@ const QRScanner = () => {
               cropW,
               cropH,
             );
-          const croppedCorners = framePts.map((p: any) => ({
+          const croppedCorners = framePts.map((p) => ({
             x: p.x - cropX,
             y: p.y - cropY,
           }));
@@ -1152,7 +1078,6 @@ const QRScanner = () => {
             pendingFramesRef.current = [];
             // Preload reference data in background while frames are still being captured
             const slug = extractSlug(result.data);
-            setDetectedSlug(slug);
             loadReferenceData(slug, result.data);
           } else if (result.data === scannedQRDataRef.current) {
             // Same as committed QR — clear any pending challenge
@@ -1167,23 +1092,26 @@ const QRScanner = () => {
               pendingFramesRef.current.forEach((f) => {
                 try {
                   f.canvas.remove();
-                } catch (_) {}
+                } catch {
+                  /* ignore */
+                }
               });
               pendingQRDataRef.current = result.data;
               pendingFramesRef.current = [frameData];
             } else {
               pendingFramesRef.current.push(frameData);
             }
-            // Check if pending hit 5 → promote to committed, dump old
+            // Promote to committed after 5 consistent pending frames
             if (pendingFramesRef.current.length >= 5) {
               console.log(
                 `[Capture] New QR confirmed after 5 frames: ${extractSlug(scannedQRDataRef.current)} → ${extractSlug(result.data)}`,
               );
-              // Release old stored canvases before replacing
               storedFramesRef.current.forEach((f) => {
                 try {
                   f.canvas.remove();
-                } catch (_) {}
+                } catch {
+                  /* ignore */
+                }
               });
               storedFramesRef.current = [...pendingFramesRef.current];
               frameCount.current = storedFramesRef.current.length;
@@ -1194,15 +1122,14 @@ const QRScanner = () => {
                 try {
                   referenceQRRef.current.width = 0;
                   referenceQRRef.current.height = 0;
-                } catch (_) {}
+                } catch {
+                  /* ignore */
+                }
               }
               referenceQRRef.current = null;
-              // Preload reference for the new QR
               const newSlug = extractSlug(result.data);
-              setDetectedSlug(newSlug);
               loadReferenceData(newSlug, result.data);
             }
-            // Draw progress bar on overlay during capture
             if (overlayContextRef.current && videoRef.current) {
               const captureProgress = Math.round(
                 (frameCount.current / MAX_BER_FRAMES) * 100,
@@ -1222,7 +1149,6 @@ const QRScanner = () => {
           storedFramesRef.current.push(frameData);
           frameCount.current++;
 
-          // Draw progress bar on overlay during capture
           if (overlayContextRef.current && videoRef.current) {
             const captureProgress = Math.round(
               (frameCount.current / MAX_BER_FRAMES) * 100,
@@ -1249,7 +1175,7 @@ const QRScanner = () => {
           }
         }
       }
-    } catch (error) {
+    } catch (err) {
       if (overlayContextRef.current && overlayCanvasRef.current) {
         overlayContextRef.current.clearRect(
           0,
@@ -1259,10 +1185,10 @@ const QRScanner = () => {
         );
       }
       if (
-        (error as Error).message !== "No QR code found" &&
+        (err as Error).message !== "No QR code found" &&
         shouldContinueProcessing.current
       ) {
-        console.error("QR scan error:", error);
+        console.error("QR scan error:", err);
       }
     } finally {
       processingRef.current = false;
@@ -1272,58 +1198,12 @@ const QRScanner = () => {
     }
   };
 
-  // ---- BER Functions ----
-
-  // Generate the reference QR canvas from a URL + noise grid from API.
-  // Uses qrcode-generator (same lib as backend) with version 5, error correction H.
-  // Draws QR modules at cellSize px each, overlays noise pixels in the noise area, then scales to WARP_SIZE.
-  const generateReferenceQRCanvas = (url: string): HTMLCanvasElement => {
-    const cellSize = Math.floor(WARP_SIZE / QR_MODULES); // ~21px per module at 800px
-    const nativeSize = QR_MODULES * cellSize; // 777px (slightly under 800)
-    const startModY = Math.floor((QR_MODULES - NOISE_MODULES_DIM) / 2); // row 11 for 37-module QR
-
-    // Generate QR matrix
-    const qr = qrcode(5, "H");
-    qr.addData(url);
-    qr.make();
-
-    // Draw QR modules — noise area left blank (white) for ECC alignment
-    const native = document.createElement("canvas");
-    native.width = nativeSize;
-    native.height = nativeSize;
-    const ctx = native.getContext("2d")!;
-    ctx.fillStyle = "white";
-    ctx.fillRect(0, 0, nativeSize, nativeSize);
-    ctx.fillStyle = "black";
-    for (let r = 0; r < QR_MODULES; r++) {
-      for (let c = 0; c < QR_MODULES; c++) {
-        // Skip noise area — leave it blank for alignment
-        if (
-          r >= startModY &&
-          r < startModY + NOISE_MODULES_DIM &&
-          c < NOISE_MODULES_DIM
-        )
-          continue;
-        if (qr.isDark(r, c)) {
-          ctx.fillRect(c * cellSize, r * cellSize, cellSize, cellSize);
-        }
-      }
-    }
-
-    // Scale to WARP_SIZE for ECC
-    const warp = document.createElement("canvas");
-    warp.width = WARP_SIZE;
-    warp.height = WARP_SIZE;
-    warp.getContext("2d")!.drawImage(native, 0, 0, WARP_SIZE, WARP_SIZE);
-    native.remove();
-    return warp;
-  };
+  // ---- Reference Data ----
 
   // Called once per scan session (triggered by first QR detection).
-  // Fetches grid_size + generates reference QR canvas (noise area left blank).
+  // Generates reference QR canvas (noise area left blank) and reads grid_size from URL.
   const loadReferenceData = (slug: string, qrUrl: string): Promise<void> => {
     const promise = (async () => {
-      setReferenceLoadStatus("loading");
       try {
         const embeddedGridSize = extractGridSizeFromUrl(qrUrl);
         if (embeddedGridSize !== null) {
@@ -1333,12 +1213,10 @@ const QRScanner = () => {
         if (qrUrl) {
           referenceQRRef.current = generateReferenceQRCanvas(qrUrl);
         }
-        setReferenceLoadStatus("ready");
         console.log(
           `[Hybrid] References loaded: slug=${slug} grid_size=${gridSizeRef.current}`,
         );
       } catch (e) {
-        setReferenceLoadStatus("error");
         console.error("[BER] Failed to load reference data:", e);
       }
     })();
@@ -1346,359 +1224,16 @@ const QRScanner = () => {
     return promise;
   };
 
-  // Extract slug from a scanned QR URL (first path segment), or use raw value if not a URL.
-  // Handles both https://witomark.com/XXXXXXXX and https://witomark.com/qr_testing/XXXXXXXX
-  const extractSlug = (qrData: string): string => {
-    try {
-      const parts = new URL(qrData).pathname.split("/").filter(Boolean);
-      if (parts[0] === "qr_testing") return parts[1] ?? qrData;
-      return parts[0] ?? qrData;
-    } catch {
-      return qrData;
-    }
-  };
-
-  const NOISE_LETTER_MAP: Record<string, number> = {
-    a: 45,
-    b: 60,
-    c: 75,
-    d: 90,
-    e: 105,
-    f: 120,
-    g: 135,
-    h: 150,
-    i: 165,
-    j: 180,
-    k: 195,
-    l: 210,
-    m: 225,
-    n: 240,
-    o: 255,
-    p: 270,
-  };
-
-  const extractGridSizeFromUrl = (qrData: string): number | null => {
-    try {
-      const parts = new URL(qrData).pathname.split("/").filter(Boolean);
-      const letter = parts[0] === "qr_testing" ? parts[2] : parts[1];
-      if (!letter) return null;
-      return NOISE_LETTER_MAP[letter] ?? null;
-    } catch {
-      return null;
-    }
-  };
-
-  const eccAlignFullQR = (
-    refCanvas: HTMLCanvasElement,
-    inputCanvas: HTMLCanvasElement,
-  ): HTMLCanvasElement => {
-    let refMat: any = null,
-      inputMat: any = null,
-      inputResized: any = null;
-    let refGray: any = null,
-      inputResizedGray: any = null;
-    let refFloat: any = null,
-      inputFloat: any = null;
-    let warpMatrix: any = null,
-      alignedMat: any = null,
-      emptyMask: any = null;
-
-    try {
-      refMat = window.cv.imread(refCanvas);
-      inputMat = window.cv.imread(inputCanvas);
-
-      // Resize input to WARP_SIZE×WARP_SIZE first
-      inputResized = new window.cv.Mat();
-      window.cv.resize(
-        inputMat,
-        inputResized,
-        new window.cv.Size(WARP_SIZE, WARP_SIZE),
-      );
-
-      refGray = new window.cv.Mat();
-      window.cv.cvtColor(refMat, refGray, window.cv.COLOR_RGBA2GRAY);
-
-      inputResizedGray = new window.cv.Mat();
-      window.cv.cvtColor(
-        inputResized,
-        inputResizedGray,
-        window.cv.COLOR_RGBA2GRAY,
-      );
-
-      refFloat = new window.cv.Mat();
-      inputFloat = new window.cv.Mat();
-      refGray.convertTo(refFloat, window.cv.CV_32F);
-      inputResizedGray.convertTo(inputFloat, window.cv.CV_32F);
-
-      const criteria = new window.cv.TermCriteria(
-        window.cv.TERM_CRITERIA_EPS | window.cv.TERM_CRITERIA_COUNT,
-        200,
-        1e-3,
-      );
-
-      let eccOk = false;
-      emptyMask = new window.cv.Mat();
-      try {
-        warpMatrix = window.cv.Mat.eye(2, 3, window.cv.CV_32F);
-        window.cv.findTransformECC(
-          refFloat,
-          inputFloat,
-          warpMatrix,
-          window.cv.MOTION_EUCLIDEAN,
-          criteria,
-          emptyMask,
-          5,
-        );
-        eccOk = true;
-      } catch (_) {
-        /* fallback to resize-only */
-      }
-
-      // Apply warp (or just use resized input if ECC failed)
-      alignedMat = new window.cv.Mat();
-      if (eccOk) {
-        window.cv.warpAffine(
-          inputResized,
-          alignedMat,
-          warpMatrix,
-          new window.cv.Size(WARP_SIZE, WARP_SIZE),
-          window.cv.INTER_LINEAR | window.cv.WARP_INVERSE_MAP,
-        );
-      } else {
-        inputResized.copyTo(alignedMat);
-      }
-
-      const resultCanvas = document.createElement("canvas");
-      window.cv.imshow(resultCanvas, alignedMat);
-      return resultCanvas;
-    } catch (e) {
-      console.error("[eccAlignFullQR] error:", e);
-      const fallback = document.createElement("canvas");
-      fallback.width = WARP_SIZE;
-      fallback.height = WARP_SIZE;
-      fallback
-        .getContext("2d")!
-        .drawImage(inputCanvas, 0, 0, WARP_SIZE, WARP_SIZE);
-      return fallback;
-    } finally {
-      [
-        refMat,
-        inputMat,
-        inputResized,
-        refGray,
-        inputResizedGray,
-        refFloat,
-        inputFloat,
-        warpMatrix,
-        alignedMat,
-        emptyMask,
-      ].forEach((m) => {
-        try {
-          if (m) m.delete();
-        } catch (_) {}
-      });
-    }
-  };
-
-  const extractNoise324 = (alignedQR: HTMLCanvasElement): HTMLCanvasElement => {
-    const MODULE_SIZE = WARP_SIZE / QR_MODULES;
-    const pixelY = Math.round(11 * MODULE_SIZE);
-    const pixelSize = Math.round(15 * MODULE_SIZE);
-    const c = document.createElement("canvas");
-    c.width = pixelSize;
-    c.height = pixelSize;
-    c.getContext("2d")!.drawImage(
-      alignedQR,
-      0,
-      pixelY,
-      pixelSize,
-      pixelSize,
-      0,
-      0,
-      pixelSize,
-      pixelSize,
-    );
-    return c;
-  };
-
-  const binarizeCanvas = (canvas: HTMLCanvasElement): HTMLCanvasElement => {
-    const w = canvas.width,
-      h = canvas.height;
-    let src: any = null,
-      grayMat: any = null,
-      dst: any = null;
-    try {
-      src = window.cv.matFromImageData(
-        canvas.getContext("2d")!.getImageData(0, 0, w, h),
-      );
-      grayMat = new window.cv.Mat();
-      window.cv.cvtColor(src, grayMat, window.cv.COLOR_RGBA2GRAY);
-      dst = new window.cv.Mat();
-      window.cv.adaptiveThreshold(
-        grayMat,
-        dst,
-        255,
-        window.cv.ADAPTIVE_THRESH_GAUSSIAN_C,
-        window.cv.THRESH_BINARY,
-        11,
-        3,
-      );
-      const out = document.createElement("canvas");
-      window.cv.imshow(out, dst);
-      return out;
-    } finally {
-      [src, grayMat, dst].forEach((m) => {
-        try {
-          if (m) m.delete();
-        } catch (_) {}
-      });
-    }
-  };
-
-  const resizeToGridSize = (canvas: HTMLCanvasElement): HTMLCanvasElement => {
-    const g = gridSizeRef.current;
-    const c = document.createElement("canvas");
-    c.width = g;
-    c.height = g;
-    c.getContext("2d")!.drawImage(canvas, 0, 0, g, g);
-    return c;
-  };
-
-  const extractBinaryArray = (canvas: HTMLCanvasElement): number[] => {
-    const ctx = canvas.getContext("2d")!;
-    const { data } = ctx.getImageData(0, 0, canvas.width, canvas.height);
-    const result: number[] = [];
-    for (let i = 0; i < data.length; i += 4) {
-      result.push(data[i] > 128 ? 1 : 0);
-    }
-    return result;
-  };
-
-  const captureInputQRCanvas = (
-    imageData: ImageData,
-    cornerPoints: { x: number; y: number }[],
-  ): HTMLCanvasElement => {
-    const xs = cornerPoints.map((p) => p.x);
-    const ys = cornerPoints.map((p) => p.y);
-    const x = Math.floor(Math.min(...xs));
-    const y = Math.floor(Math.min(...ys));
-    const w = Math.ceil(Math.max(...xs)) - x;
-    const h = Math.ceil(Math.max(...ys)) - y;
-    const src = document.createElement("canvas");
-    src.width = imageData.width;
-    src.height = imageData.height;
-    src.getContext("2d")!.putImageData(imageData, 0, 0);
-    const out = document.createElement("canvas");
-    out.width = w;
-    out.height = h;
-    out.getContext("2d")!.drawImage(src, x, y, w, h, 0, 0, w, h);
-    src.remove();
-    return out;
-  };
-
-  // ---- Hybrid API ----
-
-  const computeFrameMetadata = (
-    frames: number[][],
-  ): {
-    fft_magnitude: number;
-    ecc_score: number;
-    std_dev: number;
-    snr: number;
-    entropy: number;
-  }[] => {
-    // Compute mean frame (average of all frames) for cross-frame correlation
-    const n = frames[0]?.length || 1;
-    const meanFrame = new Float32Array(n);
-    for (const f of frames) {
-      for (let i = 0; i < n; i++) meanFrame[i] += f[i];
-    }
-    for (let i = 0; i < n; i++) meanFrame[i] /= frames.length;
-
-    return frames.map((bin) => {
-      // Entropy: Shannon entropy from proportion of 1s
-      const ones = bin.reduce((s, v) => s + v, 0);
-      const p1 = ones / n;
-      const p0 = 1 - p1;
-      const entropy = -(
-        (p0 > 0 ? p0 * Math.log2(p0) : 0) + (p1 > 0 ? p1 * Math.log2(p1) : 0)
-      );
-
-      // Std dev of binary array
-      const mean = p1;
-      const variance = mean * (1 - mean); // Bernoulli variance
-      const std_dev = Math.sqrt(variance) * 100; // scale to ~0-50 range
-
-      // SNR: mean / std_dev (clamped)
-      const snr = std_dev > 0 ? (mean * 100) / std_dev : 0;
-
-      // FFT magnitude proxy: sum of absolute differences between adjacent elements (high-freq energy)
-      let fft_magnitude = 0;
-      for (let i = 1; i < n; i++) {
-        fft_magnitude += Math.abs(bin[i] - bin[i - 1]);
-      }
-
-      // ECC score: normalized dot product with mean frame (inter-frame correlation)
-      let dot = 0,
-        magA = 0,
-        magB = 0;
-      for (let i = 0; i < n; i++) {
-        dot += bin[i] * meanFrame[i];
-        magA += bin[i] * bin[i];
-        magB += meanFrame[i] * meanFrame[i];
-      }
-      const denom = Math.sqrt(magA) * Math.sqrt(magB);
-      const ecc_score = denom > 0 ? dot / denom : 0;
-
-      return {
-        fft_magnitude: +fft_magnitude.toFixed(2),
-        ecc_score: +ecc_score.toFixed(4),
-        std_dev: +std_dev.toFixed(2),
-        snr: +snr.toFixed(1),
-        entropy: +entropy.toFixed(2),
-      };
-    });
-  };
-
-  const sendBatch = async (
-    fingerprintId: string,
-    frames: number[][],
-  ): Promise<any> => {
-    const body: any = {
-      fingerprint_id: fingerprintId,
-      frames,
-      total_frames: frames.length,
-      frame_metadata: computeFrameMetadata(frames),
-    };
-    if (locationRef.current) {
-      body.latitude = locationRef.current.latitude;
-      body.longitude = locationRef.current.longitude;
-    }
-
-    const resp = await fetch(`${baseURL}/fingerprints/qr-details/frames/`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(body),
-    });
-    const rawText = await resp.text();
-    try {
-      return JSON.parse(rawText);
-    } catch {
-      throw new Error(`Non-JSON response (${resp.status}): ${rawText}`);
-    }
-  };
+  // ---- Main Processing Pipeline ----
 
   const processAndSendAllFrames = async (): Promise<void> => {
     try {
-      // Step 1: wait for reference data (preloaded during capture)
       setPostScanStatus({
         stage: "Analysing QR Fingerprint...",
         progress: 42,
         isProcessing: true,
       });
       const slug = extractSlug(scannedQRDataRef.current);
-      setDetectedSlug(slug);
-      // If preload was triggered during capture, just await it; otherwise load now
       if (referenceLoadPromiseRef.current) {
         await referenceLoadPromiseRef.current;
       } else {
@@ -1712,13 +1247,12 @@ const QRScanner = () => {
         let cvWaits = 0;
         let cvReady = false;
         while (cvWaits < 900) {
-          // up to 90 seconds
           if (window.cv && window.cv.findTransformECC) {
             try {
               const t = new window.cv.Mat(1, 1, window.cv.CV_8UC1);
               t.delete();
               cvReady = true;
-              break; // WASM is functional
+              break;
             } catch {
               /* still initialising */
             }
@@ -1741,18 +1275,13 @@ const QRScanner = () => {
         }
       }
 
-      // Generate reference QR canvas (fallback if not already created)
       if (!referenceQRRef.current) {
-        referenceQRRef.current = generateReferenceQRCanvas(
-          scannedQRDataRef.current,
-        );
+        referenceQRRef.current = generateReferenceQRCanvas(scannedQRDataRef.current);
       }
 
-      // Step 2: process all stored frames — perspective correction + ECC happens here
       const allBinaryArrays: number[][] = [];
       const totalFrames = storedFramesRef.current.length;
       for (let i = 0; i < totalFrames; i++) {
-        // Yield to browser between frames so UI stays responsive (loader animation, repaints)
         await new Promise((r) => requestAnimationFrame(r));
         setPostScanStatus({
           stage: "Analysing QR Fingerprint...",
@@ -1765,75 +1294,67 @@ const QRScanner = () => {
           data: stored.qrData,
           cornerPoints: stored.cornerPoints,
         });
-        stored.canvas.remove(); // free canvas from graphics memory after use
+        stored.canvas.remove();
         if (!croppedQR) continue;
 
         const alignedQR = eccAlignFullQR(referenceQRRef.current!, croppedQR);
         const noise324 = extractNoise324(alignedQR);
         const noise324Bin = binarizeCanvas(noise324);
-        const noise90 = resizeToGridSize(noise324Bin);
+        const noise90 = resizeToGridSize(noise324Bin, gridSizeRef.current);
         const binaryArray = extractBinaryArray(noise90);
         allBinaryArrays.push(binaryArray);
         croppedQR.remove();
         [alignedQR, noise324, noise324Bin, noise90].forEach((c) => {
           try {
             c.remove();
-          } catch (_) {}
+          } catch {
+            /* ignore */
+          }
         });
       }
       storedFramesRef.current = [];
 
-      // Guard: don't send if no frames were processed successfully
       if (allBinaryArrays.length === 0) {
         setPostScanStatus({ stage: "", progress: 0, isProcessing: false });
-        handleError(
-          "Failed to process frames. Please try again.",
-          "hybrid_no_frames",
-        );
+        handleError("Failed to process frames. Please try again.", "hybrid_no_frames");
         setShowScanAgain(true);
         return;
       }
 
-      // Step 3: send all frames in a single batch
       setPostScanStatus({
         stage: "Analysing QR Fingerprint...",
         progress: 80,
         isProcessing: true,
       });
-      const data = await sendBatch(slug, allBinaryArrays);
+      const data = await sendBatch(slug, allBinaryArrays, locationRef.current) as Record<string, unknown>;
 
       setShowScanAgain(true);
 
-      // Check for API error responses first
       if (data?.error || !data?.final_auth_result) {
         const errMsg =
-          data?.error || "Unexpected server response. Please try again.";
+          (data?.error as string) || "Unexpected server response. Please try again.";
         setPostScanStatus({ stage: "", progress: 0, isProcessing: false });
         handleError(`Server error: ${errMsg}`, "hybrid_api_error");
         return;
       }
 
-      // Store reference_id from response
-      if (data?.reference_id) setReferenceId(data.reference_id);
+      if (data?.reference_id) setReferenceId(data.reference_id as string);
 
-      // STRICT: only show genuine/counterfeit for exact matches, everything else is an error
-      const authVerdict = data.final_auth_result.toLowerCase();
+      const authVerdict = (data.final_auth_result as string).toLowerCase();
       if (authVerdict === "genuine") {
-        setQrData(scannedQRDataRef.current);
-        setAuthResult('genuine');
+        setAuthResult("genuine");
         setPostScanStatus({ stage: "Genuine!", progress: 100, isProcessing: false });
       } else if (authVerdict === "counterfeit") {
-        setAuthResult('counterfeit');
+        setAuthResult("counterfeit");
         setPostScanStatus({ stage: "", progress: 0, isProcessing: false });
       } else if (authVerdict === "genuine_test") {
-        setQrData(scannedQRDataRef.current);
-        setAuthResult('genuine_test');
+        setAuthResult("genuine_test");
         setPostScanStatus({ stage: "Genuine Test!", progress: 100, isProcessing: false });
       } else if (authVerdict === "counterfeit_test") {
-        setAuthResult('counterfeit_test');
+        setAuthResult("counterfeit_test");
         setPostScanStatus({ stage: "", progress: 0, isProcessing: false });
       } else if (authVerdict === "recorded") {
-        setAuthResult('recorded');
+        setAuthResult("recorded");
         setPostScanStatus({ stage: "Recorded!", progress: 100, isProcessing: false });
       } else if (authVerdict === "blurred") {
         setPostScanStatus({ stage: "", progress: 0, isProcessing: false });
@@ -1842,7 +1363,6 @@ const QRScanner = () => {
           "hybrid_blurry",
         );
       } else {
-        // Unknown verdict — treat as error, never show a result
         setPostScanStatus({ stage: "", progress: 0, isProcessing: false });
         handleError(
           `Unexpected result: "${data.final_auth_result}". Please try again.`,
@@ -1858,185 +1378,7 @@ const QRScanner = () => {
     }
   };
 
-  // ---- API ----
-
-  const getBrowserInfo = () => {
-    const ua = navigator.userAgent;
-    if (ua.includes("Chrome")) return "chrome";
-    if (ua.includes("Firefox")) return "firefox";
-    if (ua.includes("Safari")) return "safari";
-    if (ua.includes("Edge")) return "edge";
-    return "browser";
-  };
-
-  const createFilename = (_qrData: any) => {
-    const browser = getBrowserInfo();
-    const timestamp = new Date().toISOString().replace(/[:.]/g, "-");
-    return `${browser}-${timestamp}.png`;
-  };
-
-  const canvasToFile = async (
-    canvas: HTMLCanvasElement,
-    qrData: any,
-  ): Promise<File> => {
-    return new Promise((resolve, reject) => {
-      if (!canvas) {
-        reject(new Error("Canvas element is missing"));
-        return;
-      }
-
-      canvas.toBlob((blob) => {
-        if (!blob) {
-          reject(new Error("Failed to convert canvas to blob"));
-          return;
-        }
-
-        const filename = createFilename(qrData);
-        const file = new File([blob], filename, { type: "image/png" });
-        resolve(file);
-      }, "image/png");
-    });
-  };
-
-  function isValidAlemeno(url: string): boolean {
-    const pattern =
-      /https:\/\/witomark\.com\/(qr_testing\/)?[A-Za-z0-9#@&*]{8}(\/[a-p])?/;
-    return pattern.test(url);
-  }
-
-
   // ---- Image Processing ----
-
-  const applyPerspectiveCorrection = (
-    sourceCanvas: HTMLCanvasElement,
-    result: QRScannerResult,
-  ): HTMLCanvasElement | null => {
-    try {
-      if (!window.cv) {
-        console.error("[PerspCorr] OpenCV not available");
-        return null;
-      }
-
-      if (!result?.cornerPoints || result.cornerPoints.length !== 4) {
-        console.error(
-          "[PerspCorr] Invalid corner points:",
-          result?.cornerPoints,
-        );
-        return null;
-      }
-
-      const ctx = sourceCanvas.getContext("2d");
-      if (!ctx) {
-        console.error("[PerspCorr] Failed to get canvas context");
-        return null;
-      }
-
-      const points = [...result.cornerPoints];
-
-      const topLeft = points[0];
-      const topRight = points[1];
-      const bottomRight = points[2];
-      const bottomLeft = points[3];
-
-      const srcPointsArray = new Float32Array([
-        topLeft.x,
-        topLeft.y,
-        topRight.x,
-        topRight.y,
-        bottomRight.x,
-        bottomRight.y,
-        bottomLeft.x,
-        bottomLeft.y,
-      ]);
-
-      const width = Math.max(
-        Math.hypot(topRight.x - topLeft.x, topRight.y - topLeft.y),
-        Math.hypot(bottomRight.x - bottomLeft.x, bottomRight.y - bottomLeft.y),
-      );
-
-      const height = Math.max(
-        Math.hypot(bottomLeft.x - topLeft.x, bottomLeft.y - topLeft.y),
-        Math.hypot(bottomRight.x - topRight.x, bottomRight.y - topRight.y),
-      );
-
-      const finalSize = Math.ceil(Math.max(width, height));
-
-      if (finalSize <= 0 || !Number.isFinite(finalSize) || finalSize > 4000) {
-        console.error(`[PerspCorr] Invalid finalSize: ${finalSize}`);
-        return null;
-      }
-
-      const dstPointsArray = new Float32Array([
-        0,
-        0,
-        finalSize,
-        0,
-        finalSize,
-        finalSize,
-        0,
-        finalSize,
-      ]);
-
-      let srcPoints: any,
-        dstPoints: any,
-        perspectiveMatrix: any,
-        src: any,
-        dst: any;
-      try {
-        srcPoints = window.cv.matFromArray(
-          4,
-          1,
-          window.cv.CV_32FC2,
-          srcPointsArray,
-        );
-        dstPoints = window.cv.matFromArray(
-          4,
-          1,
-          window.cv.CV_32FC2,
-          dstPointsArray,
-        );
-        perspectiveMatrix = window.cv.getPerspectiveTransform(
-          srcPoints,
-          dstPoints,
-        );
-
-        const imgData = ctx.getImageData(
-          0,
-          0,
-          sourceCanvas.width,
-          sourceCanvas.height,
-        );
-        src = window.cv.matFromImageData(imgData);
-
-        dst = new window.cv.Mat();
-        window.cv.warpPerspective(
-          src,
-          dst,
-          perspectiveMatrix,
-          new window.cv.Size(finalSize, finalSize),
-        );
-
-        const outputCanvas = document.createElement("canvas");
-        outputCanvas.width = finalSize;
-        outputCanvas.height = finalSize;
-        window.cv.imshow(outputCanvas, dst);
-
-        return outputCanvas;
-      } catch (e) {
-        console.error("Error in perspective correction:", e);
-        return null;
-      } finally {
-        [src, dst, srcPoints, dstPoints, perspectiveMatrix].forEach((m) => {
-          try {
-            if (m) m.delete();
-          } catch (_) {}
-        });
-      }
-    } catch (err) {
-      console.error("Error in perspective correction:", err);
-      return null;
-    }
-  };
 
   const checkQRSizeFromCornerPoints = (
     cornerPoints: Array<{ x: number; y: number }>,
@@ -2078,16 +1420,16 @@ const QRScanner = () => {
     setUiSelectedDeviceId(deviceId);
   };
 
-  const handleError = (error: string, error_type: string) => {
-    setError(error);
-    console.error(`[Error] ${error_type}: ${error}`);
+  const handleError = (message: string, error_type: string) => {
+    setError(message);
+    console.error(`[Error] ${error_type}: ${message}`);
   };
 
   // ---- Render ----
 
-  // Invalid-URL gate: the prod QR URL shape is witomark.com/{id}/{letter}
-  // where {letter} is one of the valid grid-size letters (a-p). If the route
-  // letter is missing or not in the map, render the inactive landing page.
+  // Invalid-URL gate: valid QR URLs are witomark.com/{id}/{letter}
+  // where {letter} is one of a–p. Bare /{slug} URLs and unknown letters
+  // render the inactive landing page.
   const routeLetter =
     typeof params.letter === "string" ? params.letter : undefined;
   if (!routeLetter || !VALID_QR_LETTERS.has(routeLetter)) {
@@ -2101,10 +1443,7 @@ const QRScanner = () => {
   }
 
   const guideDimen =
-    typeof dimen === "object" &&
-    dimen !== null &&
-    dimen.width > 0 &&
-    dimen.height > 0
+    dimen !== null && dimen.width > 0 && dimen.height > 0
       ? Math.min(dimen.width, dimen.height)
       : idealResolutionRef.current;
   const guideSizePx = (SETTINGS.TARGET_QR_SIZE / guideDimen) * 384;
@@ -2120,7 +1459,9 @@ const QRScanner = () => {
         <div className="bg-gray-100 h-screen">
           {product && (
             <div>
-              {["Active", "Compromised", "Calibration", "Active_Test"].includes(product.status) ? (
+              {["Active", "Compromised", "Calibration", "Active_Test"].includes(
+                product.status,
+              ) ? (
                 <div>
                   <ActiveQRLandingPage
                     status={product.status}
@@ -2134,12 +1475,7 @@ const QRScanner = () => {
                       className="mt-6 w-60 h-12 flex justify-center items-center gap-2 text-sm bg-[#02bc5f]
                         text-white rounded-full hover:bg-green-600 transition-colors"
                     >
-                      <img
-                        src="/camera.png"
-                        alt="camera"
-                        width="23"
-                        height="23"
-                      />
+                      <Image src="/camera.png" alt="camera" width={23} height={23} />
                       Scan QR Fingerprint
                     </button>
                   </div>
@@ -2157,13 +1493,10 @@ const QRScanner = () => {
         className={`absolute inset-0 overflow-auto ${showScanner ? "block" : "hidden"}`}
       >
         <div className="min-h-screen bg-gray-50">
-          {/* Main Content */}
           <div className="max-w-md mx-auto p-4">
             {/* Header */}
             <div className="text-center mb-6">
-              <h1 className="text-2xl font-bold text-gray-800">
-                Scan and verify
-              </h1>
+              <h1 className="text-2xl font-bold text-gray-800">Scan and verify</h1>
               <p className="text-[1rem] text-gray-600 mt-1">
                 Fit the Witomark QR Fingerprint in the <br /> square guide and
                 keep it in focus
@@ -2195,9 +1528,11 @@ const QRScanner = () => {
                       transform: "translate(-50%, -50%)",
                     }}
                   >
-                    <img
+                    <Image
                       src="/Guide.png"
                       alt="QR Scanning Guide"
+                      width={384}
+                      height={384}
                       className="w-full h-full"
                       style={{ opacity: 0.8 }}
                     />
@@ -2216,12 +1551,7 @@ const QRScanner = () => {
                 <div className="absolute inset-0 z-50 bg-[#edeefe] text-gray-900 flex flex-col items-center justify-center p-10 rounded-xl">
                   <div className="flex gap-3">
                     <div className="flex items-start">
-                      <img
-                        src="/location.png"
-                        alt="location"
-                        width={60}
-                        height={30}
-                      />
+                      <Image src="/location.png" alt="location" width={60} height={30} />
                     </div>
                     <div className="flex flex-col items-start">
                       <p className="font-semibold text-sm mb-1">
@@ -2263,12 +1593,7 @@ const QRScanner = () => {
                 <div className="absolute inset-0 z-50 bg-[#edeefe] text-gray-900 flex flex-col items-center justify-center p-10 rounded-xl">
                   <div className="flex gap-3">
                     <div className="flex items-start">
-                      <img
-                        src="/no-camera.png"
-                        alt="camera blocked"
-                        width={60}
-                        height={60}
-                      />
+                      <Image src="/no-camera.png" alt="camera blocked" width={60} height={60} />
                     </div>
                     <div className="flex flex-col items-start">
                       <p className="font-semibold text-sm mb-1">
@@ -2339,83 +1664,105 @@ const QRScanner = () => {
             )}
 
             {/* Processing / Results */}
-            {postScanStatus.isProcessing ? (
-              <div className="bg-white mt-5 border border-gray-300 rounded-2xl p-4 flex items-center gap-4">
-                <div className="w-12 h-12 flex items-center justify-center">
-                  <Loader className="w-8 h-8 animate-spin text-blue-500" />
-                </div>
-                <div>
-                  <h4 className="text-[#000000] text-center font-bold text-[1.2rem]">
-                    Analyzing QR Fingerprint
-                  </h4>
-                  {slowNetworkWarning && (
-                    <p className="text-gray-500 text-xs mt-1">
-                      Taking longer due to poor network connection
-                    </p>
-                  )}
-                </div>
-              </div>
-            ) : authResult === 'genuine' ? (
-              <div className="bg-white mt-5 border border-gray-300 rounded-2xl p-4 flex flex-col">
-                <div className="flex items-center gap-4">
-                  <img src="/genuine.svg" alt="Genuine product" className="w-12 h-12" />
+            <div role="status" aria-live="polite">
+              {postScanStatus.isProcessing ? (
+                <div className="bg-white mt-5 border border-gray-300 rounded-2xl p-4 flex items-center gap-4">
+                  <div className="w-12 h-12 flex items-center justify-center">
+                    <Loader className="w-8 h-8 animate-spin text-blue-500" />
+                  </div>
                   <div>
-                    <h4 className="text-[#000000] font-bold text-[1.2rem]">Genuine Product</h4>
-                    <p className="text-black text-sm">This is a genuine product</p>
+                    <h4 className="text-[#000000] text-center font-bold text-[1.2rem]">
+                      Analyzing QR Fingerprint
+                    </h4>
+                    {slowNetworkWarning && (
+                      <p className="text-gray-500 text-xs mt-1">
+                        Taking longer due to poor network connection
+                      </p>
+                    )}
                   </div>
                 </div>
-              </div>
-            ) : authResult === 'counterfeit' ? (
-              <div className="bg-white mt-5 border border-gray-300 rounded-2xl p-4 flex flex-col">
-                <div className="flex items-center gap-4">
-                  <img src="/counterfeit.svg" alt="Tampered product" className="w-12 h-12" />
-                  <div>
-                    <h4 className="text-[#000000] font-bold text-[1.2rem]">Tampering Detected</h4>
-                    <p className="text-black text-sm">This product could not be verified</p>
-                  </div>
-                </div>
-              </div>
-            ) : authResult === 'genuine_test' ? (
-              <div className="bg-white mt-5 border border-gray-300 rounded-2xl p-4 flex flex-col">
-                <div className="flex items-center gap-4">
-                  <img src="/genuine.svg" alt="Genuine product" className="w-12 h-12" />
-                  <div>
-                    <div className="flex items-center gap-2 mb-0.5">
+              ) : authResult === "genuine" ? (
+                <div className="bg-white mt-5 border border-gray-300 rounded-2xl p-4 flex flex-col">
+                  <div className="flex items-center gap-4">
+                    {/* eslint-disable-next-line @next/next/no-img-element -- SVG; no optimisation benefit */}
+                    <img src="/genuine.svg" alt="Genuine product" className="w-12 h-12" />
+                    <div>
                       <h4 className="text-[#000000] font-bold text-[1.2rem]">Genuine Product</h4>
-                      <span className="text-[0.6rem] font-bold uppercase tracking-wide bg-orange-100 text-orange-600 px-1.5 py-0.5 rounded-full">Demo</span>
+                      <p className="text-black text-sm">This is a genuine product</p>
                     </div>
-                    <p className="text-black text-sm">This is a genuine product</p>
                   </div>
                 </div>
-              </div>
-            ) : authResult === 'counterfeit_test' ? (
-              <div className="bg-white mt-5 border border-gray-300 rounded-2xl p-4 flex flex-col">
-                <div className="flex items-center gap-4">
-                  <img src="/counterfeit.svg" alt="Tampered product" className="w-12 h-12" />
-                  <div>
-                    <div className="flex items-center gap-2 mb-0.5">
+              ) : authResult === "counterfeit" ? (
+                <div className="bg-white mt-5 border border-gray-300 rounded-2xl p-4 flex flex-col">
+                  <div className="flex items-center gap-4">
+                    {/* eslint-disable-next-line @next/next/no-img-element -- SVG; no optimisation benefit */}
+                    <img src="/counterfeit.svg" alt="Tampered product" className="w-12 h-12" />
+                    <div>
                       <h4 className="text-[#000000] font-bold text-[1.2rem]">Tampering Detected</h4>
-                      <span className="text-[0.6rem] font-bold uppercase tracking-wide bg-orange-100 text-orange-600 px-1.5 py-0.5 rounded-full">Demo</span>
+                      <p className="text-black text-sm">This product could not be verified</p>
                     </div>
-                    <p className="text-black text-sm">This product could not be verified</p>
                   </div>
                 </div>
-              </div>
-            ) : authResult === 'recorded' ? (
-              <div className="bg-white mt-5 border border-gray-300 rounded-2xl p-4 flex flex-col">
-                <div className="flex items-center gap-4">
-                  <div className="w-12 h-12 shrink-0 flex items-center justify-center rounded-full bg-blue-100">
-                    <svg className="w-7 h-7 text-blue-600" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                      <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M5 13l4 4L19 7" />
-                    </svg>
-                  </div>
-                  <div>
-                    <h4 className="text-[#000000] font-bold text-[1.2rem]">Values Recorded</h4>
-                    <p className="text-black text-sm">Scan values have been recorded, thank you.</p>
+              ) : authResult === "genuine_test" ? (
+                <div className="bg-white mt-5 border border-gray-300 rounded-2xl p-4 flex flex-col">
+                  <div className="flex items-center gap-4">
+                    {/* eslint-disable-next-line @next/next/no-img-element -- SVG; no optimisation benefit */}
+                    <img src="/genuine.svg" alt="Genuine product" className="w-12 h-12" />
+                    <div>
+                      <div className="flex items-center gap-2 mb-0.5">
+                        <h4 className="text-[#000000] font-bold text-[1.2rem]">Genuine Product</h4>
+                        <span className="text-[0.6rem] font-bold uppercase tracking-wide bg-orange-100 text-orange-600 px-1.5 py-0.5 rounded-full">
+                          Demo
+                        </span>
+                      </div>
+                      <p className="text-black text-sm">This is a genuine product</p>
+                    </div>
                   </div>
                 </div>
-              </div>
-            ) : null}
+              ) : authResult === "counterfeit_test" ? (
+                <div className="bg-white mt-5 border border-gray-300 rounded-2xl p-4 flex flex-col">
+                  <div className="flex items-center gap-4">
+                    {/* eslint-disable-next-line @next/next/no-img-element -- SVG; no optimisation benefit */}
+                    <img src="/counterfeit.svg" alt="Tampered product" className="w-12 h-12" />
+                    <div>
+                      <div className="flex items-center gap-2 mb-0.5">
+                        <h4 className="text-[#000000] font-bold text-[1.2rem]">Tampering Detected</h4>
+                        <span className="text-[0.6rem] font-bold uppercase tracking-wide bg-orange-100 text-orange-600 px-1.5 py-0.5 rounded-full">
+                          Demo
+                        </span>
+                      </div>
+                      <p className="text-black text-sm">This product could not be verified</p>
+                    </div>
+                  </div>
+                </div>
+              ) : authResult === "recorded" ? (
+                <div className="bg-white mt-5 border border-gray-300 rounded-2xl p-4 flex flex-col">
+                  <div className="flex items-center gap-4">
+                    <div className="w-12 h-12 shrink-0 flex items-center justify-center rounded-full bg-blue-100">
+                      <svg
+                        className="w-7 h-7 text-blue-600"
+                        fill="none"
+                        stroke="currentColor"
+                        viewBox="0 0 24 24"
+                      >
+                        <path
+                          strokeLinecap="round"
+                          strokeLinejoin="round"
+                          strokeWidth={2}
+                          d="M5 13l4 4L19 7"
+                        />
+                      </svg>
+                    </div>
+                    <div>
+                      <h4 className="text-[#000000] font-bold text-[1.2rem]">Values Recorded</h4>
+                      <p className="text-black text-sm">
+                        Scan values have been recorded, thank you.
+                      </p>
+                    </div>
+                  </div>
+                </div>
+              ) : null}
+            </div>
 
             {/* Scan Again */}
             {showScanAgain && !postScanStatus.isProcessing && (
@@ -2444,4 +1791,5 @@ const QRScanner = () => {
     </div>
   );
 };
+
 export default QRScanner;
