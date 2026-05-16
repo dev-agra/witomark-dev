@@ -1,90 +1,187 @@
+"use client";
+
+import { useState, useRef } from "react";
 import Image from "next/image";
 
 interface Props {
     status: string;
-    productImage?: string;
+    productImages?: string[];
     productName?: string;
     productDetails?: string;
+    onScan: () => void;
+    brandLogo?: string;
+    brandName?: string;
+    cobranding?: boolean;
 }
+
+const DESCRIPTION_LIMIT = 120;
 
 const ActiveQRLandingPage: React.FC<Props> = ({
     status,
-    productImage,
+    productImages,
     productDetails,
     productName,
+    onScan,
+    brandLogo,
+    brandName,
+    cobranding = true,
 }) => {
+    const [expanded, setExpanded] = useState(false);
+    const [imgIndex, setImgIndex] = useState(0);
+    const touchStartX = useRef<number | null>(null);
+
+    const images = productImages && productImages.length > 0 ? productImages : [];
+    const hasImages = images.length > 0;
+    const showImageSection = hasImages || !productName;
+
+    const isLong = (productDetails?.length ?? 0) > DESCRIPTION_LIMIT;
+    const displayedText =
+        expanded || !isLong
+            ? productDetails
+            : productDetails?.slice(0, DESCRIPTION_LIMIT);
+
+    const handleTouchStart = (e: React.TouchEvent) => {
+        touchStartX.current = e.touches[0].clientX;
+    };
+
+    const handleTouchEnd = (e: React.TouchEvent) => {
+        if (touchStartX.current === null) return;
+        const delta = e.changedTouches[0].clientX - touchStartX.current;
+        touchStartX.current = null;
+        if (Math.abs(delta) < 40) return;
+        if (delta < 0) setImgIndex((i) => Math.min(i + 1, images.length - 1));
+        else setImgIndex((i) => Math.max(i - 1, 0));
+    };
+
     return (
         <div
-            className={`bg-gray-100 overflow-hidden w-full text-black max-h-screen
-                }`}
+            className="min-h-screen bg-white flex flex-col text-black"
+            style={{ fontFamily: "var(--font-inter, sans-serif)" }}
         >
-            <div className="flex flex-col md:flex-row w-full h-full">
-                <div className="w-full flex items-center justify-center p-4">
-                    <Image src="/witomark-logo.png" alt="sentinel-logo" width={160} height={160} />
-                </div>
-
-                {/* Left side - Image */}
-                <div className="w-full md:w-1/2 flex flex-col items-center justify-center">
-                    <div className="w-full">
-                        {productName && (
-                            <div
-                                className={`text-black bg-white p-4 px-6 border-t-2 border-t-gray-300 ${
-                                    !productImage && "border-b-2 border-b-gray-300"
-                                }`}
-                            >
-                                <h1 className="text-xl font-bold mb-1 line-clamp-1">
-                                    {productName}
-                                </h1>
-                                {productDetails && <p className="line-clamp-3">{productDetails}</p>}
-                            </div>
-                        )}
-                        {productName ? (
-                            productImage ? (
-                                <div>
-                                    <Image
-                                        src={productImage}
-                                        alt="hero-image"
-                                        className="object-cover w-full md:h-screen h-[205px]"
-                                        width={300}
-                                        height={300}
-                                        priority
-                                    />
-                                </div>
-                            ) : null
-                        ) : (
-                            <div>
-                                <Image
-                                    src={"/witomark-image-optimised.jpg"}
-                                    alt="hero-image"
-                                    className="object-cover w-full h-auto md:h-screen max-h-[340px]"
-                                    width={300}
-                                    height={300}
-                                    priority
-                                />
-                            </div>
-                        )}
-                    </div>
-                </div>
-                {status === "Compromised" && (
-                    <div className="bg-[#ad494b] text-white w-full p-4 py-2">
-                        <p>
-                            <b>Warning!</b> This QR was compromised, be extra <br />
-                            cautious. The product could be fake even if <br />
-                            verification shows it as genuine
-                        </p>
+            {/* Brand header */}
+            <div className="flex items-center gap-3 px-4 py-3 border-b border-gray-100">
+                {brandLogo ? (
+                    <Image
+                        src={brandLogo}
+                        alt={brandName ?? "Brand"}
+                        width={36}
+                        height={36}
+                        className="w-9 h-9 rounded-full object-cover shrink-0"
+                    />
+                ) : (
+                    <div
+                        className="w-9 h-9 rounded-full flex items-center justify-center text-white text-sm font-bold shrink-0"
+                        style={{ backgroundColor: "#e6007a" }}
+                    >
+                        {brandName ? brandName[0].toUpperCase() : "W"}
                     </div>
                 )}
-                {/* Right side - Content */}
-                <div className="w-full flex flex-col">
-                    <div className={`flex gap-4 mt-8 px-6`}>
-                        <Image src="/placeholder-fingerprint.png" alt="QR" width={70} height={60} />
-
-                        <p className="text-[#3D3D3D] text-left md:text-left">
-                            Scan the QR Fingerprint and verify whether the product is genuine or not
-                        </p>
-                    </div>
-                </div>
+                <span className="text-[16px] font-semibold">{brandName ?? "Witomark"}</span>
             </div>
+
+            {/* Compromised warning */}
+            {status === "Compromised" && (
+                <div className="bg-[#ad494b] text-white w-full px-4 py-2 text-sm">
+                    <b>Warning!</b> This QR was compromised — be extra cautious. The
+                    product could be fake even if verification shows it as genuine.
+                </div>
+            )}
+
+            {/* Product image / carousel */}
+            {showImageSection && (
+                <div
+                    className="w-full overflow-hidden relative"
+                    style={{ maxHeight: "55vh" }}
+                    onTouchStart={handleTouchStart}
+                    onTouchEnd={handleTouchEnd}
+                >
+                    <Image
+                        src={images[imgIndex] ?? "/witomark-image-optimised.jpg"}
+                        alt={productName ?? "product"}
+                        width={600}
+                        height={450}
+                        className="w-full object-cover"
+                        style={{ aspectRatio: "4/3" }}
+                        priority
+                    />
+                    {/* Dot indicators — only shown when there are multiple images */}
+                    {images.length > 1 && (
+                        <div className="absolute bottom-2 left-0 right-0 flex justify-center gap-1.5">
+                            {images.map((_, i) => (
+                                <button
+                                    key={i}
+                                    onClick={() => setImgIndex(i)}
+                                    className="w-2 h-2 rounded-full transition-colors"
+                                    style={{
+                                        backgroundColor: i === imgIndex ? "#fff" : "rgba(255,255,255,0.5)",
+                                    }}
+                                    aria-label={`Image ${i + 1}`}
+                                />
+                            ))}
+                        </div>
+                    )}
+                </div>
+            )}
+
+            {/* Product details */}
+            {productName && (
+                <div className="px-4 pt-4">
+                    <h2 className="text-[20px] font-bold mb-1">{productName}</h2>
+                    {productDetails && (
+                        <p className="text-[14px] text-gray-700 leading-snug">
+                            {displayedText}
+                            {isLong && !expanded && (
+                                <>
+                                    {"... "}
+                                    <button
+                                        onClick={() => setExpanded(true)}
+                                        className="text-[#02BC5F] font-semibold"
+                                    >
+                                        READ MORE
+                                    </button>
+                                </>
+                            )}
+                        </p>
+                    )}
+                </div>
+            )}
+
+            <div className="flex-1" />
+
+            {/* QR fingerprint section */}
+            <div className="flex items-center gap-3 px-4 py-4">
+                <Image
+                    src="/placeholder-fingerprint.png"
+                    alt="QR Fingerprint"
+                    width={56}
+                    height={56}
+                    className="shrink-0"
+                />
+                <p className="text-[13px] text-gray-600 leading-snug">
+                    Scan the QR Fingerprint and verify product authenticity in seconds
+                </p>
+            </div>
+
+            {/* Scan button */}
+            <div className="px-4 pb-5">
+                <button
+                    onClick={onScan}
+                    className="w-full py-3 bg-black text-white text-[16px] font-medium rounded-full flex items-center justify-center gap-2"
+                >
+                    {/* eslint-disable-next-line @next/next/no-img-element -- small icon, no optimisation needed */}
+                    <img src="/camera.png" alt="" width={20} height={20} />
+                    Scan QR Fingerprint
+                </button>
+            </div>
+
+            {/* Footer — hidden when brand has opted out of cobranding */}
+            {cobranding && (
+                <div className="w-full bg-[#02BC5F] py-3 text-center">
+                    <p className="text-white text-[13px] font-medium">
+                        Authentication powered by Witomark
+                    </p>
+                </div>
+            )}
         </div>
     );
 };

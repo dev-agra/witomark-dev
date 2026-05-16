@@ -3,46 +3,86 @@ import Image from "next/image";
 
 interface Props {
     status: string;
+    brandLogo?: string;
+    brandName?: string;
+    cobranding?: boolean;
 }
 
-const InActiveQRLandingPage: React.FC<Props> = ({ status }) => {
+type BannerContent = {
+    heading: string;
+    body: string;
+};
+
+function getBannerContent(status: string): BannerContent {
+    switch (status) {
+        case "NotFound":
+            return {
+                heading: "No QR Fingerprint found",
+                body: "We didn't find any QR Fingerprint associated with this URL. Please check the URL again.",
+            };
+        case "Archived":
+            return {
+                heading: "QR Fingerprint Archived",
+                body: "The QR code you scanned has been archived by the brand and is no longer usable.",
+            };
+        case "Expired":
+            return {
+                heading: "QR Fingerprint Expired",
+                body: "The QR code you scanned is no longer valid and cannot be processed.",
+            };
+        default:
+            return {
+                heading: "Page not found",
+                body: "The page you are looking for is not available. Please check the URL again.",
+            };
+    }
+}
+
+const InActiveQRLandingPage: React.FC<Props> = ({ status, brandLogo, brandName, cobranding = true }) => {
+    const { heading, body } = getBannerContent(status);
+
     return (
-        <div className="text-black">
-            <div className="w-full flex items-center justify-center p-4">
-                <Image src="/witomark-logo.png" alt="sentinel-logo" width={160} height={160} />
-            </div>
-            <div className="w-full bg-[#f3efc9] p-4 border-y-2 border-y-gray-300">
-                {status === "Archived" ? (
-                    <div>
-                        <h1 className="text-xl font-bold mb-2">QR Archived</h1>
-                        <p className="text-md">
-                            The QR code you scanned has been archived by <br />
-                            the brand and is no longer usable
-                        </p>
-                    </div>
+        <div
+            className="min-h-screen bg-white flex flex-col text-black"
+            style={{ fontFamily: "var(--font-inter, sans-serif)" }}
+        >
+            {/* Brand header */}
+            <div className="flex items-center gap-3 px-4 py-3 border-b border-gray-100">
+                {brandLogo ? (
+                    <Image
+                        src={brandLogo}
+                        alt={brandName ?? "Brand"}
+                        width={36}
+                        height={36}
+                        className="w-9 h-9 rounded-full object-cover shrink-0"
+                    />
                 ) : (
-                    <div>
-                        {status === "Expired" ? (
-                            <div>
-                                <h1 className="text-xl font-bold mb-2">QR Expired</h1>
-                                <p className="text-md">
-                                    The QR code you scanned is no longer valid and <br />
-                                    cannot be processed. QR codes may expire for <br />
-                                    security reasons or when the linked
-                                </p>
-                            </div>
-                        ) : (
-                            <div>
-                                <h1 className="text-xl font-bold mb-2">QR Invalid</h1>
-                                <p className="text-md">
-                                    The QR code you scanned is not a Witomark QR. Please scan a
-                                    valid Witomark QR. <br />
-                                </p>
-                            </div>
-                        )}
+                    <div
+                        className="w-9 h-9 rounded-full flex items-center justify-center text-white text-sm font-bold shrink-0"
+                        style={{ backgroundColor: "#e6007a" }}
+                    >
+                        {brandName ? brandName[0].toUpperCase() : "W"}
                     </div>
                 )}
+                <span className="text-[16px] font-semibold">{brandName ?? "Witomark"}</span>
             </div>
+
+            {/* Status banner */}
+            <div className="w-full bg-[#f3efc9] px-4 py-4 border-y border-gray-300">
+                <h2 className="text-[32px] font-bold mb-1 leading-tight">{heading}</h2>
+                <p className="text-[24px] font-normal leading-snug text-gray-800">{body}</p>
+            </div>
+
+            <div className="flex-1" />
+
+            {/* Footer — hidden when brand has opted out of cobranding */}
+            {cobranding && (
+                <div className="w-full bg-[#02BC5F] py-3 text-center">
+                    <p className="text-white text-[13px] font-medium">
+                        Authentication powered by Witomark
+                    </p>
+                </div>
+            )}
         </div>
     );
 };

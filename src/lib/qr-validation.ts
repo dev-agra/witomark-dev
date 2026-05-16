@@ -22,34 +22,28 @@ export const NOISE_LETTER_MAP: Record<string, number> = {
 // the URL is considered invalid and we render the inactive landing page.
 export const VALID_QR_LETTERS = new Set(Object.keys(NOISE_LETTER_MAP));
 
-// Anchored regex: alphanumeric slug only, optional letter suffix.
-// Uses ^ and $ to prevent substring matches (e.g. embedded in a redirect URL).
-const WITOMARK_QR_PATTERN =
-  /^https:\/\/witomark\.com\/(qr_testing\/)?[A-Za-z0-9]{8}(\/[a-p])?$/;
-
-export function isValidAlemeno(url: string): boolean {
-  return WITOMARK_QR_PATTERN.test(url);
-}
-
-// Extract slug from a scanned QR URL (first path segment after optional qr_testing prefix).
-// Handles both https://witomark.com/XXXXXXXX and https://witomark.com/qr_testing/XXXXXXXX
-export function extractSlug(qrData: string): string {
+// Returns the [slug, letter] pair from a full QR URL.
+// QR codes always encode a full URL (e.g. https://witomark.com/PkP00mn5/d).
+function parseParts(qrData: string): [string, string] | null {
   try {
     const parts = new URL(qrData).pathname.split("/").filter(Boolean);
-    if (parts[0] === "qr_testing") return parts[1] ?? qrData;
-    return parts[0] ?? qrData;
-  } catch {
-    return qrData;
-  }
-}
-
-export function extractGridSizeFromUrl(qrData: string): number | null {
-  try {
-    const parts = new URL(qrData).pathname.split("/").filter(Boolean);
-    const letter = parts[0] === "qr_testing" ? parts[2] : parts[1];
-    if (!letter) return null;
-    return NOISE_LETTER_MAP[letter] ?? null;
+    const offset = parts[0] === "qr_testing" ? 1 : 0;
+    const slug = parts[offset];
+    const letter = parts[offset + 1];
+    if (slug && letter) return [slug, letter];
+    if (slug) return [slug, ""];
+    return null;
   } catch {
     return null;
   }
+}
+
+export function extractSlug(qrData: string): string {
+  return parseParts(qrData)?.[0] ?? qrData;
+}
+
+export function extractGridSizeFromUrl(qrData: string): number | null {
+  const letter = parseParts(qrData)?.[1];
+  if (!letter) return null;
+  return NOISE_LETTER_MAP[letter] ?? null;
 }

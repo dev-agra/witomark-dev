@@ -24,8 +24,12 @@ export type ProductStatus =
 export interface Product {
   productName?: string;
   productDetails?: string;
-  productImage?: string;
+  productImages?: string[];
   status: ProductStatus | string;
+  companyName?: string;
+  companyLogo?: string;
+  isLaminated?: boolean;
+  cobranding?: boolean;
 }
 
 export interface ScanningSettings {

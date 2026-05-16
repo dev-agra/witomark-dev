@@ -72,7 +72,7 @@ interface AnalysisResults {
 interface Product {
   productName?: string;
   productDetails?: string;
-  productImage?: string;
+  productImages?: string[];
   status: string;
 }
 
@@ -158,6 +158,7 @@ const QRScanner = () => {
   const [detectedSlug, setDetectedSlug] = useState<string | null>(null);
   const [referenceLoadStatus, setReferenceLoadStatus] = useState<'idle' | 'loading' | 'ready' | 'error'>('idle');
   const referenceLoadPromiseRef = useRef<Promise<void> | null>(null);
+  const validQrRulesRef = useRef<string[]>([]);
 
   const locationRef = useRef<Coordinates | null>(null);
 
@@ -214,11 +215,14 @@ const QRScanner = () => {
       try {
         const response = await fetch(`${baseURL}/fingerprints/authenticate-qr-fingerprint/${params.slug}/`);
         const data = await response.json();
+        validQrRulesRef.current = Array.isArray(data.valid_qr_check_rules)
+          ? data.valid_qr_check_rules
+          : [];
         setProduct({
           productName: data.product_name,
           productDetails: data?.product_description,
           status: data.status,
-          productImage: data.product_image,
+          productImages: Array.isArray(data.product_images) ? data.product_images : [],
         });
       } catch (error) {
         console.error('Error fetching product:', error);
@@ -1192,7 +1196,7 @@ const QRScanner = () => {
 
           consecutiveNoQRDetections.current = 0;
 
-          if (!isValidAlemeno(result.data)) {
+          if (!validQrRulesRef.current.includes(result.data.trim())) {
             handleError("This doesn't appear to be a valid Witomark QR code.", 'invalid_qr');
             return;
           }
@@ -1803,12 +1807,7 @@ const QRScanner = () => {
     });
   };
 
-  function isValidAlemeno(url: string): boolean {
-    const pattern = /https:\/\/witomark\.com\/(qr_testing\/)?[A-Za-z0-9#@&*]{8}(\/[a-p])?/;
-    return pattern.test(url);
-  }
-
-  function extractAlememoId(url: string): string | null {
+function extractAlememoId(url: string): string | null {
     const pattern = /https:\/\/witomark\.com\/(?:qr_testing\/)?([A-Za-z0-9#@&*]{8})/;
     const match = pattern.exec(url);
     return match ? match[1] : null;
@@ -2166,18 +2165,9 @@ const QRScanner = () => {
                     status={product.status}
                     productName={product.productName}
                     productDetails={product.productDetails}
-                    productImage={product.productImage}
+                    productImages={product.productImages}
+                    onScan={handleScanClick}
                   />
-                  <div className="w-full flex justify-center items-center">
-                    <button
-                      onClick={handleScanClick}
-                      className="mt-6 w-60 h-12 flex justify-center items-center gap-2 text-sm bg-[#02bc5f]
-                        text-white rounded-full hover:bg-green-600 transition-colors"
-                    >
-                      <img src="/camera.png" alt="camera" width="23" height="23" />
-                      Scan QR Fingerprint
-                    </button>
-                  </div>
                 </div>
               ) : (
                 <InActiveQRLandingPage status={product.status} />

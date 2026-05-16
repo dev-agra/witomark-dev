@@ -22,7 +22,6 @@ import { drawGuideMessage as drawGuideMessageShared } from "@/lib/scanner-ui";
 import type { QRScannerResult, CameraDimensions, Product, AuthVerdict } from "@/types/scanner";
 import { SETTINGS, MIN_CAMERA_RESOLUTION, MAX_BER_FRAMES } from "@/constants/scanner";
 import {
-  isValidAlemeno,
   extractSlug,
   extractGridSizeFromUrl,
   VALID_QR_LETTERS,
@@ -74,6 +73,7 @@ const QRScanner = () => {
   const idealResolutionRef = useRef<number>(3000);
   const [showScanner, setShowScanner] = useState<boolean>(false);
   const [product, setProduct] = useState<Product | null>(null);
+  const [productLoadError, setProductLoadError] = useState<boolean>(false);
 
   const [zoomLevel, setZoomLevel] = useState(() => SETTINGS.INITIAL_ZOOM_LEVEL);
   const savedZoomLevel = zoomLevel;
@@ -110,6 +110,7 @@ const QRScanner = () => {
 
   // Config state
   const referenceLoadPromiseRef = useRef<Promise<void> | null>(null);
+  const validQrRulesRef = useRef<string[]>([]);
 
   const locationRef = useRef<Coordinates | null>(null);
 
@@ -155,14 +156,26 @@ const QRScanner = () => {
           `${baseURL}/fingerprints/authenticate-qr-fingerprint/${slug}/`,
         );
         const data = await response.json();
+        if (!response.ok || !data.status) {
+          setProduct({ status: "NotFound" });
+          return;
+        }
+        validQrRulesRef.current = Array.isArray(data.valid_qr_check_rules)
+          ? data.valid_qr_check_rules
+          : [];
         setProduct({
           productName: data.product_name,
-          productDetails: data?.product_description,
+          productDetails: data.product_description,
           status: data.status,
-          productImage: data.product_image,
+          productImages: Array.isArray(data.product_images) ? data.product_images : [],
+          companyName: data.company_name,
+          companyLogo: data.company_logo,
+          isLaminated: data.is_laminated,
+          cobranding: data.cobranding,
         });
       } catch (err) {
         console.error("Error fetching product:", err);
+        setProductLoadError(true);
       }
     })();
   }, []); // eslint-disable-line react-hooks/exhaustive-deps -- params.slug is stable for the lifetime of this page
@@ -217,6 +230,10 @@ const QRScanner = () => {
     };
     script.onerror = () => {
       console.error("Failed to load zxing-wasm from CDN");
+      handleError(
+        "Scanner could not start. Please check your connection and refresh the page.",
+        "zxing_load_failed",
+      );
     };
     document.body.appendChild(script);
   };
@@ -1017,7 +1034,7 @@ const QRScanner = () => {
 
           consecutiveNoQRDetections.current = 0;
 
-          if (!isValidAlemeno(result.data)) {
+          if (!validQrRulesRef.current.includes(result.data.trim())) {
             handleError(
               "This doesn't appear to be a valid Witomark QR code.",
               "invalid_qr",
@@ -1267,7 +1284,7 @@ const QRScanner = () => {
         if (!cvReady) {
           setPostScanStatus({ stage: "", progress: 0, isProcessing: false });
           handleError(
-            "OpenCV failed to load. Please check your connection and try refreshing the page.",
+            "Verification could not start. Please move to a stronger network area and try again.",
             "opencv_load_failed",
           );
           setShowScanAgain(true);
@@ -1331,10 +1348,8 @@ const QRScanner = () => {
       setShowScanAgain(true);
 
       if (data?.error || !data?.final_auth_result) {
-        const errMsg =
-          (data?.error as string) || "Unexpected server response. Please try again.";
         setPostScanStatus({ stage: "", progress: 0, isProcessing: false });
-        handleError(`Server error: ${errMsg}`, "hybrid_api_error");
+        handleError("Verification failed. Please try scanning again.", "hybrid_api_error");
         return;
       }
 
@@ -1365,7 +1380,7 @@ const QRScanner = () => {
       } else {
         setPostScanStatus({ stage: "", progress: 0, isProcessing: false });
         handleError(
-          `Unexpected result: "${data.final_auth_result}". Please try again.`,
+          "Verification returned an unexpected result. Please try scanning again.",
           "hybrid_unknown_verdict",
         );
       }
@@ -1373,7 +1388,7 @@ const QRScanner = () => {
     } catch (e) {
       console.error("[processAndSendAllFrames] error:", e);
       setPostScanStatus({ stage: "", progress: 0, isProcessing: false });
-      handleError(`Processing error: ${e}`, "hybrid_process_error");
+      handleError("Something went wrong during verification. Please try again.", "hybrid_process_error");
       setShowScanAgain(true);
     }
   };
@@ -1457,7 +1472,7 @@ const QRScanner = () => {
         }`}
       >
         <div className="bg-gray-100 h-screen">
-          {product && (
+          {product ? (
             <div>
               {["Active", "Compromised", "Calibration", "Active_Test"].includes(
                 product.status,
@@ -1467,22 +1482,37 @@ const QRScanner = () => {
                     status={product.status}
                     productName={product.productName}
                     productDetails={product.productDetails}
-                    productImage={product.productImage}
+                    productImages={product.productImages}
+                    onScan={handleScanClick}
+                    brandName={product.companyName}
+                    brandLogo={product.companyLogo}
+                    cobranding={product.cobranding}
                   />
-                  <div className="w-full flex justify-center items-center">
-                    <button
-                      onClick={handleScanClick}
-                      className="mt-6 w-60 h-12 flex justify-center items-center gap-2 text-sm bg-[#02bc5f]
-                        text-white rounded-full hover:bg-green-600 transition-colors"
-                    >
-                      <Image src="/camera.png" alt="camera" width={23} height={23} />
-                      Scan QR Fingerprint
-                    </button>
-                  </div>
                 </div>
               ) : (
-                <InActiveQRLandingPage status={product.status} />
+                <InActiveQRLandingPage
+                  status={product.status}
+                  brandName={product.companyName}
+                  brandLogo={product.companyLogo}
+                  cobranding={product.cobranding}
+                />
               )}
+            </div>
+          ) : productLoadError ? (
+            <div className="flex flex-col items-center justify-center h-full gap-3 px-8 text-center">
+              <p className="text-gray-700 text-sm">
+                Unable to load product information. Please check your connection and refresh the page.
+              </p>
+              <button
+                onClick={() => window.location.reload()}
+                className="px-5 py-2 bg-[#4553ED] text-white text-sm rounded-lg hover:bg-blue-700"
+              >
+                Refresh
+              </button>
+            </div>
+          ) : (
+            <div className="flex items-center justify-center h-full">
+              <Loader className="w-8 h-8 animate-spin text-gray-400" />
             </div>
           )}
         </div>
@@ -1676,7 +1706,7 @@ const QRScanner = () => {
                     </h4>
                     {slowNetworkWarning && (
                       <p className="text-gray-500 text-xs mt-1">
-                        Taking longer due to poor network connection
+                        Taking longer than usual — please stay on a good network connection
                       </p>
                     )}
                   </div>
