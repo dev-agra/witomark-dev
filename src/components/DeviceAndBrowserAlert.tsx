@@ -8,7 +8,7 @@ interface AlertPropsType {
     ua: string;
 }
 
-export default function DeviceAndBrowserAlert({ mobile, chrome, ua }: AlertPropsType) {
+export default function DeviceAndBrowserAlert({ mobile, ua }: AlertPropsType) {
     const [platform, setPlatform] = useState<"android" | "ios" | "other">("other");
 
     useEffect(() => {

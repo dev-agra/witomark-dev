@@ -1,3 +1,4 @@
+/* eslint-disable @typescript-eslint/no-explicit-any -- OpenCV loaded at runtime via WASM; its Mat/API types have no bundled TypeScript definitions */
 import qrcode from "qrcode-generator";
 import type { QRScannerResult } from "@/types/scanner";
 import { QR_MODULES, NOISE_MODULES_DIM, WARP_SIZE } from "@/constants/scanner";

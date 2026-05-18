@@ -113,6 +113,7 @@ const QRScanner = () => {
   const validQrRulesRef = useRef<string[]>([]);
 
   const locationRef = useRef<Coordinates | null>(null);
+  const locationReadyRef = useRef<Promise<void>>(Promise.resolve());
 
   const [postScanStatus, setPostScanStatus] = useState({
     stage: "",
@@ -269,9 +270,7 @@ const QRScanner = () => {
         }
 
         setupCamera();
-        setTimeout(() => {
-          initLocation();
-        }, 300);
+        locationReadyRef.current = initLocation();
 
         if (canvasRef.current) {
           canvasContext.current = canvasRef.current.getContext("2d");
@@ -1343,6 +1342,9 @@ const QRScanner = () => {
         progress: 80,
         isProcessing: true,
       });
+      // Ensure location fetch has completed before sending — geolocation can
+      // take several seconds and was started concurrently with camera setup.
+      await locationReadyRef.current;
       const data = await sendBatch(slug, allBinaryArrays, locationRef.current) as Record<string, unknown>;
 
       setShowScanAgain(true);
