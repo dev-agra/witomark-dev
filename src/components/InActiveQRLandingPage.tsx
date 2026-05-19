@@ -4,7 +4,7 @@ import Image from "next/image";
 interface Props {
     status: string;
 }
-
+//
 const InActiveQRLandingPage: React.FC<Props> = ({ status }) => {
     return (
         <div className="text-black">
