@@ -1345,6 +1345,14 @@ const QRScanner = () => {
       // Ensure location fetch has completed before sending — geolocation can
       // take several seconds and was started concurrently with camera setup.
       await locationReadyRef.current;
+      if (!locationRef.current) {
+        handleError(
+          "Location access is needed to verify this product. Please enable location in your browser settings and try again.",
+          "location_unavailable",
+        );
+        setShowScanAgain(true);
+        return;
+      }
       const data = await sendBatch(slug, allBinaryArrays, locationRef.current) as Record<string, unknown>;
 
       setShowScanAgain(true);

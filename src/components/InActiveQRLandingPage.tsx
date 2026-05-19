@@ -47,7 +47,7 @@ const InActiveQRLandingPage: React.FC<Props> = ({ status, brandLogo, brandName, 
             style={{ fontFamily: "var(--font-inter, sans-serif)" }}
         >
             {/* Brand header */}
-            <div className="flex items-center gap-3 px-4 py-3 border-b border-gray-100">
+            <div className="flex items-center justify-center gap-3 px-4 py-3 border-b border-gray-100">
                 {brandLogo ? (
                     <Image
                         src={brandLogo}
@@ -59,7 +59,7 @@ const InActiveQRLandingPage: React.FC<Props> = ({ status, brandLogo, brandName, 
                 ) : (
                     <div
                         className="w-9 h-9 rounded-full flex items-center justify-center text-white text-sm font-bold shrink-0"
-                        style={{ backgroundColor: "#e6007a" }}
+                        style={{ backgroundColor: "#05a052" }}
                     >
                         {brandName ? brandName[0].toUpperCase() : "W"}
                     </div>

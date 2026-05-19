@@ -59,7 +59,7 @@ const ActiveQRLandingPage: React.FC<Props> = ({
             style={{ fontFamily: "var(--font-inter, sans-serif)" }}
         >
             {/* Brand header */}
-            <div className="flex items-center gap-3 px-4 py-3 border-b border-gray-100">
+            <div className="flex items-center justify-center gap-3 px-4 py-3 border-b border-gray-100">
                 {brandLogo ? (
                     <Image
                         src={brandLogo}
@@ -71,7 +71,7 @@ const ActiveQRLandingPage: React.FC<Props> = ({
                 ) : (
                     <div
                         className="w-9 h-9 rounded-full flex items-center justify-center text-white text-sm font-bold shrink-0"
-                        style={{ backgroundColor: "#e6007a" }}
+                        style={{ backgroundColor: "#05a052" }}
                     >
                         {brandName ? brandName[0].toUpperCase() : "W"}
                     </div>
@@ -90,7 +90,7 @@ const ActiveQRLandingPage: React.FC<Props> = ({
             {/* Product image / carousel */}
             {showImageSection && (
                 <div
-                    className="w-full overflow-hidden relative"
+                    className="w-full overflow-hidden relative flex-1"
                     style={{ maxHeight: "55vh" }}
                     onTouchStart={handleTouchStart}
                     onTouchEnd={handleTouchEnd}
@@ -100,8 +100,7 @@ const ActiveQRLandingPage: React.FC<Props> = ({
                         alt={productName ?? "product"}
                         width={600}
                         height={450}
-                        className="w-full object-cover"
-                        style={{ aspectRatio: "4/3" }}
+                        className="w-full h-full object-cover"
                         priority
                     />
                     {/* Dot indicators — only shown when there are multiple images */}
@@ -145,8 +144,6 @@ const ActiveQRLandingPage: React.FC<Props> = ({
                     )}
                 </div>
             )}
-
-            <div className="flex-1" />
 
             {/* QR fingerprint section */}
             <div className="flex items-center gap-3 px-4 py-4">
