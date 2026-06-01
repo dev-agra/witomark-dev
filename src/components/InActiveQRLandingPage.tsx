@@ -46,7 +46,7 @@ const InActiveQRLandingPage: React.FC<Props> = ({ status, brandLogo, brandName, 
             className="min-h-screen bg-white flex flex-col text-black"
             style={{ fontFamily: "var(--font-inter, sans-serif)" }}
         >
-            {/* Brand header */}
+            {/* Brand header*/}
             <div className="flex items-center justify-center gap-3 px-4 py-3 border-b border-gray-100">
                 {brandLogo ? (
                     <Image
