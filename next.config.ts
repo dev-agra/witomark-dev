@@ -1,14 +1,15 @@
 import type { NextConfig } from "next";
 
 const nextConfig: NextConfig = {
-    /* config options here */
-    eslint: {
-        ignoreDuringBuilds: true,
-    },
     images: {
-        domains: ["sentinel-core-staging.blr1.digitaloceanspaces.com"],
+        remotePatterns: [
+            {
+                protocol: "https",
+                hostname: "sentinel-core-staging.blr1.digitaloceanspaces.com",
+            },
+            // TODO: add the production DigitalOcean Spaces hostname here once provisioned
+        ],
     },
 };
 
 export default nextConfig;
-

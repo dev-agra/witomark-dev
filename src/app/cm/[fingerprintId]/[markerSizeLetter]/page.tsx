@@ -219,7 +219,7 @@ const CENTER_ZONE       = 1000;
 interface Product {
   productName?: string;
   productDetails?: string;
-  productImage?: string;
+  productImages?: string[];
   status: string;
 }
 
@@ -316,7 +316,7 @@ const CMPage = ({ params }: { params: Promise<{ fingerprintId: string; markerSiz
           productName: data.product_name,
           productDetails: data?.product_description,
           status: data.status,
-          productImage: data.product_image,
+          productImages: Array.isArray(data.product_images) ? data.product_images : [],
         });
       } catch (error) {
         console.error("Error fetching product:", error);
@@ -1134,18 +1134,9 @@ const CMPage = ({ params }: { params: Promise<{ fingerprintId: string; markerSiz
               status={product.status}
               productName={product.productName}
               productDetails={product.productDetails}
-              productImage={product.productImage}
+              productImages={product.productImages}
+              onScan={() => setShowScanner(true)}
             />
-            <div className="w-full flex justify-center items-center">
-              <button
-                onClick={() => setShowScanner(true)}
-                className="mt-6 w-60 h-12 flex justify-center items-center gap-2 text-sm bg-[#02bc5f] text-white rounded-full hover:bg-green-600 transition-colors"
-              >
-                {/* eslint-disable-next-line @next/next/no-img-element */}
-                <img src="/camera.png" alt="camera" width="23" height="23" />
-                Scan Marker Fingerprint
-              </button>
-            </div>
           </div>
         </div>
       );

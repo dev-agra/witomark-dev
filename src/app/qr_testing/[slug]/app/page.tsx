@@ -1676,11 +1676,9 @@ const QRScanner = () => {
 
       setShowScanAgain(true);
 
-      // Check for API error responses first
       if (data?.error || !data?.final_auth_result) {
-        const errMsg = data?.error || 'Unexpected server response. Please try again.';
         setPostScanStatus({ stage: '', progress: 0, isProcessing: false });
-        handleError(`Server error: ${errMsg}`, 'hybrid_api_error');
+        handleError("Verification failed. Please try scanning again.", 'hybrid_api_error');
         return;
       }
 
