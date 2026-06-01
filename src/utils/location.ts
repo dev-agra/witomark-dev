@@ -3,7 +3,10 @@ export interface Coordinates {
     longitude: number;
 }
 
-export const getUserLocation = (): Promise<Coordinates | null> => {
+export const getUserLocation = (
+    options: { timeout?: number; maximumAge?: number } = {},
+): Promise<Coordinates | null> => {
+    const { timeout = 100000, maximumAge = 0 } = options;
     return new Promise((resolve) => {
         if (!navigator.geolocation) {
             console.warn("Geolocation is not supported by this browser.");
@@ -24,8 +27,8 @@ export const getUserLocation = (): Promise<Coordinates | null> => {
             },
             {
                 enableHighAccuracy: true,
-                timeout: 100000,
-                maximumAge: 0,
+                timeout,
+                maximumAge,
             }
         );
     });

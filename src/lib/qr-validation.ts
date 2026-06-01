@@ -24,7 +24,7 @@ export const VALID_QR_LETTERS = new Set(Object.keys(NOISE_LETTER_MAP));
 
 // Returns the [slug, letter] pair from a full QR URL.
 // QR codes always encode a full URL (e.g. https://witomark.com/PkP00mn5/d).
-function parseParts(qrData: string): [string, string] | null {
+export function parseParts(qrData: string): [string, string] | null {
   try {
     const parts = new URL(qrData).pathname.split("/").filter(Boolean);
     const offset = parts[0] === "qr_testing" ? 1 : 0;
@@ -34,6 +34,9 @@ function parseParts(qrData: string): [string, string] | null {
     if (slug) return [slug, ""];
     return null;
   } catch {
+    // Raw slug format: "m79Y1cf2/d"
+    const parts = qrData.trim().split("/").filter(Boolean);
+    if (parts.length === 2 && parts[0] && parts[1]) return [parts[0], parts[1]];
     return null;
   }
 }

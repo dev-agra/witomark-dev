@@ -69,8 +69,8 @@ const InActiveQRLandingPage: React.FC<Props> = ({ status, brandLogo, brandName, 
 
             {/* Status banner */}
             <div className="w-full bg-[#f3efc9] px-4 py-4 border-y border-gray-300">
-                <h2 className="text-[32px] font-bold mb-1 leading-tight">{heading}</h2>
-                <p className="text-[24px] font-normal leading-snug text-gray-800">{body}</p>
+                <h2 className="text-[20px] font-bold mb-1 leading-tight">{heading}</h2>
+                <p className="text-[14px] font-normal leading-snug text-gray-700">{body}</p>
             </div>
 
             <div className="flex-1" />

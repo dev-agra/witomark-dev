@@ -63,6 +63,7 @@ export async function sendBatch(
   fingerprintId: string,
   frames: number[][],
   location: Coordinates | null,
+  companyId?: string,
 ): Promise<unknown> {
   const body: Record<string, unknown> = {
     fingerprint_id: fingerprintId,
@@ -70,6 +71,9 @@ export async function sendBatch(
     total_frames: frames.length,
     frame_metadata: computeFrameMetadata(frames),
   };
+  if (companyId) {
+    body.company_id = companyId;
+  }
   if (location) {
     body.latitude = location.latitude;
     body.longitude = location.longitude;

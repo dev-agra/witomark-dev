@@ -55,7 +55,7 @@ const ActiveQRLandingPage: React.FC<Props> = ({
 
     return (
         <div
-            className="min-h-screen bg-white flex flex-col text-black"
+            className="h-screen bg-white flex flex-col text-black overflow-hidden"
             style={{ fontFamily: "var(--font-inter, sans-serif)" }}
         >
             {/* Brand header */}
@@ -87,20 +87,19 @@ const ActiveQRLandingPage: React.FC<Props> = ({
                 </div>
             )}
 
-            {/* Product image / carousel */}
+            {/* Product image / carousel — 4:3 aspect ratio, natural height */}
             {showImageSection && (
                 <div
-                    className="w-full overflow-hidden relative flex-1"
-                    style={{ maxHeight: "55vh" }}
+                    className="w-full overflow-hidden relative"
+                    style={{ aspectRatio: "4/3" }}
                     onTouchStart={handleTouchStart}
                     onTouchEnd={handleTouchEnd}
                 >
                     <Image
                         src={images[imgIndex] ?? "/witomark-image-optimised.jpg"}
                         alt={productName ?? "product"}
-                        width={600}
-                        height={450}
-                        className="w-full h-full object-cover"
+                        fill
+                        className="object-cover"
                         priority
                     />
                     {/* Dot indicators — only shown when there are multiple images */}
@@ -140,6 +139,17 @@ const ActiveQRLandingPage: React.FC<Props> = ({
                                     </button>
                                 </>
                             )}
+                            {isLong && expanded && (
+                                <>
+                                    {" "}
+                                    <button
+                                        onClick={() => setExpanded(false)}
+                                        className="text-[#02BC5F] font-semibold"
+                                    >
+                                        READ LESS
+                                    </button>
+                                </>
+                            )}
                         </p>
                     )}
                 </div>
@@ -160,7 +170,7 @@ const ActiveQRLandingPage: React.FC<Props> = ({
             </div>
 
             {/* Scan button */}
-            <div className="px-4 pb-5">
+            <div className="px-4 pb-14">
                 <button
                     onClick={onScan}
                     className="w-full py-3 bg-black text-white text-[16px] font-medium rounded-full flex items-center justify-center gap-2"
@@ -171,9 +181,9 @@ const ActiveQRLandingPage: React.FC<Props> = ({
                 </button>
             </div>
 
-            {/* Footer — hidden when brand has opted out of cobranding */}
+            {/* Footer — always fixed to bottom of viewport */}
             {cobranding && (
-                <div className="w-full bg-[#02BC5F] py-3 text-center">
+                <div className="fixed bottom-0 left-0 right-0 bg-[#02BC5F] py-3 text-center z-10">
                     <p className="text-white text-[13px] font-medium">
                         Authentication powered by Witomark
                     </p>

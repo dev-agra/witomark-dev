@@ -28,6 +28,7 @@ export interface Product {
   status: ProductStatus | string;
   companyName?: string;
   companyLogo?: string;
+  companyGenericImage?: string;
   isLaminated?: boolean;
   cobranding?: boolean;
 }
@@ -50,4 +51,6 @@ export type AuthVerdict =
   | "genuine_test"
   | "counterfeit_test"
   | "recorded"
+  | "blurred"
+  | "error"
   | null;

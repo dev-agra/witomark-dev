@@ -1,5 +1,5 @@
 /* eslint-disable @typescript-eslint/no-explicit-any -- OpenCV loaded at runtime via WASM; its Mat/API types have no bundled TypeScript definitions */
-import qrcode from "qrcode-generator";
+import { qrcodegen } from "@/lib/qrcodegen";
 import type { QRScannerResult } from "@/types/scanner";
 import { QR_MODULES, NOISE_MODULES_DIM, WARP_SIZE } from "@/constants/scanner";
 
@@ -12,9 +12,16 @@ export function generateReferenceQRCanvas(url: string): HTMLCanvasElement {
   const nativeSize = QR_MODULES * cellSize;
   const startModY = Math.floor((QR_MODULES - NOISE_MODULES_DIM) / 2);
 
-  const qr = qrcode(5, "H");
-  qr.addData(url);
-  qr.make();
+  // Mirror backend exactly: version=5, ECC=HIGH, mask=-1 (auto), boostEcl=false
+  const segs = qrcodegen.QrSegment.makeSegments(url);
+  const qr = qrcodegen.QrCode.encodeSegments(
+    segs,
+    qrcodegen.QrCode.Ecc.HIGH,
+    5,     // minVersion
+    5,     // maxVersion — forces version 5
+    -1,    // mask = auto-select (same as backend mask=-1)
+    false, // boostEcl = false (same as backend boostecl=False)
+  );
 
   const native = document.createElement("canvas");
   native.width = nativeSize;
@@ -32,7 +39,8 @@ export function generateReferenceQRCanvas(url: string): HTMLCanvasElement {
         c < NOISE_MODULES_DIM
       )
         continue;
-      if (qr.isDark(r, c)) {
+      // getModule(x, y) where x=col, y=row
+      if (qr.getModule(c, r)) {
         ctx.fillRect(c * cellSize, r * cellSize, cellSize, cellSize);
       }
     }

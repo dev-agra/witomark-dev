@@ -12,6 +12,16 @@
   --font-mono: var(--font-geist-mono);
 }
 
+/* Typography scheme for the QR Fingerprint + Company apps (Inter).
+   Additive font-size utilities — do not affect the legacy cm/qr_testing routes. */
+@layer utilities {
+  .text-h1   { font-size: 1.5rem; }    /* 24px */
+  .text-h2   { font-size: 1.125rem; }  /* 18px */
+  .text-body { font-size: 0.9rem; }    /* 14.4px */
+  .text-btn  { font-size: 0.9375rem; } /* 15px */
+  .text-ref  { font-size: 0.75rem; }   /* 12px */
+}
+
 @media (prefers-color-scheme: dark) {
   :root {
     --background: #0a0a0a;

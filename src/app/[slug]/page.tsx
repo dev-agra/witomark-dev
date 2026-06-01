@@ -9,16 +9,17 @@ import {
   reverseGeocode,
   checkLocationPermission,
 } from "../../utils/location";
-import PermissionStatus from "../../components/PermissionStatus";
+import PermissionStatus from "@/components/qr/PermissionStatus";
+import CameraView from "@/components/CameraView";
 import { baseURL } from "@/utils/constants";
 import { useParams } from "next/navigation";
-import ActiveQRLandingPage from "@/components/ActiveQRLandingPage";
-import InActiveQRLandingPage from "@/components/InActiveQRLandingPage";
+import ActiveQRLandingPage from "@/components/qr/ActiveQRLandingPage";
+import InActiveQRLandingPage from "@/components/qr/InActiveQRLandingPage";
 import {
   selectBestCamera as selectBestCameraShared,
   type CameraCapabilityResult,
 } from "@/lib/camera";
-import { drawGuideMessage as drawGuideMessageShared } from "@/lib/scanner-ui";
+import { drawGuideMessage as drawGuideMessageShared } from "@/lib/qr/scanner-ui";
 import type { QRScannerResult, CameraDimensions, Product, AuthVerdict } from "@/types/scanner";
 import { SETTINGS, MIN_CAMERA_RESOLUTION, MAX_BER_FRAMES } from "@/constants/scanner";
 import {
@@ -36,7 +37,8 @@ import {
   extractBinaryArray,
 } from "@/lib/qr-processing";
 import { sendBatch } from "@/lib/frame-api";
-import Image from "next/image";
+import { useDebug } from "@/lib/debug-context";
+import DebugPanel from "@/components/DebugPanel";
 
 // OpenCV is loaded at runtime via a CDN script tag; its API has no bundled types.
 // TODO (security): serve opencv.js from public/ and verify with a static SRI hash
@@ -113,6 +115,9 @@ const QRScanner = () => {
   const validQrRulesRef = useRef<string[]>([]);
 
   const locationRef = useRef<Coordinates | null>(null);
+  // Coords captured early on the landing page; used as a fallback if the user
+  // later revokes location permission before/while scanning.
+  const cachedLocationRef = useRef<Coordinates | null>(null);
   const locationReadyRef = useRef<Promise<void>>(Promise.resolve());
 
   const [postScanStatus, setPostScanStatus] = useState({
@@ -128,7 +133,6 @@ const QRScanner = () => {
   const [backCameraDevices, setBackCameraDevices] = useState<MediaDeviceInfo[]>([]);
   const [selectedDeviceId, setSelectedDeviceId] = useState<string | null>(null);
   const [uiSelectedDeviceId, setUiSelectedDeviceId] = useState<string | null>(null);
-  const [bestCameraId, setBestCameraId] = useState<string | null>(null);
   const [cameraCapabilities, setCameraCapabilities] = useState<
     Array<{
       deviceId: string;
@@ -144,6 +148,10 @@ const QRScanner = () => {
   const capabilitiesRetryAttempted = useRef<boolean>(false);
   const [isFlashOn, setIsFlashOn] = useState<boolean>(false);
   const [slowNetworkWarning, setSlowNetworkWarning] = useState<boolean>(false);
+  const [cameraResolutionTooLow, setCameraResolutionTooLow] = useState<boolean>(false);
+  const [showRetryButton, setShowRetryButton] = useState<boolean>(false);
+
+  const { isDebug, setExtractionImages, qrSizeRangeRef, addLog, qaSettings } = useDebug();
 
   const params = useParams();
 
@@ -169,6 +177,7 @@ const QRScanner = () => {
           productDetails: data.product_description,
           status: data.status,
           productImages: Array.isArray(data.product_images) ? data.product_images : [],
+          companyGenericImage: data.company_generic_image ?? undefined,
           companyName: data.company_name,
           companyLogo: data.company_logo,
           isLaminated: data.is_laminated,
@@ -180,6 +189,18 @@ const QRScanner = () => {
       }
     })();
   }, []); // eslint-disable-line react-hooks/exhaustive-deps -- params.slug is stable for the lifetime of this page
+
+  // Capture location early on the landing page. If the user grants here and
+  // later revokes before/while scanning, we still have a fallback at send time.
+  useEffect(() => {
+    (async () => {
+      const loc = await getUserLocation();
+      if (loc) {
+        cachedLocationRef.current = loc;
+        locationRef.current = loc;
+      }
+    })();
+  }, []);
 
   const handleScanClick = () => {
     setShowScanner(true);
@@ -246,10 +267,11 @@ const QRScanner = () => {
       const hasAccess = await checkLocationPermission();
       if (!hasAccess) {
         setLocationPermissionDenied(true);
-        handleError(
-          "Location access is needed to verify this product. Please enable it in your settings.",
-          "location_permission_error",
-        );
+        // Also check camera so both can be shown together if both are denied
+        try {
+          const camPerm = await navigator.permissions.query({ name: "camera" as PermissionName });
+          if (camPerm.state === "denied") setCameraPermissionDenied(true);
+        } catch { /* permissions API unavailable — setupCamera catch handles it */ }
       } else {
         setLocationPermissionDenied(false);
       }
@@ -333,7 +355,6 @@ const QRScanner = () => {
                     error: undefined,
                   },
                 ]);
-                setBestCameraId(currentDevice.deviceId);
               }
             }
           }, 1000);
@@ -414,7 +435,6 @@ const QRScanner = () => {
       if (result.maxResolution !== null) {
         idealResolutionRef.current = result.maxResolution;
       }
-      setBestCameraId(result.deviceId);
     }
     return { deviceId: result.deviceId, zoomOverride: result.zoomOverride };
   };
@@ -493,10 +513,8 @@ const QRScanner = () => {
         const onTrackInterrupted = () => {
           if (!shouldContinueProcessing.current) return;
           shouldContinueProcessing.current = false;
-          handleError(
-            "Camera was interrupted — it may be in use in another tab or app. Tap Retry.",
-            "camera_interrupted",
-          );
+          setShowRetryButton(true);
+          handleError("Camera unavailable. Please close other apps using the camera and tap Retry.", "camera_interrupted");
         };
         track.onmute = onTrackInterrupted;
         track.onended = onTrackInterrupted;
@@ -518,7 +536,6 @@ const QRScanner = () => {
                 error: undefined,
               },
             ]);
-            setBestCameraId(currentDevice.deviceId);
           }
         }
 
@@ -575,14 +592,11 @@ const QRScanner = () => {
         if (
           w !== undefined &&
           h !== undefined &&
-          Math.min(w, h) < MIN_CAMERA_RESOLUTION
+          Math.min(w, h) < (qaSettings.forceResolutionTooLow ? 999999 : MIN_CAMERA_RESOLUTION)
         ) {
           activeStream.getTracks().forEach((t) => t.stop());
           video.srcObject = null;
-          handleError(
-            `Your camera's resolution (${w}×${h}px) is too low for accurate scanning. Please use a device with a higher-resolution camera.`,
-            "camera_resolution_unsupported",
-          );
+          setCameraResolutionTooLow(true);
           return;
         }
 
@@ -596,15 +610,11 @@ const QRScanner = () => {
       if (err instanceof Error && err.name === "NotAllowedError") {
         setCameraPermissionDenied(true);
       } else if (err instanceof Error && err.name === "NotReadableError") {
-        handleError(
-          "Camera is in use in another tab or app. Close it and tap Retry.",
-          "camera_in_use",
-        );
+        setShowRetryButton(true);
+        handleError("Camera unavailable. Please close other apps using the camera and tap Retry.", "camera_in_use");
       } else {
-        handleError(
-          "Unable to start the camera. Make sure no other app is using it, then try again.",
-          "camera-access-error",
-        );
+        setShowRetryButton(true);
+        handleError("Camera unavailable. Please close other apps using the camera and tap Retry.", "camera-access-error");
       }
     }
   };
@@ -706,14 +716,11 @@ const QRScanner = () => {
         if (
           w !== undefined &&
           h !== undefined &&
-          Math.min(w, h) < MIN_CAMERA_RESOLUTION
+          Math.min(w, h) < (qaSettings.forceResolutionTooLow ? 999999 : MIN_CAMERA_RESOLUTION)
         ) {
           mediaStream.getTracks().forEach((t) => t.stop());
           video.srcObject = null;
-          handleError(
-            `Your camera's resolution (${w}×${h}px) is too low for accurate scanning. Please use a device with a higher-resolution camera.`,
-            "camera_resolution_unsupported",
-          );
+          setCameraResolutionTooLow(true);
           return;
         }
 
@@ -721,6 +728,10 @@ const QRScanner = () => {
       };
     } catch (err) {
       console.error("Failed to start video stream:", err);
+      const name = (err as Error).name;
+      if (name === "NotAllowedError" || name === "PermissionDeniedError") {
+        setCameraPermissionDenied(true);
+      }
     }
   };
 
@@ -808,6 +819,7 @@ const QRScanner = () => {
 
     setIsFlashOn(false);
     setSlowNetworkWarning(false);
+    setShowRetryButton(false);
     setPostScanStatus({ stage: "", progress: 0, isProcessing: false });
     setAuthResult(null);
     setReferenceId(null);
@@ -990,7 +1002,7 @@ const QRScanner = () => {
               "Move closer",
               video.videoWidth,
               video.videoHeight,
-              "#FF9500",
+              "#3b14b8",
             );
           } else if (avgSide > SETTINGS.MAX_QR_SIZE) {
             drawGuideMessage(
@@ -998,7 +1010,7 @@ const QRScanner = () => {
               "Move back",
               video.videoWidth,
               video.videoHeight,
-              "#9747FF",
+              "#ad3b00",
             );
           }
         }
@@ -1025,7 +1037,7 @@ const QRScanner = () => {
                 "Center the QR code",
                 vw,
                 vh,
-                "#FF9500",
+                "#800e83",
               );
             }
             return;
@@ -1033,11 +1045,13 @@ const QRScanner = () => {
 
           consecutiveNoQRDetections.current = 0;
 
-          if (!validQrRulesRef.current.includes(result.data.trim())) {
-            handleError(
-              "This doesn't appear to be a valid Witomark QR code.",
-              "invalid_qr",
-            );
+          // Fingerprint flow: the backend sends the full QR URL(s) as rules, so
+          // the scanned QR must match one of them exactly — no partial/suffix match.
+          if (
+            validQrRulesRef.current.length > 0 &&
+            !validQrRulesRef.current.includes(result.data.trim())
+          ) {
+            handleError("Please scan correct QR Fingerprint", "invalid_qr");
             return;
           }
 
@@ -1155,7 +1169,7 @@ const QRScanner = () => {
                 `Scanning... ${captureProgress}%`,
                 videoRef.current.videoWidth,
                 videoRef.current.videoHeight,
-                "#1CE882",
+                "#037a3f",
                 captureProgress,
               );
             }
@@ -1174,7 +1188,7 @@ const QRScanner = () => {
               `Scanning... ${captureProgress}%`,
               videoRef.current.videoWidth,
               videoRef.current.videoHeight,
-              "#1CE882",
+              "#037a3f",
               captureProgress,
             );
           }
@@ -1259,7 +1273,23 @@ const QRScanner = () => {
       // Wait for OpenCV WASM to be fully functional.
       // Up to 90s total: after 30s, surface a "slow network" sub-message;
       // at 90s, fail with a retry prompt.
+      // QA overrides: forceOpencvTimeout skips straight to failure;
+      // forceOpencvSlowWarning shows the 30s message immediately then continues.
+      if (qaSettings.forceOpencvTimeout) {
+        setPostScanStatus({ stage: "", progress: 0, isProcessing: false });
+        handleError(
+          "Verification could not start. Please move to a stronger network area and try again.",
+          "opencv_load_failed",
+        );
+        setShowScanAgain(true);
+        return;
+      }
       {
+        if (qaSettings.forceOpencvSlowWarning) {
+          setSlowNetworkWarning(true);
+          await new Promise((r) => setTimeout(r, 3000));
+          setSlowNetworkWarning(false);
+        }
         let cvWaits = 0;
         let cvReady = false;
         while (cvWaits < 900) {
@@ -1316,6 +1346,18 @@ const QRScanner = () => {
         const alignedQR = eccAlignFullQR(referenceQRRef.current!, croppedQR);
         const noise324 = extractNoise324(alignedQR);
         const noise324Bin = binarizeCanvas(noise324);
+
+        if (isDebug && i === 0) {
+          setExtractionImages({
+            captured: croppedQR.toDataURL(),
+            reference: referenceQRRef.current!.toDataURL(),
+            aligned: alignedQR.toDataURL(),
+            extracted: noise324.toDataURL(),
+            binarised: noise324Bin.toDataURL(),
+          });
+          addLog(`frame[0] captured — grid_size=${gridSizeRef.current}`);
+        }
+
         const noise90 = resizeToGridSize(noise324Bin, gridSizeRef.current);
         const binaryArray = extractBinaryArray(noise90);
         allBinaryArrays.push(binaryArray);
@@ -1332,7 +1374,7 @@ const QRScanner = () => {
 
       if (allBinaryArrays.length === 0) {
         setPostScanStatus({ stage: "", progress: 0, isProcessing: false });
-        handleError("Failed to process frames. Please try again.", "hybrid_no_frames");
+        setAuthResult("error");
         setShowScanAgain(true);
         return;
       }
@@ -1345,21 +1387,29 @@ const QRScanner = () => {
       // Ensure location fetch has completed before sending — geolocation can
       // take several seconds and was started concurrently with camera setup.
       await locationReadyRef.current;
-      if (!locationRef.current) {
-        handleError(
-          "Location access is needed to verify this product. Please enable location in your browser settings and try again.",
-          "location_unavailable",
-        );
+      // Fresh-first, cached fallback: try a quick fix (accepting a ~1-min-old
+      // cached browser fix), then fall back to whatever we captured earlier on
+      // the landing page so a mid-session permission revoke doesn't dead-end.
+      const freshLocation = await getUserLocation({ timeout: 4000, maximumAge: 60000 });
+      if (freshLocation) {
+        locationRef.current = freshLocation;
+        cachedLocationRef.current = freshLocation;
+      }
+      const locationToSend =
+        freshLocation ?? locationRef.current ?? cachedLocationRef.current;
+      if (!locationToSend) {
+        setPostScanStatus({ stage: "", progress: 0, isProcessing: false });
+        setAuthResult("error");
         setShowScanAgain(true);
         return;
       }
-      const data = await sendBatch(slug, allBinaryArrays, locationRef.current) as Record<string, unknown>;
+      const data = await sendBatch(slug, allBinaryArrays, locationToSend) as Record<string, unknown>;
 
       setShowScanAgain(true);
 
       if (data?.error || !data?.final_auth_result) {
         setPostScanStatus({ stage: "", progress: 0, isProcessing: false });
-        handleError("Verification failed. Please try scanning again.", "hybrid_api_error");
+        setAuthResult("error");
         return;
       }
 
@@ -1383,22 +1433,16 @@ const QRScanner = () => {
         setPostScanStatus({ stage: "Recorded!", progress: 100, isProcessing: false });
       } else if (authVerdict === "blurred") {
         setPostScanStatus({ stage: "", progress: 0, isProcessing: false });
-        handleError(
-          "Image was blurry. Please hold still and scan again.",
-          "hybrid_blurry",
-        );
+        setAuthResult("blurred");
       } else {
         setPostScanStatus({ stage: "", progress: 0, isProcessing: false });
-        handleError(
-          "Verification returned an unexpected result. Please try scanning again.",
-          "hybrid_unknown_verdict",
-        );
+        setAuthResult("error");
       }
       return;
     } catch (e) {
       console.error("[processAndSendAllFrames] error:", e);
       setPostScanStatus({ stage: "", progress: 0, isProcessing: false });
-      handleError("Something went wrong during verification. Please try again.", "hybrid_process_error");
+      setAuthResult("error");
       setShowScanAgain(true);
     }
   };
@@ -1427,8 +1471,10 @@ const QRScanner = () => {
         )) /
       4;
 
+    const minSize = isDebug ? qrSizeRangeRef.current.min : SETTINGS.MIN_QR_SIZE;
+    const maxSize = isDebug ? qrSizeRangeRef.current.max : SETTINGS.MAX_QR_SIZE;
     return {
-      valid: avgSide >= SETTINGS.MIN_QR_SIZE && avgSide <= SETTINGS.MAX_QR_SIZE,
+      valid: avgSide >= minSize && avgSide <= maxSize,
       width: avgSide,
       height: avgSide,
     };
@@ -1443,6 +1489,26 @@ const QRScanner = () => {
   const handleDeviceChange = (deviceId: string) => {
     setSelectedDeviceId(deviceId);
     setUiSelectedDeviceId(deviceId);
+  };
+
+  const applyZoom = async (newZoom: number) => {
+    const video = videoRef.current;
+    if (!video) return;
+    const stream = video.srcObject as MediaStream | null;
+    if (!stream) return;
+    const track = stream.getVideoTracks()[0];
+    if (!track) return;
+    const capabilities = track.getCapabilities();
+    if (!("zoom" in capabilities)) return;
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const maxZoom = (capabilities as any).zoom?.max ?? newZoom;
+    await track
+      .applyConstraints({
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        advanced: [{ zoom: Math.min(newZoom, maxZoom) } as any],
+      })
+      .catch(() => {});
+    setZoomLevel(Math.min(newZoom, maxZoom));
   };
 
   const handleError = (message: string, error_type: string) => {
@@ -1474,7 +1540,7 @@ const QRScanner = () => {
   const guideSizePx = (SETTINGS.TARGET_QR_SIZE / guideDimen) * 384;
 
   return (
-    <div className="relative w-full min-h-screen overflow-hidden bg-white">
+    <div className="relative w-full h-screen overflow-hidden bg-white">
       {/* Homepage (visible when showScanner is false) */}
       <div
         className={`absolute inset-0 bg-white overflow-hidden ${
@@ -1488,16 +1554,26 @@ const QRScanner = () => {
                 product.status,
               ) ? (
                 <div>
-                  <ActiveQRLandingPage
-                    status={product.status}
-                    productName={product.productName}
-                    productDetails={product.productDetails}
-                    productImages={product.productImages}
-                    onScan={handleScanClick}
-                    brandName={product.companyName}
-                    brandLogo={product.companyLogo}
-                    cobranding={product.cobranding}
-                  />
+                  {(() => {
+                    const hasProductContent = !!(product.productImages?.length || product.productName || product.productDetails);
+                    const images = product.productImages?.length
+                      ? product.productImages
+                      : !hasProductContent && product.companyGenericImage
+                        ? [product.companyGenericImage]
+                        : [];
+                    return (
+                      <ActiveQRLandingPage
+                        status={product.status}
+                        productImages={images}
+                        productName={product.productName}
+                        productDetails={product.productDetails}
+                        onScan={handleScanClick}
+                        brandName={product.companyName}
+                        brandLogo={product.companyLogo}
+                        cobranding={product.cobranding}
+                      />
+                    );
+                  })()}
                 </div>
               ) : (
                 <InActiveQRLandingPage
@@ -1509,13 +1585,13 @@ const QRScanner = () => {
               )}
             </div>
           ) : productLoadError ? (
-            <div className="flex flex-col items-center justify-center h-full gap-3 px-8 text-center">
-              <p className="text-gray-700 text-sm">
+            <div className="flex flex-col items-center justify-center h-full gap-4 px-8 text-center">
+              <p className="text-body text-black">
                 Unable to load product information. Please check your connection and refresh the page.
               </p>
               <button
                 onClick={() => window.location.reload()}
-                className="px-5 py-2 bg-[#4553ED] text-white text-sm rounded-lg hover:bg-blue-700"
+                className="px-8 py-3 bg-black text-white rounded-full text-btn font-medium"
               >
                 Refresh
               </button>
@@ -1536,286 +1612,151 @@ const QRScanner = () => {
           <div className="max-w-md mx-auto p-4">
             {/* Header */}
             <div className="text-center mb-6">
-              <h1 className="text-2xl font-bold text-gray-800">Scan and verify</h1>
-              <p className="text-[1rem] text-gray-600 mt-1">
-                Fit the Witomark QR Fingerprint in the <br /> square guide and
+              <h1 className="text-h1 font-bold text-black">Scan and verify</h1>
+              <p className="text-body text-black mt-1">
+                Fit the QR Fingerprint in the green <br /> square frame and
                 keep it in focus
               </p>
             </div>
 
             {/* Camera View */}
-            <div className="relative w-fit mx-auto z-50 rounded-2xl overflow-hidden bg-black shadow-lg">
-              <video
-                ref={videoRef}
-                className="w-96 h-96 object-cover"
-                autoPlay
-                muted
-                playsInline
-              />
-              <canvas
-                ref={overlayCanvasRef}
-                className="absolute top-0 left-0 w-full h-full pointer-events-none z-20"
-              />
-
-              {/* Guide Overlay */}
-              {!showScanAgain && (
-                <>
-                  <div
-                    className="absolute top-1/2 left-1/2 pointer-events-none z-10"
-                    style={{
-                      width: `${guideSizePx}px`,
-                      height: `${guideSizePx}px`,
-                      transform: "translate(-50%, -50%)",
-                    }}
-                  >
-                    <Image
-                      src="/Guide.png"
-                      alt="QR Scanning Guide"
-                      width={384}
-                      height={384}
-                      className="w-full h-full"
-                      style={{ opacity: 0.8 }}
-                    />
-                  </div>
-                  <div className="absolute top-4 left-1/2 transform -translate-x-1/2 pointer-events-none z-30">
-                    <div className="bg-black/70 text-white px-4 py-2 rounded-full text-sm font-medium whitespace-nowrap">
-                      Fit the QR code perfectly in the frame
-                    </div>
-                  </div>
-                </>
-              )}
+            <CameraView
+              videoRef={videoRef}
+              overlayCanvasRef={overlayCanvasRef}
+              guideSizePx={guideSizePx}
+              showGuide={!showScanAgain && !cameraPermissionDenied && !locationPermissionDenied && !cameraResolutionTooLow}
+              cameraPermissionDenied={cameraPermissionDenied}
+              locationPermissionDenied={locationPermissionDenied}
+              cameraResolutionTooLow={cameraResolutionTooLow}
+            >
               <PermissionStatus />
 
-              {/* Location Permission Error */}
-              {locationPermissionDenied && (
-                <div className="absolute inset-0 z-50 bg-[#edeefe] text-gray-900 flex flex-col items-center justify-center p-10 rounded-xl">
-                  <div className="flex gap-3">
-                    <div className="flex items-start">
-                      <Image src="/location.png" alt="location" width={60} height={30} />
-                    </div>
-                    <div className="flex flex-col items-start">
-                      <p className="font-semibold text-sm mb-1">
-                        Location access required
-                      </p>
-                      <p className="text-sm">
-                        To verify products, we need your location. On iPhone,
-                        location must be enabled in <strong>two places</strong>:
-                        Settings → Privacy → Location Services (master switch),
-                        and then for your browser under Settings → [Browser] →
-                        Location.
-                      </p>
-                      <a
-                        href={
-                          /Safari/.test(navigator.userAgent) &&
-                          !/Chrome/.test(navigator.userAgent)
-                            ? "https://support.apple.com/guide/iphone/control-the-location-information-you-share-iph3dd5f9be/ios"
-                            : "https://support.google.com/chrome/answer/142065?hl=en"
-                        }
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="text-blue-600 text-sm mt-2"
-                      >
-                        How do I enable location?
-                      </a>
-                      <button
-                        onClick={() => window.location.reload()}
-                        className="mt-4 px-4 py-2 bg-[#4553ED] text-white rounded-lg hover:bg-blue-700"
-                      >
-                        Retry
-                      </button>
-                    </div>
-                  </div>
+              {/* Processing overlay */}
+              {postScanStatus.isProcessing && (
+                <div className="absolute inset-0 z-30 flex flex-col items-center justify-center bg-black/50 gap-3 p-4">
+                  <Loader className="w-10 h-10 animate-spin text-white" />
+                  <p className="text-white text-body font-medium text-center">Verifying Fingerprint...</p>
+                  {slowNetworkWarning && (
+                    <p className="text-white/70 text-ref text-center">Taking longer than usual...</p>
+                  )}
                 </div>
               )}
 
-              {/* Camera Permission Error */}
-              {cameraPermissionDenied && (
-                <div className="absolute inset-0 z-50 bg-[#edeefe] text-gray-900 flex flex-col items-center justify-center p-10 rounded-xl">
-                  <div className="flex gap-3">
-                    <div className="flex items-start">
-                      <Image src="/no-camera.png" alt="camera blocked" width={60} height={60} />
-                    </div>
-                    <div className="flex flex-col items-start">
-                      <p className="font-semibold text-sm mb-1">
-                        Camera access required
-                      </p>
-                      <p className="text-sm">
-                        {/CriOS/.test(navigator.userAgent)
-                          ? "Chrome needs camera permission on your iPhone. Go to iOS Settings → Chrome → Camera and enable it — or open this page in Safari instead (Safari has camera access by default)."
-                          : /iPhone|iPad|iPod/.test(navigator.userAgent)
-                            ? "Your browser needs camera access. Go to iOS Settings → [your browser] → Camera and enable it, then tap Retry."
-                            : "Camera access was denied. Please allow camera access in your browser or device settings, then tap Retry."}
-                      </p>
-                      <button
-                        onClick={() => window.location.reload()}
-                        className="mt-4 px-4 py-2 bg-[#4553ED] text-white rounded-lg hover:bg-blue-700"
-                      >
-                        Retry
-                      </button>
+              {/* Result overlay — fills camera box when scan is complete */}
+              {authResult && !postScanStatus.isProcessing && (
+                authResult === "genuine" ? (
+                  <div className="absolute inset-0 z-40 flex flex-col items-center justify-center p-6 text-center gap-3" style={{ backgroundColor: "#def9f2" }}>
+                    {/* eslint-disable-next-line @next/next/no-img-element */}
+                    <img src="/Result Genuine.png" alt="Genuine" className="w-28 h-28 object-contain" />
+                    <div>
+                      <h4 className="text-h2 font-bold text-black">Genuine Product</h4>
+                      <p className="text-body text-black mt-1">This is a genuine product</p>
                     </div>
                   </div>
-                </div>
+                ) : authResult === "counterfeit" ? (
+                  <div className="absolute inset-0 z-40 flex flex-col items-center justify-center p-6 text-center gap-3" style={{ backgroundColor: "#f9e4e4" }}>
+                    {/* eslint-disable-next-line @next/next/no-img-element */}
+                    <img src="/Result Counterfeit.png" alt="Tampering detected" className="w-28 h-28 object-contain" />
+                    <div>
+                      <h4 className="text-h2 font-bold text-black">Tampering Detected</h4>
+                      <p className="text-body text-black mt-1">This product might not be genuine</p>
+                    </div>
+                  </div>
+                ) : authResult === "genuine_test" ? (
+                  <div className="absolute inset-0 z-40 flex flex-col items-center justify-center p-6 text-center gap-3" style={{ backgroundColor: "#def9f2" }}>
+                    {/* eslint-disable-next-line @next/next/no-img-element */}
+                    <img src="/Result Genuine.png" alt="Genuine" className="w-28 h-28 object-contain" />
+                    <div>
+                      <h4 className="text-h2 font-bold text-black">Genuine Product</h4>
+                      <span className="inline-block text-ref font-bold uppercase tracking-wide bg-yellow-100 text-yellow-700 px-2 py-0.5 rounded-full mt-1 mb-1">FOR DEMO PURPOSES ONLY</span>
+                      <p className="text-body text-black">This is a genuine product</p>
+                    </div>
+                  </div>
+                ) : authResult === "counterfeit_test" ? (
+                  <div className="absolute inset-0 z-40 flex flex-col items-center justify-center p-6 text-center gap-3" style={{ backgroundColor: "#f9e4e4" }}>
+                    {/* eslint-disable-next-line @next/next/no-img-element */}
+                    <img src="/Result Counterfeit.png" alt="Tampering detected" className="w-28 h-28 object-contain" />
+                    <div>
+                      <h4 className="text-h2 font-bold text-black">Tampering Detected</h4>
+                      <span className="inline-block text-ref font-bold uppercase tracking-wide bg-yellow-100 text-yellow-700 px-2 py-0.5 rounded-full mt-1 mb-1">FOR DEMO PURPOSES ONLY</span>
+                      <p className="text-body text-black">This product might not be genuine</p>
+                    </div>
+                  </div>
+                ) : authResult === "blurred" ? (
+                  <div className="absolute inset-0 z-40 flex flex-col items-center justify-center p-6 text-center gap-3" style={{ backgroundColor: "#d7eef9" }}>
+                    {/* eslint-disable-next-line @next/next/no-img-element */}
+                    <img src="/Result Blur.png" alt="Blurry scan" className="w-28 h-28 object-contain" />
+                    <div>
+                      <h4 className="text-h2 font-bold text-black">Blurry Scan Detected</h4>
+                      <p className="text-body text-black mt-1">Hold still and scan again</p>
+                    </div>
+                  </div>
+                ) : authResult === "recorded" ? (
+                  <div className="absolute inset-0 z-40 flex flex-col items-center justify-center p-6 text-center gap-3" style={{ backgroundColor: "#e8d7f7" }}>
+                    {/* eslint-disable-next-line @next/next/no-img-element */}
+                    <img src="/Result Recorded.png" alt="Values recorded" className="w-28 h-28 object-contain" />
+                    <div>
+                      <h4 className="text-h2 font-bold text-black">Values Recorded</h4>
+                      <p className="text-body text-black mt-1">Calibration values recorded</p>
+                    </div>
+                  </div>
+                ) : authResult === "error" ? (
+                  <div className="absolute inset-0 z-40 flex flex-col items-center justify-center p-6 text-center gap-3" style={{ backgroundColor: "#f5f7df" }}>
+                    {/* eslint-disable-next-line @next/next/no-img-element */}
+                    <img src="/Result Error.png" alt="Error" className="w-28 h-28 object-contain" />
+                    <div>
+                      <h4 className="text-h2 font-bold text-black">Something went wrong</h4>
+                      <p className="text-body text-black mt-1">Please scan again</p>
+                    </div>
+                  </div>
+                ) : null
               )}
-            </div>
 
-            {/* Camera Selector */}
-            {backCameraDevices.length > 0 && (
-              <div className="mt-1">
-                <p className="text-center text-md text-gray-700">
-                  {backCameraDevices.length > 1
-                    ? "Auto-selected best camera. Switch if needed."
-                    : "Camera selected"}
-                </p>
-                <div className="grid grid-cols-3 gap-4 mt-4 px-10 w-full">
-                  {backCameraDevices.map((device, index) => {
-                    const isActive = uiSelectedDeviceId === device.deviceId;
-                    const isBest = bestCameraId === device.deviceId;
-                    return (
-                      <button
-                        key={device.deviceId}
-                        onClick={() => handleDeviceChange(device.deviceId)}
-                        className={`
-                        relative py-2 rounded-full border transition
-                        ${
-                          isActive
-                            ? "border-[#4553ED] border-2 text-[#4553ED] bg-gray-200"
-                            : "border-transparent text-gray-500 bg-gray-200 hover:bg-gray-300"
-                        }
-                      `}
-                      >
-                        Cam {index + 1}
-                        {isBest && (
-                          <span className="absolute -top-2 -right-2 bg-green-500 text-white text-xs px-2 py-0.5 rounded-full font-semibold">
-                            Best
-                          </span>
-                        )}
-                      </button>
-                    );
-                  })}
-                </div>
+            </CameraView>
+
+            {/* Retry button — shown for permission/interruption errors (not for resolution-too-low) */}
+            {(cameraPermissionDenied || locationPermissionDenied || showRetryButton) && !cameraResolutionTooLow && (
+              <div className="mt-4 text-center">
+                <button
+                  onClick={() => window.location.reload()}
+                  className="px-8 py-3 bg-black text-white rounded-full text-btn font-medium"
+                >
+                  Retry
+                </button>
               </div>
+            )}
+
+            {/* Debug Panel */}
+            {isDebug && (
+              <DebugPanel
+                zoomLevel={zoomLevel}
+                onZoomChange={applyZoom}
+                backCameraDevices={backCameraDevices}
+                selectedDeviceId={uiSelectedDeviceId}
+                onDeviceChange={handleDeviceChange}
+              />
             )}
 
             {/* Error Display */}
-            {error && authResult === null && (
-              <div className="bg-red-50 mt-5 border border-red-200 rounded-2xl p-4 animate-fadeIn">
-                <p className="text-red-600 text-sm">{error}</p>
+            {error && authResult === null && !postScanStatus.isProcessing && (
+              <div className="mt-5 bg-[#f9e4e4] border border-[#d15946] rounded-2xl p-4 animate-fadeIn">
+                <p className="text-[#d15946] text-body">{error}</p>
               </div>
             )}
 
-            {/* Processing / Results */}
-            <div role="status" aria-live="polite">
-              {postScanStatus.isProcessing ? (
-                <div className="bg-white mt-5 border border-gray-300 rounded-2xl p-4 flex items-center gap-4">
-                  <div className="w-12 h-12 flex items-center justify-center">
-                    <Loader className="w-8 h-8 animate-spin text-blue-500" />
-                  </div>
-                  <div>
-                    <h4 className="text-[#000000] text-center font-bold text-[1.2rem]">
-                      Analyzing QR Fingerprint
-                    </h4>
-                    {slowNetworkWarning && (
-                      <p className="text-gray-500 text-xs mt-1">
-                        Taking longer than usual — please stay on a good network connection
-                      </p>
-                    )}
-                  </div>
-                </div>
-              ) : authResult === "genuine" ? (
-                <div className="bg-white mt-5 border border-gray-300 rounded-2xl p-4 flex flex-col">
-                  <div className="flex items-center gap-4">
-                    {/* eslint-disable-next-line @next/next/no-img-element -- SVG; no optimisation benefit */}
-                    <img src="/genuine.svg" alt="Genuine product" className="w-12 h-12" />
-                    <div>
-                      <h4 className="text-[#000000] font-bold text-[1.2rem]">Genuine Product</h4>
-                      <p className="text-black text-sm">This is a genuine product</p>
-                    </div>
-                  </div>
-                </div>
-              ) : authResult === "counterfeit" ? (
-                <div className="bg-white mt-5 border border-gray-300 rounded-2xl p-4 flex flex-col">
-                  <div className="flex items-center gap-4">
-                    {/* eslint-disable-next-line @next/next/no-img-element -- SVG; no optimisation benefit */}
-                    <img src="/counterfeit.svg" alt="Tampered product" className="w-12 h-12" />
-                    <div>
-                      <h4 className="text-[#000000] font-bold text-[1.2rem]">Tampering Detected</h4>
-                      <p className="text-black text-sm">This product could not be verified</p>
-                    </div>
-                  </div>
-                </div>
-              ) : authResult === "genuine_test" ? (
-                <div className="bg-white mt-5 border border-gray-300 rounded-2xl p-4 flex flex-col">
-                  <div className="flex items-center gap-4">
-                    {/* eslint-disable-next-line @next/next/no-img-element -- SVG; no optimisation benefit */}
-                    <img src="/genuine.svg" alt="Genuine product" className="w-12 h-12" />
-                    <div>
-                      <div className="flex items-center gap-2 mb-0.5">
-                        <h4 className="text-[#000000] font-bold text-[1.2rem]">Genuine Product</h4>
-                        <span className="text-[0.6rem] font-bold uppercase tracking-wide bg-orange-100 text-orange-600 px-1.5 py-0.5 rounded-full">
-                          Demo
-                        </span>
-                      </div>
-                      <p className="text-black text-sm">This is a genuine product</p>
-                    </div>
-                  </div>
-                </div>
-              ) : authResult === "counterfeit_test" ? (
-                <div className="bg-white mt-5 border border-gray-300 rounded-2xl p-4 flex flex-col">
-                  <div className="flex items-center gap-4">
-                    {/* eslint-disable-next-line @next/next/no-img-element -- SVG; no optimisation benefit */}
-                    <img src="/counterfeit.svg" alt="Tampered product" className="w-12 h-12" />
-                    <div>
-                      <div className="flex items-center gap-2 mb-0.5">
-                        <h4 className="text-[#000000] font-bold text-[1.2rem]">Tampering Detected</h4>
-                        <span className="text-[0.6rem] font-bold uppercase tracking-wide bg-orange-100 text-orange-600 px-1.5 py-0.5 rounded-full">
-                          Demo
-                        </span>
-                      </div>
-                      <p className="text-black text-sm">This product could not be verified</p>
-                    </div>
-                  </div>
-                </div>
-              ) : authResult === "recorded" ? (
-                <div className="bg-white mt-5 border border-gray-300 rounded-2xl p-4 flex flex-col">
-                  <div className="flex items-center gap-4">
-                    <div className="w-12 h-12 shrink-0 flex items-center justify-center rounded-full bg-blue-100">
-                      <svg
-                        className="w-7 h-7 text-blue-600"
-                        fill="none"
-                        stroke="currentColor"
-                        viewBox="0 0 24 24"
-                      >
-                        <path
-                          strokeLinecap="round"
-                          strokeLinejoin="round"
-                          strokeWidth={2}
-                          d="M5 13l4 4L19 7"
-                        />
-                      </svg>
-                    </div>
-                    <div>
-                      <h4 className="text-[#000000] font-bold text-[1.2rem]">Values Recorded</h4>
-                      <p className="text-black text-sm">
-                        Scan values have been recorded, thank you.
-                      </p>
-                    </div>
-                  </div>
-                </div>
-              ) : null}
-            </div>
 
             {/* Scan Again */}
             {showScanAgain && !postScanStatus.isProcessing && (
               <>
                 <button
                   onClick={handleScanAgain}
-                  className="mt-4 px-[3rem] mx-auto py-[1rem] flex justify-center items-center gap-2 text-[1rem] bg-[#02bc5f]
-                  text-white rounded-full hover:bg-green-600 transition-colors"
+                  className="mt-4 px-[3rem] mx-auto py-[1rem] flex justify-center items-center gap-2 text-btn font-medium bg-black
+                  text-white rounded-full hover:bg-gray-900 transition-colors"
                 >
                   Scan Again
                 </button>
                 {referenceId && (
-                  <div className="my-4 text-xs text-gray-500 flex items-center justify-center gap-2">
+                  <div className="my-4 text-ref text-gray-500 flex items-center justify-center gap-2">
                     <span className="tracking-wide">Ref ID:</span>
                     <span className="select-all">{referenceId}</span>
                   </div>
