@@ -85,7 +85,7 @@ export default function CMInputPage() {
 
     try {
       const res = await fetch(
-        `${baseURL}/fingerprints/authenticate-cm-fingerprint/${parsed.fingerprintId}/`,
+        `${baseURL}/fingerprints/cm-fingerprint-details/${parsed.fingerprintId}/`,
       );
       const data = await res.json();
       const status: string = data.status ?? "";

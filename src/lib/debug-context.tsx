@@ -1,7 +1,7 @@
 "use client";
 
 import React, { createContext, useContext, useState, useCallback, useRef } from "react";
-import { SETTINGS } from "@/constants/scanner";
+import { SETTINGS, DM_WARP_SIZE } from "@/constants/scanner";
 
 export interface ExtractionImages {
   captured?: string;
@@ -32,6 +32,7 @@ const DEFAULT_QA_SETTINGS: QASettings = {
 interface DebugContextValue {
   isDebug: boolean;
   enableDebug: () => void;
+  toggleDebug: () => void;
   logs: string[];
   addLog: (msg: string) => void;
   extractionImages: ExtractionImages;
@@ -39,6 +40,9 @@ interface DebugContextValue {
   qrSizeRange: QRSizeRange;
   setQRSizeRange: (range: QRSizeRange) => void;
   qrSizeRangeRef: React.MutableRefObject<QRSizeRange>;
+  dmWarpSize: number;
+  setDmWarpSize: (size: number) => void;
+  dmWarpSizeRef: React.MutableRefObject<number>;
   qaSettings: QASettings;
   setQASetting: (key: keyof QASettings, value: boolean) => void;
 }
@@ -57,9 +61,12 @@ export function DebugProvider({ children }: { children: React.ReactNode }) {
   const [extractionImages, setExtractionImagesState] = useState<ExtractionImages>({});
   const [qrSizeRange, setQRSizeRangeState] = useState<QRSizeRange>(defaultRange);
   const qrSizeRangeRef = useRef<QRSizeRange>(defaultRange);
+  const [dmWarpSize, setDmWarpSizeState] = useState<number>(DM_WARP_SIZE);
+  const dmWarpSizeRef = useRef<number>(DM_WARP_SIZE);
   const [qaSettings, setQASettingsState] = useState<QASettings>(DEFAULT_QA_SETTINGS);
 
   const enableDebug = useCallback(() => setIsDebug(true), []);
+  const toggleDebug = useCallback(() => setIsDebug((v) => !v), []);
 
   const setQASetting = useCallback((key: keyof QASettings, value: boolean) => {
     setQASettingsState((prev) => ({ ...prev, [key]: value }));
@@ -79,11 +86,17 @@ export function DebugProvider({ children }: { children: React.ReactNode }) {
     setQRSizeRangeState(range);
   }, []);
 
+  const setDmWarpSize = useCallback((size: number) => {
+    dmWarpSizeRef.current = size;
+    setDmWarpSizeState(size);
+  }, []);
+
   return (
     <DebugContext.Provider
       value={{
         isDebug,
         enableDebug,
+        toggleDebug,
         logs,
         addLog,
         extractionImages,
@@ -91,6 +104,9 @@ export function DebugProvider({ children }: { children: React.ReactNode }) {
         qrSizeRange,
         setQRSizeRange,
         qrSizeRangeRef,
+        dmWarpSize,
+        setDmWarpSize,
+        dmWarpSizeRef,
         qaSettings,
         setQASetting,
       }}

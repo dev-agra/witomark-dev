@@ -18,20 +18,20 @@ export const drawGuideMessage = (
   const minButtonWidth = 200 * scaleFactor;
   const marginFromEdge = 40 * scaleFactor;
   const baseButtonHeight = 100 * scaleFactor;
-  const extendedButtonHeight = 140 * scaleFactor;
-  const bottomMargin = 100 * scaleFactor;
-  const cornerRadius = 30 * scaleFactor;
+  const extendedButtonHeight = 160 * scaleFactor;
+  const bottomMargin = 80 * scaleFactor;
+  const cornerRadius = 999; // fully rounded pill
 
   ctx.font = `bold ${fontSize}px Arial, sans-serif`;
-
   const textWidth = ctx.measureText(message).width;
 
-  const buttonWidth = Math.min(
-    Math.max(textWidth + padding, minButtonWidth),
-    width - marginFromEdge,
-  );
+  const buttonWidth = progress !== undefined
+    ? width * 0.75
+    : Math.min(Math.max(textWidth + padding, minButtonWidth), width - marginFromEdge);
+
   const buttonHeight =
     progress !== undefined ? extendedButtonHeight : baseButtonHeight;
+
   const buttonX = (width - buttonWidth) / 2;
   const buttonY = height - buttonHeight - bottomMargin;
 
@@ -40,37 +40,39 @@ export const drawGuideMessage = (
   ctx.imageSmoothingEnabled = true;
   ctx.imageSmoothingQuality = "high";
 
-  ctx.shadowColor = "rgba(0, 0, 0, 0.2)";
-  ctx.shadowBlur = 8 * scaleFactor;
-  ctx.shadowOffsetY = 2 * scaleFactor;
+  ctx.shadowColor = "rgba(0, 0, 0, 0.15)";
+  ctx.shadowBlur = 10 * scaleFactor;
+  ctx.shadowOffsetY = 3 * scaleFactor;
+
+  const radius = progress !== undefined ? 16 * scaleFactor : cornerRadius;
 
   ctx.fillStyle = bg;
   ctx.beginPath();
-  ctx.roundRect(buttonX, buttonY, buttonWidth, buttonHeight, cornerRadius);
+  ctx.roundRect(buttonX, buttonY, buttonWidth, buttonHeight, radius);
   ctx.fill();
 
   ctx.shadowColor = "transparent";
 
-  ctx.fillStyle = "#000000";
-  ctx.font = `bold ${fontSize}px Arial, sans-serif`;
+  ctx.fillStyle = "#ffffff";
   ctx.textAlign = "center";
   ctx.textBaseline = "middle";
 
   const textY =
     progress !== undefined
-      ? buttonY + 40 * scaleFactor
+      ? buttonY + buttonHeight * 0.33
       : buttonY + buttonHeight / 2;
   ctx.fillText(message, buttonX + buttonWidth / 2, textY);
 
   if (progress !== undefined) {
-    const progressBarPadding = 20 * scaleFactor;
-    const progressBarWidth = buttonWidth - 40 * scaleFactor;
-    const progressBarHeight = 20 * scaleFactor;
-    const progressBarX = buttonX + progressBarPadding;
-    const progressBarY = buttonY + buttonHeight - 50 * scaleFactor;
-    const progressBarRadius = 10 * scaleFactor;
+    const barSidePad = 24 * scaleFactor;
+    const progressBarWidth = buttonWidth - barSidePad * 2;
+    const progressBarHeight = 14 * scaleFactor;
+    const progressBarX = buttonX + barSidePad;
+    const progressBarY = buttonY + buttonHeight * 0.65;
+    const progressBarRadius = progressBarHeight / 2;
 
-    ctx.fillStyle = "rgba(0, 0, 0, 0.2)";
+    // Track
+    ctx.fillStyle = "rgba(255, 255, 255, 0.35)";
     ctx.beginPath();
     ctx.roundRect(
       progressBarX,
@@ -81,8 +83,9 @@ export const drawGuideMessage = (
     );
     ctx.fill();
 
-    const progressWidth = (progressBarWidth * progress) / 100;
-    ctx.fillStyle = "#000000";
+    // Fill
+    const progressWidth = Math.max((progressBarWidth * progress) / 100, progressBarHeight);
+    ctx.fillStyle = "#ffffff";
     ctx.beginPath();
     ctx.roundRect(
       progressBarX,

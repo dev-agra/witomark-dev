@@ -2,6 +2,8 @@
 
 import { useState, useRef } from "react";
 import Image from "next/image";
+import { useDebug } from "@/lib/debug-context";
+import QADebugPanel from "@/components/QADebugPanel";
 
 interface Props {
     status: string;
@@ -30,9 +32,36 @@ const ActiveQRLandingPage: React.FC<Props> = ({
     const [imgIndex, setImgIndex] = useState(0);
     const touchStartX = useRef<number | null>(null);
 
+    const { enableDebug, isDebug } = useDebug();
+    const [tapCount, setTapCount] = useState(0);
+    const [showPasswordModal, setShowPasswordModal] = useState(false);
+    const [passwordInput, setPasswordInput] = useState("");
+    const [passwordError, setPasswordError] = useState(false);
+
+    const handleFingerprintTap = () => {
+        const next = tapCount + 1;
+        if (next >= 5) {
+            setTapCount(0);
+            setShowPasswordModal(true);
+        } else {
+            setTapCount(next);
+        }
+    };
+
+    const handlePasswordSubmit = () => {
+        if (passwordInput === "witoadmin@123") {
+            enableDebug();
+            setShowPasswordModal(false);
+            setPasswordInput("");
+            setPasswordError(false);
+        } else {
+            setPasswordError(true);
+        }
+    };
+
     const images = productImages && productImages.length > 0 ? productImages : [];
     const hasImages = images.length > 0;
-    const showImageSection = hasImages || !productName;
+    const showImageSection = hasImages;
 
     const isLong = (productDetails?.length ?? 0) > DESCRIPTION_LIMIT;
     const displayedText =
@@ -56,32 +85,24 @@ const ActiveQRLandingPage: React.FC<Props> = ({
     return (
         <div
             className="h-screen bg-white flex flex-col text-black overflow-hidden"
-            style={{ fontFamily: "var(--font-inter, sans-serif)" }}
         >
             {/* Brand header */}
-            <div className="flex items-center justify-center gap-3 px-4 py-3 border-b border-gray-100">
-                {brandLogo ? (
+            <div className="flex items-center justify-center px-4 py-3 border-b border-gray-100">
+                {/* Brand logo only — no Witomark fallback. Empty header if absent. */}
+                {brandLogo && (
                     <Image
                         src={brandLogo}
                         alt={brandName ?? "Brand"}
-                        width={36}
-                        height={36}
-                        className="w-9 h-9 rounded-full object-cover shrink-0"
+                        width={200}
+                        height={48}
+                        className="h-7 w-auto object-contain"
                     />
-                ) : (
-                    <div
-                        className="w-9 h-9 rounded-full flex items-center justify-center text-white text-sm font-bold shrink-0"
-                        style={{ backgroundColor: "#05a052" }}
-                    >
-                        {brandName ? brandName[0].toUpperCase() : "W"}
-                    </div>
                 )}
-                <span className="text-[16px] font-semibold">{brandName ?? "Witomark"}</span>
             </div>
 
             {/* Compromised warning */}
             {status === "Compromised" && (
-                <div className="bg-[#ad494b] text-white w-full px-4 py-2 text-sm">
+                <div className="bg-[#ad494b] text-white w-full px-4 py-2 text-body">
                     <b>Warning!</b> This QR was compromised — be extra cautious. The
                     product could be fake even if verification shows it as genuine.
                 </div>
@@ -90,32 +111,36 @@ const ActiveQRLandingPage: React.FC<Props> = ({
             {/* Product image / carousel — 4:3 aspect ratio, natural height */}
             {showImageSection && (
                 <div
-                    className="w-full overflow-hidden relative"
+                    className="w-full overflow-hidden relative border-b border-gray-100"
                     style={{ aspectRatio: "4/3" }}
                     onTouchStart={handleTouchStart}
                     onTouchEnd={handleTouchEnd}
                 >
                     <Image
-                        src={images[imgIndex] ?? "/witomark-image-optimised.jpg"}
+                        src={images[imgIndex]}
                         alt={productName ?? "product"}
                         fill
                         className="object-cover"
                         priority
                     />
-                    {/* Dot indicators — only shown when there are multiple images */}
+                    {/* Dot indicators — only shown when there are multiple images.
+                        Wrapped in a translucent dark pill so the white dots stay
+                        visible over light or white product photos. */}
                     {images.length > 1 && (
-                        <div className="absolute bottom-2 left-0 right-0 flex justify-center gap-1.5">
-                            {images.map((_, i) => (
-                                <button
-                                    key={i}
-                                    onClick={() => setImgIndex(i)}
-                                    className="w-2 h-2 rounded-full transition-colors"
-                                    style={{
-                                        backgroundColor: i === imgIndex ? "#fff" : "rgba(255,255,255,0.5)",
-                                    }}
-                                    aria-label={`Image ${i + 1}`}
-                                />
-                            ))}
+                        <div className="absolute bottom-2 left-0 right-0 flex justify-center">
+                            <div className="flex justify-center gap-1.5 bg-black/30 rounded-full px-2 py-1">
+                                {images.map((_, i) => (
+                                    <button
+                                        key={i}
+                                        onClick={() => setImgIndex(i)}
+                                        className="w-2 h-2 rounded-full transition-colors"
+                                        style={{
+                                            backgroundColor: i === imgIndex ? "#fff" : "rgba(255,255,255,0.5)",
+                                        }}
+                                        aria-label={`Image ${i + 1}`}
+                                    />
+                                ))}
+                            </div>
                         </div>
                     )}
                 </div>
@@ -124,9 +149,9 @@ const ActiveQRLandingPage: React.FC<Props> = ({
             {/* Product details */}
             {productName && (
                 <div className="px-4 pt-4">
-                    <h2 className="text-[20px] font-bold mb-1">{productName}</h2>
+                    <h2 className="text-h2 font-bold mb-1">{productName}</h2>
                     {productDetails && (
-                        <p className="text-[14px] text-gray-700 leading-snug">
+                        <p className="text-body text-black leading-snug">
                             {displayedText}
                             {isLong && !expanded && (
                                 <>
@@ -155,25 +180,34 @@ const ActiveQRLandingPage: React.FC<Props> = ({
                 </div>
             )}
 
+            {productName && <hr className="border-t border-gray-200 mt-4" />}
+
             {/* QR fingerprint section */}
             <div className="flex items-center gap-3 px-4 py-4">
-                <Image
-                    src="/placeholder-fingerprint.png"
-                    alt="QR Fingerprint"
-                    width={56}
-                    height={56}
-                    className="shrink-0"
-                />
-                <p className="text-[13px] text-gray-600 leading-snug">
-                    Scan the QR Fingerprint and verify product authenticity in seconds
-                </p>
+                <div onClick={handleFingerprintTap} className="shrink-0 cursor-pointer select-none">
+                    <Image
+                        src="/Landing-Page-Mock-Fingerprint.png"
+                        alt="QR Fingerprint"
+                        width={56}
+                        height={56}
+                    />
+                </div>
+                <div className="flex flex-col">
+                    <h2 className="text-h2 font-bold text-black">Verify authenticity</h2>
+                    <p className="text-body text-black leading-snug">
+                        Scan the QR Fingerprint again to verify product authenticity in seconds
+                    </p>
+                </div>
             </div>
 
-            {/* Scan button */}
-            <div className="px-4 pb-14">
+            {/* QA debug panel — only in debug mode */}
+            {isDebug && <QADebugPanel />}
+
+            {/* Scan button*/}
+            <div className="flex justify-center pb-14 px-4">
                 <button
                     onClick={onScan}
-                    className="w-full py-3 bg-black text-white text-[16px] font-medium rounded-full flex items-center justify-center gap-2"
+                    className="py-3 px-8 bg-black text-white text-btn font-medium rounded-full flex items-center justify-center gap-2 min-w-[220px]"
                 >
                     {/* eslint-disable-next-line @next/next/no-img-element -- small icon, no optimisation needed */}
                     <img src="/camera.png" alt="" width={20} height={20} />
@@ -184,9 +218,44 @@ const ActiveQRLandingPage: React.FC<Props> = ({
             {/* Footer — always fixed to bottom of viewport */}
             {cobranding && (
                 <div className="fixed bottom-0 left-0 right-0 bg-[#02BC5F] py-3 text-center z-10">
-                    <p className="text-white text-[13px] font-medium">
+                    <p className="text-white text-ref font-medium">
                         Authentication powered by Witomark
                     </p>
+                </div>
+            )}
+
+            {/* Debug password modal */}
+            {showPasswordModal && (
+                <div className="fixed inset-0 z-[9998] flex items-center justify-center bg-black/60">
+                    <div className="bg-white rounded-2xl p-6 mx-6 shadow-xl w-full max-w-xs">
+                        <h3 className="text-h2 font-bold mb-3 text-black">Debug Mode</h3>
+                        <input
+                            type="password"
+                            value={passwordInput}
+                            onChange={(e) => { setPasswordInput(e.target.value); setPasswordError(false); }}
+                            onKeyDown={(e) => e.key === "Enter" && handlePasswordSubmit()}
+                            placeholder="Enter password"
+                            className="w-full border border-gray-300 rounded-lg px-3 py-2 text-body text-black mb-2 outline-none focus:border-gray-500"
+                            autoFocus
+                        />
+                        {passwordError && (
+                            <p className="text-red-500 text-ref mb-2">Incorrect password</p>
+                        )}
+                        <div className="flex gap-2 mt-1">
+                            <button
+                                onClick={() => { setShowPasswordModal(false); setPasswordInput(""); setPasswordError(false); }}
+                                className="flex-1 py-2 text-btn border border-gray-200 rounded-full text-gray-700"
+                            >
+                                Cancel
+                            </button>
+                            <button
+                                onClick={handlePasswordSubmit}
+                                className="flex-1 py-2 text-btn bg-black text-white rounded-full"
+                            >
+                                Enter
+                            </button>
+                        </div>
+                    </div>
                 </div>
             )}
         </div>

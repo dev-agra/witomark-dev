@@ -44,33 +44,24 @@ const InActiveQRLandingPage: React.FC<Props> = ({ status, brandLogo, brandName, 
     return (
         <div
             className="min-h-screen bg-white flex flex-col text-black"
-            style={{ fontFamily: "var(--font-inter, sans-serif)" }}
         >
-            {/* Brand header*/}
-            <div className="flex items-center justify-center gap-3 px-4 py-3 border-b border-gray-100">
-                {brandLogo ? (
+            {/* Brand header — only shown when a brand logo is available */}
+            {brandLogo && (
+                <div className="flex items-center justify-center px-4 py-3 border-b border-gray-100">
                     <Image
                         src={brandLogo}
                         alt={brandName ?? "Brand"}
-                        width={36}
-                        height={36}
-                        className="w-9 h-9 rounded-full object-cover shrink-0"
+                        width={200}
+                        height={48}
+                        className="h-7 w-auto object-contain"
                     />
-                ) : (
-                    <div
-                        className="w-9 h-9 rounded-full flex items-center justify-center text-white text-sm font-bold shrink-0"
-                        style={{ backgroundColor: "#05a052" }}
-                    >
-                        {brandName ? brandName[0].toUpperCase() : "W"}
-                    </div>
-                )}
-                <span className="text-[16px] font-semibold">{brandName ?? "Witomark"}</span>
-            </div>
+                </div>
+            )}
 
             {/* Status banner */}
             <div className="w-full bg-[#f3efc9] px-4 py-4 border-y border-gray-300">
-                <h2 className="text-[20px] font-bold mb-1 leading-tight">{heading}</h2>
-                <p className="text-[14px] font-normal leading-snug text-gray-700">{body}</p>
+                <h2 className="text-h2 font-bold mb-1 leading-tight">{heading}</h2>
+                <p className="text-body font-normal leading-snug text-black">{body}</p>
             </div>
 
             <div className="flex-1" />
@@ -78,7 +69,7 @@ const InActiveQRLandingPage: React.FC<Props> = ({ status, brandLogo, brandName, 
             {/* Footer — hidden when brand has opted out of cobranding */}
             {cobranding && (
                 <div className="w-full bg-[#02BC5F] py-3 text-center">
-                    <p className="text-white text-[13px] font-medium">
+                    <p className="text-white text-ref font-medium">
                         Authentication powered by Witomark
                     </p>
                 </div>

@@ -1,0 +1,1104 @@
+/* eslint-disable @typescript-eslint/no-unused-vars */
+/* eslint-disable @typescript-eslint/no-explicit-any */
+"use client";
+
+import React, { useRef, useState, useEffect, useCallback, use } from "react";
+import { RefreshCw, Loader } from "lucide-react";
+import { getUserLocation, Coordinates } from "@/utils/location";
+import { baseURL } from "@/utils/constants";
+import ActiveQRLandingPage from "@/components/ActiveQRLandingPage";
+import InActiveQRLandingPage from "@/components/InActiveQRLandingPage";
+import type { Product } from "@/types/scanner";
+
+declare global {
+  interface Window { cv: any; }
+}
+
+const MARKER_SIZE_MAP: Record<string, { markerSize: number; borderWidth: number; whiteBorderWidth: number; smallBlackSquareSize: number; alignmentMultiple: number; alignmentSize: number }> = {
+  a: { markerSize: 152, borderWidth: 13, whiteBorderWidth: 11, smallBlackSquareSize: 26, alignmentMultiple: 3, alignmentSize: 456 },
+  b: { markerSize: 145, borderWidth: 13, whiteBorderWidth: 10, smallBlackSquareSize: 25, alignmentMultiple: 3, alignmentSize: 435 },
+  c: { markerSize: 140, borderWidth: 12, whiteBorderWidth: 10, smallBlackSquareSize: 24, alignmentMultiple: 4, alignmentSize: 560 },
+  d: { markerSize: 134, borderWidth: 12, whiteBorderWidth: 10, smallBlackSquareSize: 23, alignmentMultiple: 4, alignmentSize: 536 },
+  e: { markerSize: 129, borderWidth: 11, whiteBorderWidth:  9, smallBlackSquareSize: 22, alignmentMultiple: 4, alignmentSize: 516 },
+  f: { markerSize: 125, borderWidth: 11, whiteBorderWidth:  9, smallBlackSquareSize: 21, alignmentMultiple: 4, alignmentSize: 500 },
+  g: { markerSize: 120, borderWidth: 10, whiteBorderWidth:  9, smallBlackSquareSize: 21, alignmentMultiple: 4, alignmentSize: 480 },
+  h: { markerSize: 116, borderWidth: 10, whiteBorderWidth:  8, smallBlackSquareSize: 20, alignmentMultiple: 4, alignmentSize: 464 },
+  i: { markerSize: 112, borderWidth: 10, whiteBorderWidth:  8, smallBlackSquareSize: 19, alignmentMultiple: 4, alignmentSize: 448 },
+  j: { markerSize: 109, borderWidth:  9, whiteBorderWidth:  8, smallBlackSquareSize: 19, alignmentMultiple: 5, alignmentSize: 545 },
+  k: { markerSize: 106, borderWidth:  9, whiteBorderWidth:  8, smallBlackSquareSize: 18, alignmentMultiple: 5, alignmentSize: 530 },
+  l: { markerSize: 102, borderWidth:  9, whiteBorderWidth:  7, smallBlackSquareSize: 18, alignmentMultiple: 5, alignmentSize: 510 },
+  m: { markerSize: 100, borderWidth:  9, whiteBorderWidth:  7, smallBlackSquareSize: 17, alignmentMultiple: 5, alignmentSize: 500 },
+  n: { markerSize:  97, borderWidth:  8, whiteBorderWidth:  7, smallBlackSquareSize: 17, alignmentMultiple: 5, alignmentSize: 485 },
+  o: { markerSize:  94, borderWidth:  8, whiteBorderWidth:  7, smallBlackSquareSize: 16, alignmentMultiple: 5, alignmentSize: 470 },
+  p: { markerSize:  92, borderWidth:  8, whiteBorderWidth:  7, smallBlackSquareSize: 16, alignmentMultiple: 5, alignmentSize: 460 },
+  q: { markerSize:  89, borderWidth:  8, whiteBorderWidth:  6, smallBlackSquareSize: 15, alignmentMultiple: 6, alignmentSize: 534 },
+  r: { markerSize:  87, borderWidth:  8, whiteBorderWidth:  6, smallBlackSquareSize: 15, alignmentMultiple: 6, alignmentSize: 522 },
+  s: { markerSize:  85, borderWidth:  7, whiteBorderWidth:  6, smallBlackSquareSize: 15, alignmentMultiple: 6, alignmentSize: 510 },
+  t: { markerSize:  83, borderWidth:  7, whiteBorderWidth:  6, smallBlackSquareSize: 14, alignmentMultiple: 6, alignmentSize: 498 },
+};
+
+// ─── ECC helpers ─────────────────────────────────────────────────────────────
+
+function eccCanvasToGray(canvas: HTMLCanvasElement, W: number, H: number): Float32Array {
+  const raw = canvas.getContext('2d', { willReadFrequently: true })!.getImageData(0, 0, W, H).data;
+  const out = new Float32Array(W * H);
+  for (let i = 0; i < W * H; i++)
+    out[i] = (0.2126 * raw[i * 4] + 0.7152 * raw[i * 4 + 1] + 0.0722 * raw[i * 4 + 2]) / 255;
+  return out;
+}
+
+function eccVecNorm(v: Float32Array): { u: Float32Array; norm: number } {
+  const n = v.length;
+  let mean = 0;
+  for (let i = 0; i < n; i++) mean += v[i];
+  mean /= n;
+  const u = new Float32Array(n);
+  let norm2 = 0;
+  for (let i = 0; i < n; i++) { u[i] = v[i] - mean; norm2 += u[i] * u[i]; }
+  const norm = Math.sqrt(norm2);
+  if (norm < 1e-12) return { u, norm: 0 };
+  const invNorm = 1 / norm;
+  for (let i = 0; i < n; i++) u[i] *= invNorm;
+  return { u, norm };
+}
+
+function eccDot(a: Float32Array, b: Float32Array): number {
+  let s = 0;
+  const n = a.length;
+  const n4 = n & ~3;
+  for (let i = 0; i < n4; i += 4)
+    s += a[i]*b[i] + a[i+1]*b[i+1] + a[i+2]*b[i+2] + a[i+3]*b[i+3];
+  for (let i = n4; i < n; i++) s += a[i] * b[i];
+  return s;
+}
+
+function eccWarpAffine(test: Float32Array, W: number, H: number, p: number[]): Float32Array {
+  const out = new Float32Array(W * H);
+  const p0=p[0],p1=p[1],p2=p[2],p3=p[3],p4=p[4],p5=p[5];
+  const Wm1 = W - 1, Hm1 = H - 1;
+  for (let y = 0; y < H; y++) {
+    const base = y * W;
+    const ry = p1*y + p2;
+    const sy_base = p4*y + p5;
+    for (let x = 0; x < W; x++) {
+      const sx = p0*x + ry;
+      const sy = p3*x + sy_base;
+      if (sx < 0 || sy < 0 || sx >= W || sy >= H) continue;
+      const x0 = sx | 0, y0 = sy | 0;
+      const x1 = x0 < Wm1 ? x0+1 : Wm1;
+      const y1 = y0 < Hm1 ? y0+1 : Hm1;
+      const fx = sx - x0, fy = sy - y0;
+      const ifx = 1 - fx, ify = 1 - fy;
+      out[base+x] = test[y0*W+x0]*ifx*ify + test[y0*W+x1]*fx*ify
+                  + test[y1*W+x0]*ifx*fy  + test[y1*W+x1]*fx*fy;
+    }
+  }
+  return out;
+}
+
+function eccGradient(f: Float32Array, W: number, H: number): { gx: Float32Array; gy: Float32Array } {
+  const gx = new Float32Array(W * H), gy = new Float32Array(W * H);
+  for (let y = 0; y < H; y++) {
+    const row = y * W;
+    const rowP = y < H-1 ? row+W : row;
+    const rowM = y > 0   ? row-W : row;
+    for (let x = 0; x < W; x++) {
+      const xp = x < W-1 ? x+1 : x, xm = x > 0 ? x-1 : x;
+      gx[row+x] = (f[row+xp] - f[row+xm]) * 0.5;
+      gy[row+x] = (f[rowP+x] - f[rowM+x]) * 0.5;
+    }
+  }
+  return { gx, gy };
+}
+
+function eccSolve(A: number[][], b: number[]): number[] | null {
+  const n = b.length;
+  const M = new Float64Array(n * (n + 1));
+  for (let r = 0; r < n; r++) {
+    for (let c = 0; c < n; c++) M[r*(n+1)+c] = A[r][c];
+    M[r*(n+1)+n] = b[r];
+  }
+  for (let col = 0; col < n; col++) {
+    let pivRow = col, pivVal = Math.abs(M[col*(n+1)+col]);
+    for (let row = col+1; row < n; row++) {
+      const v = Math.abs(M[row*(n+1)+col]);
+      if (v > pivVal) { pivVal = v; pivRow = row; }
+    }
+    if (pivRow !== col) {
+      for (let j = col; j <= n; j++) {
+        const tmp = M[col*(n+1)+j]; M[col*(n+1)+j] = M[pivRow*(n+1)+j]; M[pivRow*(n+1)+j] = tmp;
+      }
+    }
+    if (Math.abs(M[col*(n+1)+col]) < 1e-14) return null;
+    const inv = 1 / M[col*(n+1)+col];
+    for (let j = col; j <= n; j++) M[col*(n+1)+j] *= inv;
+    for (let row = 0; row < n; row++) {
+      if (row === col) continue;
+      const fac = M[row*(n+1)+col];
+      if (fac === 0) continue;
+      for (let j = col; j <= n; j++) M[row*(n+1)+j] -= fac * M[col*(n+1)+j];
+    }
+  }
+  const sol: number[] = [];
+  for (let r = 0; r < n; r++) sol.push(M[r*(n+1)+n]);
+  return sol;
+}
+
+function eccIterate(
+  T_n: Float32Array, test: Float32Array, W: number, H: number, p: number[]
+): { p: number[]; rho: number; delta: number } | null {
+  const n = W * H;
+  const Iw = eccWarpAffine(test, W, H, p);
+  const { u: I_n, norm: normI } = eccVecNorm(Iw);
+  if (normI < 1e-10) return null;
+
+  const { gx, gy } = eccGradient(Iw, W, H);
+  const invNormI = 1 / normI;
+  for (let i = 0; i < n; i++) { gx[i] *= invNormI; gy[i] *= invNormI; }
+
+  const J0=new Float32Array(n),J1=new Float32Array(n),J2=new Float32Array(n);
+  const J3=new Float32Array(n),J4=new Float32Array(n),J5=new Float32Array(n);
+  for (let y = 0; y < H; y++) {
+    const row = y * W;
+    for (let x = 0; x < W; x++) {
+      const i = row + x, gxi = gx[i], gyi = gy[i];
+      J0[i]=gxi*x; J1[i]=gxi*y; J2[i]=gxi;
+      J3[i]=gyi*x; J4[i]=gyi*y; J5[i]=gyi;
+    }
+  }
+  const J = [J0,J1,J2,J3,J4,J5];
+
+  const rho = eccDot(T_n, I_n);
+  const JtT = J.map(col => eccDot(col, T_n));
+  const JtI = J.map(col => eccDot(col, I_n));
+
+  const Hmat: number[][] = [];
+  for (let k = 0; k < 6; k++) {
+    const row: number[] = [];
+    for (let l = 0; l < 6; l++) {
+      row.push(eccDot(J[k], J[l]) - JtI[k] * JtI[l]);
+    }
+    Hmat.push(row);
+  }
+  const rhs = JtT.map((v, k) => v - rho * JtI[k]);
+  const dp = eccSolve(Hmat, rhs);
+  if (!dp) return null;
+
+  const newP = p.map((v, k) => v + dp[k]);
+  let d2 = 0; for (let k = 0; k < 6; k++) d2 += dp[k]*dp[k];
+  return { p: newP, rho, delta: Math.sqrt(d2) };
+}
+
+function eccGrayToCanvas(gray: Float32Array, W: number, H: number): HTMLCanvasElement {
+  const out = document.createElement('canvas');
+  out.width = W; out.height = H;
+  const ctx = out.getContext('2d')!;
+  const id = ctx.createImageData(W, H);
+  const d = id.data;
+  for (let i = 0; i < W * H; i++) {
+    const v = (Math.max(0, Math.min(1, gray[i])) * 255 + 0.5) | 0;
+    const p = i * 4;
+    d[p] = v; d[p+1] = v; d[p+2] = v; d[p+3] = 255;
+  }
+  ctx.putImageData(id, 0, 0);
+  return out;
+}
+
+const DEFAULT_MIN_PX    = 500;
+const DEFAULT_MAX_PX    = 700;
+const DEFAULT_TARGET_PX = 600;
+
+// ─────────────────────────────────────────────────────────────────────────────
+
+const CMCompanyPage = ({ params }: { params: Promise<{ company_code: string; markerSizeLetter: string }> }) => {
+  const { company_code: companyId, markerSizeLetter } = use(params);
+  const sizeConfig = MARKER_SIZE_MAP[markerSizeLetter] ?? { markerSize: 125, borderWidth: 11, whiteBorderWidth: 9, smallBlackSquareSize: 21, alignmentMultiple: 4, alignmentSize: 500 };
+
+  const videoRef    = useRef<HTMLVideoElement>(null);
+  const canvasRef   = useRef<HTMLCanvasElement>(null);
+  const overlayRef  = useRef<HTMLCanvasElement>(null);
+
+  const [status, setStatus] = useState<"init"|"capturing"|"processing"|"done"|"error">("init");
+  // Landing-page state (QR-company style): /company/cm-company-details/{code} loads the company's
+  // generic landing (logo/hero), and the scanner stays hidden until the user taps Scan.
+  const [product, setProduct] = useState<Product | null>(null);
+  const [productLoadError, setProductLoadError] = useState(false);
+  const [showScanner, setShowScanner] = useState(false);
+  const [cvLoaded, setCvLoaded] = useState(false);
+  const [captureCount, setCaptureCount] = useState(0);
+  const [videoDimensions, setVideoDimensions] = useState<{width:number;height:number}|null>(null);
+  const [zoomLevel, setZoomLevel]   = useState(1);
+  const [zoomRange, setZoomRange]   = useState({ min: 1, max: 8 });
+  const activeTrackRef = useRef<MediaStreamTrack | null>(null);
+
+  const [authResult, setAuthResult] = useState<boolean | null>(null);
+  const [referenceId, setReferenceId] = useState<string | null>(null);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const locationRef = useRef<Coordinates | null>(null);
+
+  const [showDebug, setShowDebug] = useState(false);
+  const [referenceUrl, setReferenceUrl] = useState<string | null>(null);
+  const [debugPipeline, setDebugPipeline] = useState<{
+    capturedUrl: string; perspectiveUrl: string; orientedUrl: string; eccAlignedUrl: string;
+  } | null>(null);
+  const lastTapRef = useRef<number>(0);
+  const handleDoubleTap = useCallback(() => {
+    const now = Date.now();
+    if (now - lastTapRef.current < 350) setShowDebug(v => !v);
+    lastTapRef.current = now;
+  }, []);
+
+  const isRunning          = useRef(false);
+  const cvReady            = useRef(false);
+  const consecutiveRef     = useRef(0);
+  const animationFrameId   = useRef<number|null>(null);
+  const referenceCanvasRef = useRef<HTMLCanvasElement|null>(null);
+  const refGrayNormRef     = useRef<Float32Array|null>(null);
+  const zoomPendingRef     = useRef(false);
+  const zoomLatestRef      = useRef(1);
+  const minPxRef           = useRef(0);
+  const maxPxRef           = useRef(0);
+
+  const capturedFramesRef = useRef<Array<{
+    canvas: HTMLCanvasElement;
+    corners: any;
+    cropRect: any;
+    orientation: number;
+  }>>([]);
+
+  const detectionCanvasRef = useRef<HTMLCanvasElement|null>(null);
+  const detectionCtxRef    = useRef<CanvasRenderingContext2D|null>(null);
+
+  // ─── Company fetch (landing page) ──────────────────────────────────────────
+  // Mirrors qrcompany: GET /company/cm-company-details/{code} → company logo /
+  // hero / cobranding. Mapped to a generic "Active" product so the shared landing
+  // renders the company hero (no per-product name/details).
+  useEffect(() => {
+    (async () => {
+      try {
+        const response = await fetch(`${baseURL}/company/cm-company-details/${companyId}/`);
+        if (!response.ok) {
+          setProductLoadError(true);
+          return;
+        }
+        const data = await response.json();
+        setProduct({
+          status: "Active",
+          productImages: data.generic_landing_page_image ? [data.generic_landing_page_image] : [],
+          companyName: data.name ?? undefined,
+          companyLogo: data.company_logo ?? undefined,
+          cobranding: data.cobranding ?? true,
+        });
+      } catch (err) {
+        console.error("Error fetching company:", err);
+        setProductLoadError(true);
+      }
+    })();
+  // eslint-disable-next-line react-hooks/exhaustive-deps -- companyId is stable for the lifetime of this page
+  }, []);
+
+  useEffect(() => {
+    const { alignmentSize, alignmentMultiple, borderWidth, whiteBorderWidth, smallBlackSquareSize } = sizeConfig;
+    // All pixel dimensions scaled up by alignmentMultiple to match the alignmentSize canvas
+    const bw  = borderWidth       * alignmentMultiple;
+    const wbw = whiteBorderWidth  * alignmentMultiple;
+    const sq  = smallBlackSquareSize * alignmentMultiple;
+    const c = document.createElement('canvas');
+    c.width = c.height = alignmentSize;
+    const ctx = c.getContext('2d')!;
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, alignmentSize, alignmentSize);
+    ctx.fillStyle = '#000000';
+    ctx.fillRect(0, 0, alignmentSize, bw);
+    ctx.fillRect(0, alignmentSize - bw, alignmentSize, bw);
+    ctx.fillRect(0, bw, bw, alignmentSize - 2 * bw);
+    ctx.fillRect(alignmentSize - bw, bw, bw, alignmentSize - 2 * bw);
+    // Small black orientation square at top-left inside border
+    ctx.fillRect(bw + wbw, bw + wbw, sq, sq);
+    referenceCanvasRef.current = c;
+    refGrayNormRef.current = null;
+    setReferenceUrl(c.toDataURL());
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  useEffect(() => {
+    if (window.cv?.Mat) { cvReady.current = true; setCvLoaded(true); return; }
+    const script = document.createElement('script');
+    script.src = 'https://docs.opencv.org/4.8.0/opencv.js';
+    script.async = true;
+    script.onload = () => {
+      const check = setInterval(() => {
+        if (window.cv?.Mat) { cvReady.current = true; clearInterval(check); setCvLoaded(true); }
+      }, 100);
+    };
+    document.body.appendChild(script);
+    return () => { if (animationFrameId.current) cancelAnimationFrame(animationFrameId.current); };
+  }, []);
+
+  // Camera starts only after the user taps Scan (status → 'capturing') AND OpenCV
+  // is ready. cvLoaded is a dependency so a Scan tap before CV finishes loading
+  // still starts the camera once it's ready.
+  useEffect(() => { if (status === 'capturing' && cvLoaded) startCamera(); }, [status, cvLoaded]);
+
+  const handleScanClick = () => {
+    setShowScanner(true);
+    setStatus('capturing');
+  };
+
+  // ─── Location ────────────────────────────────────────────────────────────
+
+  const initLocation = async () => {
+    const loc = await getUserLocation();
+    if (loc) locationRef.current = loc;
+  };
+
+  // ─── Camera ──────────────────────────────────────────────────────────────
+
+  const rankCamera = async (deviceId: string, label: string): Promise<{deviceId:string;score:number}> => {
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ video: { deviceId:{exact:deviceId}, width:{ideal:4096}, height:{ideal:4096} } });
+      const track = stream.getVideoTracks()[0];
+      const caps = track.getCapabilities();
+      track.stop(); stream.getTracks().forEach(t => t.stop());
+      let score = ((caps.width?.max??0)*(caps.height?.max??0))/1_000_000;
+      const maxZoom = (caps as any).zoom?.max ?? 1;
+      if (maxZoom > 1) score += maxZoom * 10;
+      const focusModes: string[] = (caps as any).focusMode ?? [];
+      if (focusModes.includes('continuous') || focusModes.includes('auto')) score += 20;
+      const lower = label.toLowerCase();
+      if (lower.includes('ultra')||lower.includes('wide')) score -= 15;
+      else if (lower.includes('tele')) score -= 10;
+      else if (lower.includes('macro')) score += 20;
+      else if (lower.includes('main')||lower.includes('primary')) score += 10;
+      return { deviceId, score };
+    } catch { return { deviceId, score: 0 }; }
+  };
+
+  const startCamera = async () => {
+    try {
+      const initial = await navigator.mediaDevices.getUserMedia({ video: { facingMode:'environment', width:{ideal:3000}, height:{ideal:3000} } });
+      const allDevices = await navigator.mediaDevices.enumerateDevices();
+      const backCameras = allDevices.filter(d => d.kind==='videoinput' && d.label.toLowerCase().includes('back'));
+      let chosenId: string|null = null;
+      if (backCameras.length > 1) {
+        initial.getTracks().forEach(t => t.stop());
+        const rankings = await Promise.all(backCameras.map(d => rankCamera(d.deviceId, d.label)));
+        rankings.sort((a,b) => b.score-a.score);
+        chosenId = rankings[0].deviceId;
+      }
+      const stream = chosenId
+        ? await navigator.mediaDevices.getUserMedia({ video: { deviceId:{exact:chosenId}, width:{ideal:3000}, height:{ideal:3000} } })
+        : initial;
+      const video = videoRef.current!;
+      video.srcObject = stream;
+      video.onloadedmetadata = async () => {
+        video.play();
+        canvasRef.current!.width  = video.videoWidth;
+        canvasRef.current!.height = video.videoHeight;
+        overlayRef.current!.width  = video.videoWidth;
+        overlayRef.current!.height = video.videoHeight;
+        setVideoDimensions({ width: video.videoWidth, height: video.videoHeight });
+
+        minPxRef.current = DEFAULT_MIN_PX;
+        maxPxRef.current = DEFAULT_MAX_PX;
+
+        const dc = document.createElement('canvas');
+        dc.width = dc.height = 600;
+        detectionCanvasRef.current = dc;
+        detectionCtxRef.current = dc.getContext('2d', { willReadFrequently: true })!;
+
+        const track = stream.getVideoTracks()[0];
+        activeTrackRef.current = track;
+        const caps = track.getCapabilities?.() as any;
+        if (caps?.zoom) {
+          const min = caps.zoom.min??1, max = caps.zoom.max??8;
+          setZoomRange({ min, max });
+          const init = Math.min(4.8, max);
+          setZoomLevel(init);
+          await track.applyConstraints({ advanced:[{zoom:init} as any] }).catch(()=>{});
+        }
+        if (caps?.focusMode) {
+          const modes: string[] = caps.focusMode;
+          const mode = modes.includes('continuous')?'continuous':modes.includes('auto')?'auto':null;
+          if (mode) await track.applyConstraints({ advanced:[{focusMode:mode} as any] }).catch(()=>{});
+        }
+        isRunning.current = true;
+        if (animationFrameId.current) cancelAnimationFrame(animationFrameId.current);
+        animationFrameId.current = requestAnimationFrame(loop);
+        setTimeout(() => initLocation(), 300);
+      };
+    } catch(e) { console.error('Camera error:', e); }
+  };
+
+  const handleZoomChange = (val: number) => {
+    setZoomLevel(val);
+    zoomLatestRef.current = val;
+    if (zoomPendingRef.current) return;
+    const applyZoom = (v: number) => {
+      const track = activeTrackRef.current;
+      if (!track) { zoomPendingRef.current = false; return; }
+      zoomPendingRef.current = true;
+      track.applyConstraints({ advanced:[{zoom:v} as any] }).catch(()=>{}).finally(() => {
+        zoomPendingRef.current = false;
+        if (zoomLatestRef.current !== v) applyZoom(zoomLatestRef.current);
+      });
+    };
+    applyZoom(val);
+  };
+
+  // ─── CV Pipeline ─────────────────────────────────────────────────────────
+
+  const applyPerspective = (
+    sourceCanvas: HTMLCanvasElement, corners: any, cropRect: any,
+  ): HTMLCanvasElement | null => {
+    if (!window.cv) return null;
+    const cv = window.cv;
+    const T = sizeConfig.alignmentSize;
+    let srcMat: any, srcPts: any, dstPts: any, M: any, dst: any;
+    try {
+      const imgData = sourceCanvas.getContext('2d')!.getImageData(0, 0, sourceCanvas.width, sourceCanvas.height);
+      srcMat = cv.matFromImageData(imgData);
+      const [tl,tr,br,bl] = corners;
+      srcPts = cv.matFromArray(4,1,cv.CV_32FC2, new Float32Array([tl.x,tl.y,tr.x,tr.y,br.x,br.y,bl.x,bl.y]));
+      dstPts = cv.matFromArray(4,1,cv.CV_32FC2, new Float32Array([0,0,T,0,T,T,0,T]));
+      M = cv.getPerspectiveTransform(srcPts, dstPts);
+      dst = new cv.Mat();
+      cv.warpPerspective(srcMat, dst, M, new cv.Size(T, T));
+      const out = document.createElement('canvas');
+      out.width = out.height = T;
+      cv.imshow(out, dst);
+      return out;
+    } catch(e) { console.error('[Persp]', e); return null; }
+    finally { [srcMat,srcPts,dstPts,M,dst].forEach(m => { try { m?.delete(); } catch(_){} }); }
+  };
+
+  const correctOrientation = (canvas: HTMLCanvasElement, orientation: number): HTMLCanvasElement => {
+    const T = sizeConfig.alignmentSize;
+    if (orientation === 0) return canvas;
+    const out = document.createElement('canvas');
+    out.width = out.height = T;
+    const ctx = out.getContext('2d')!;
+    ctx.translate(T/2, T/2);
+    if (orientation===1) ctx.rotate(-Math.PI/2);
+    else if (orientation===2) ctx.rotate(Math.PI);
+    else ctx.rotate(Math.PI/2);
+    ctx.drawImage(canvas, -T/2, -T/2);
+    return out;
+  };
+
+  const eccAlign = (oriented: HTMLCanvasElement): HTMLCanvasElement => {
+    if (!referenceCanvasRef.current) return oriented;
+    const W      = sizeConfig.alignmentSize;   // full working size (e.g. 500 for 'f')
+    const ECC_S  = sizeConfig.markerSize;      // downscale for ECC  (e.g. 125 for 'f')
+    const ECC_SCALE = sizeConfig.alignmentMultiple; // translation scale-back (e.g. 4)
+
+    // Lazy-init normalised reference at ECC_S resolution
+    if (!refGrayNormRef.current) {
+      const refSmall = document.createElement('canvas');
+      refSmall.width = refSmall.height = ECC_S;
+      refSmall.getContext('2d', { willReadFrequently: true })!
+        .drawImage(referenceCanvasRef.current, 0, 0, ECC_S, ECC_S);
+      const refG = eccCanvasToGray(refSmall, ECC_S, ECC_S);
+      const { u, norm } = eccVecNorm(refG);
+      if (norm < 1e-10) return oriented;
+      refGrayNormRef.current = u;
+    }
+    const T_n = refGrayNormRef.current;
+
+    const testSmall = document.createElement('canvas');
+    testSmall.width = testSmall.height = ECC_S;
+    testSmall.getContext('2d', { willReadFrequently: true })!
+      .drawImage(oriented, 0, 0, ECC_S, ECC_S);
+    const testG = eccCanvasToGray(testSmall, ECC_S, ECC_S);
+
+    let p = [1, 0, 0, 0, 1, 0];
+    const MAX_ITER = 50, EPS = 1e-3;
+
+    for (let iter = 0; iter < MAX_ITER; iter++) {
+      const res = eccIterate(T_n, testG, ECC_S, ECC_S, p);
+      if (!res) { console.warn('[ECC-JS] solver singular at iter', iter); break; }
+      p = res.p;
+      if (res.delta < EPS && iter > 1) {
+        console.log(`[ECC-JS] converged iter=${iter+1} rho=${res.rho.toFixed(4)}`);
+        break;
+      }
+    }
+
+    // Scale translations from ECC_S space back to full alignmentSize space
+    const pFull = [...p];
+    pFull[2] *= ECC_SCALE;
+    pFull[5] *= ECC_SCALE;
+
+    const testFull = eccCanvasToGray(oriented, W, W);
+    const aligned  = eccWarpAffine(testFull, W, W, pFull);
+    return eccGrayToCanvas(aligned, W, W);
+  };
+
+  // ─── Binary extraction ───────────────────────────────────────────────────
+
+  const binarizeAndExtract = (aligned: HTMLCanvasElement): number[] | null => {
+    const cv = window.cv;
+    const A  = sizeConfig.alignmentSize;
+    const S  = sizeConfig.markerSize;
+    const BW = sizeConfig.borderWidth;
+    let mat: any, gray: any, binFull: any, small: any, bin: any;
+    try {
+      const imgData = aligned.getContext('2d', { willReadFrequently: true })!.getImageData(0, 0, A, A);
+      mat = cv.matFromImageData(imgData);
+      gray = new cv.Mat();
+      cv.cvtColor(mat, gray, cv.COLOR_RGBA2GRAY);
+      binFull = new cv.Mat();
+      // CM uses adaptive Gaussian threshold, block 17, C 1 (matches QR/DM family).
+      cv.adaptiveThreshold(gray, binFull, 255, cv.ADAPTIVE_THRESH_GAUSSIAN_C, cv.THRESH_BINARY, 17, 1);
+      small = new cv.Mat();
+      cv.resize(binFull, small, new cv.Size(S, S), 0, 0, cv.INTER_AREA);
+      bin = new cv.Mat();
+      cv.threshold(small, bin, 128, 255, cv.THRESH_BINARY);
+      const result: number[] = [];
+      for (let row = BW; row < S - BW; row++)
+        for (let col = BW; col < S - BW; col++)
+          result.push(bin.ucharAt(row, col) > 128 ? 1 : 0);
+      return result;
+    } catch(e) { console.error('[Extract]', e); return null; }
+    finally { [mat,gray,binFull,small,bin].forEach(m => { try { m?.delete(); } catch(_){} }); }
+  };
+
+  // ─── API ─────────────────────────────────────────────────────────────────
+
+  const computeFrameMetadata = (frames: number[][]): { fft_magnitude: number; ecc_score: number; std_dev: number; snr: number; entropy: number }[] => {
+    if (frames.length === 0) return [];
+    const n = frames[0].length;
+
+    // Mean frame for ecc_score (cosine similarity reference)
+    const meanFrame = new Float32Array(n);
+    for (const frame of frames)
+      for (let i = 0; i < n; i++) meanFrame[i] += frame[i] / frames.length;
+    let meanNorm = 0;
+    for (let i = 0; i < n; i++) meanNorm += meanFrame[i] * meanFrame[i];
+    meanNorm = Math.sqrt(meanNorm);
+
+    return frames.map(frame => {
+      const sum = frame.reduce((a, b) => a + b, 0);
+      const mean = sum / n;
+      const p1 = mean, p0 = 1 - mean;
+      const entropy = p0 > 0 && p1 > 0 ? -(p0 * Math.log2(p0) + p1 * Math.log2(p1)) : 0;
+      const std_dev = Math.sqrt(mean * (1 - mean)) * 100;
+      const snr = std_dev > 0 ? Math.min((mean * 100) / std_dev, 1000) : 0;
+
+      let fft_magnitude = 0;
+      for (let i = 1; i < n; i++) fft_magnitude += Math.abs(frame[i] - frame[i - 1]);
+
+      let dot = 0, frameNorm = 0;
+      for (let i = 0; i < n; i++) {
+        dot += frame[i] * meanFrame[i];
+        frameNorm += frame[i] * frame[i];
+      }
+      const ecc_score = (meanNorm > 0 && frameNorm > 0) ? dot / (meanNorm * Math.sqrt(frameNorm)) : 0;
+
+      return { fft_magnitude, ecc_score, std_dev, snr, entropy };
+    });
+  };
+
+  // Company (1:N) mode: send company_id only — backend matches the extracted marker
+  // against the company's fingerprints. No fingerprint_id (the marker embeds none).
+  const sendBatch = async (companyId: string, frames: number[][]): Promise<any> => {
+    const body: Record<string, any> = {
+      company_id: companyId,
+      frames,
+      total_frames: frames.length,
+      frame_metadata: computeFrameMetadata(frames),
+    };
+    if (locationRef.current) {
+      body.latitude  = locationRef.current.latitude;
+      body.longitude = locationRef.current.longitude;
+    }
+    const res = await fetch(`${baseURL}/fingerprints/cm-authentication/`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+    if (!res.ok && !res.headers.get('content-type')?.includes('application/json'))
+      throw new Error(`HTTP ${res.status}`);
+    return res.json();
+  };
+
+  // ─── Detection ───────────────────────────────────────────────────────────
+
+  const drawGuideMessage = (ctx: CanvasRenderingContext2D, message: string, width: number, height: number, bg: string) => {
+    const sf = Math.min(width, height) / 1600;
+    const fs = 60*sf, pad = 80*sf, bm = 100*sf, r = 30*sf, btnH = 100*sf;
+    ctx.font = `bold ${fs}px Arial, sans-serif`;
+    const tw = ctx.measureText(message).width;
+    const btnW = Math.min(Math.max(tw+pad, 200*sf), width-40);
+    const btnX = (width-btnW)/2, btnY = height-btnH-bm;
+    ctx.save();
+    ctx.shadowColor = 'rgba(0,0,0,0.2)'; ctx.shadowBlur = 8*sf; ctx.shadowOffsetY = 2*sf;
+    ctx.fillStyle = bg;
+    ctx.beginPath(); ctx.roundRect(btnX, btnY, btnW, btnH, r); ctx.fill();
+    ctx.shadowColor = 'transparent';
+    ctx.fillStyle = '#000000'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+    ctx.fillText(message, btnX+btnW/2, btnY+btnH/2);
+    ctx.restore();
+  };
+
+  const detectMarker = (cv: any, imageData: ImageData): any => {
+    let src: any, small: any, gray: any, edges: any, contours: any, hierarchy: any;
+    const matsToDelete: any[] = [];
+    try {
+      src = cv.matFromImageData(imageData);
+      gray = new cv.Mat();
+      cv.cvtColor(src, gray, cv.COLOR_RGBA2GRAY);
+      edges = new cv.Mat();
+      cv.Canny(gray, edges, 50, 150);
+      contours = new cv.MatVector(); hierarchy = new cv.Mat();
+      cv.findContours(edges, contours, hierarchy, cv.RETR_LIST, cv.CHAIN_APPROX_SIMPLE);
+
+      const quads: any[] = [];
+      for (let i = 0; i < contours.size(); i++) {
+        const cnt = contours.get(i);
+        const area = cv.contourArea(cnt);
+        if (area < 100) continue;
+        const peri = cv.arcLength(cnt, true);
+        const approx = new cv.Mat();
+        cv.approxPolyDP(cnt, approx, 0.02*peri, true);
+        matsToDelete.push(approx);
+        if (approx.rows !== 4) continue;
+        const pts = Array.from({length:4}, (_,j) => ({
+          x: approx.data32S[j*2],
+          y: approx.data32S[j*2+1],
+        }));
+        const xs = pts.map((p:any)=>p.x), ys = pts.map((p:any)=>p.y);
+        const w = Math.max(...xs)-Math.min(...xs), h = Math.max(...ys)-Math.min(...ys);
+        if (w/h < 0.6 || w/h > 1.7) continue;
+        const center = { x: pts.reduce((s:number,p:any)=>s+p.x,0)/4, y: pts.reduce((s:number,p:any)=>s+p.y,0)/4 };
+        quads.push({ pts, area, center });
+      }
+      quads.sort((a,b) => b.area-a.area);
+
+      const scaleToFull = Math.min(videoRef.current!.videoWidth, videoRef.current!.videoHeight) / 600;
+
+      for (let i = 0; i < Math.min(quads.length, 15); i++) {
+        const outer = quads[i];
+        const outerSide = Math.sqrt(outer.area);
+        const minPxScaled = minPxRef.current / scaleToFull;
+        const maxPxScaled = maxPxRef.current / scaleToFull;
+        if (outerSide < minPxScaled || outerSide > maxPxScaled * 3) continue;
+        const expInner = outerSide * (14/98);
+        for (let j = i+1; j < quads.length; j++) {
+          const inner = quads[j];
+          const innerSide = Math.sqrt(inner.area);
+          if (innerSide < expInner*0.5 || innerSide > expInner*1.5) continue;
+          const outerMinX = Math.min(...outer.pts.map((p:any)=>p.x));
+          const outerMaxX = Math.max(...outer.pts.map((p:any)=>p.x));
+          const outerMinY = Math.min(...outer.pts.map((p:any)=>p.y));
+          const outerMaxY = Math.max(...outer.pts.map((p:any)=>p.y));
+          if (inner.center.x<outerMinX||inner.center.x>outerMaxX||inner.center.y<outerMinY||inner.center.y>outerMaxY) continue;
+          const iCX = Math.round(inner.center.x), iCY = Math.round(inner.center.y);
+          if (iCX>0&&iCX<gray.cols&&iCY>0&&iCY<gray.rows) { if (gray.ucharAt(iCY, iCX) > 120) continue; }
+          const relX = (inner.center.x-outerMinX)/(outerMaxX-outerMinX);
+          const relY = (inner.center.y-outerMinY)/(outerMaxY-outerMinY);
+          let orientation = 0;
+          if (relX>0.5&&relY<0.5) orientation=1;
+          else if (relX>0.5&&relY>0.5) orientation=2;
+          else if (relX<0.5&&relY>0.5) orientation=3;
+          const sorted = [...outer.pts].sort((a:any,b:any)=>a.y-b.y);
+          const top = sorted.slice(0,2).sort((a:any,b:any)=>a.x-b.x);
+          const bottom = sorted.slice(2).sort((a:any,b:any)=>a.x-b.x);
+          const ordered = [top[0],top[1],bottom[1],bottom[0]].map((p:any) => ({
+            x: p.x * scaleToFull,
+            y: p.y * scaleToFull,
+          }));
+          const qrW = Math.hypot(ordered[1].x-ordered[0].x, ordered[1].y-ordered[0].y);
+          const qrH = Math.hypot(ordered[3].x-ordered[0].x, ordered[3].y-ordered[0].y);
+          return { corners: ordered, size: (qrW+qrH)/2, orientation };
+        }
+      }
+      return null;
+    } finally {
+      matsToDelete.forEach(m => { try { m.delete(); } catch(_){} });
+      [src,small,gray,edges,contours,hierarchy].forEach(m => { try { m?.delete(); } catch(_){} });
+    }
+  };
+
+  // ─── rAF loop ─────────────────────────────────────────────────────────────
+
+  const loop = () => {
+    if (!isRunning.current) return;
+    const video = videoRef.current, canvas = canvasRef.current;
+    const ctx = canvas?.getContext('2d');
+    const overlayCtx = overlayRef.current?.getContext('2d');
+    if (!video||!canvas||!ctx||video.readyState<2) {
+      animationFrameId.current = requestAnimationFrame(loop); return;
+    }
+    ctx.drawImage(video, 0, 0);
+    if (!window.cv || !cvReady.current) {
+      animationFrameId.current = requestAnimationFrame(loop); return;
+    }
+
+    const dc = detectionCanvasRef.current, dctx = detectionCtxRef.current;
+    if (!dc || !dctx) { animationFrameId.current = requestAnimationFrame(loop); return; }
+    dctx.drawImage(video, 0, 0, 600, 600);
+    const imageData = dctx.getImageData(0, 0, 600, 600);
+
+    try {
+      const detection = detectMarker(window.cv, imageData);
+      if (overlayCtx) {
+        overlayCtx.clearRect(0, 0, overlayRef.current!.width, overlayRef.current!.height);
+        if (detection) {
+          if (detection.size < minPxRef.current)
+            drawGuideMessage(overlayCtx, 'Move closer', video.videoWidth, video.videoHeight, '#FF9500');
+          else if (detection.size > maxPxRef.current)
+            drawGuideMessage(overlayCtx, 'Move back', video.videoWidth, video.videoHeight, '#9747FF');
+        }
+      }
+      if (detection && detection.size >= minPxRef.current && detection.size <= maxPxRef.current) {
+        consecutiveRef.current++;
+        if (consecutiveRef.current >= 2) {
+          consecutiveRef.current = 0;
+
+          const pad = 40;
+          const xs = detection.corners.map((p:any)=>p.x), ys = detection.corners.map((p:any)=>p.y);
+          const cropX = Math.max(0, Math.min(...xs) - pad);
+          const cropY = Math.max(0, Math.min(...ys) - pad);
+          const cropW = Math.min(canvas.width,  Math.max(...xs) + pad) - cropX;
+          const cropH = Math.min(canvas.height, Math.max(...ys) + pad) - cropY;
+
+          const snap = document.createElement('canvas');
+          snap.width = cropW; snap.height = cropH;
+          snap.getContext('2d')!.drawImage(canvas, cropX, cropY, cropW, cropH, 0, 0, cropW, cropH);
+
+          const adjCorners = detection.corners.map((p:any) => ({ x: p.x - cropX, y: p.y - cropY }));
+
+          capturedFramesRef.current.push({
+            canvas: snap,
+            corners: adjCorners,
+            cropRect: { x: 0, y: 0, w: cropW, h: cropH },
+            orientation: detection.orientation,
+          });
+
+          const n = capturedFramesRef.current.length;
+          setCaptureCount(n);
+          if (n >= 20) { isRunning.current = false; setStatus('processing'); return; }
+        }
+      } else {
+        consecutiveRef.current = 0;
+      }
+    } catch(e) { console.error('Loop error:', e); }
+    animationFrameId.current = requestAnimationFrame(loop);
+  };
+
+  // ─── Processing ──────────────────────────────────────────────────────────
+
+  const processAndSendAllFrames = async () => {
+    const frames = capturedFramesRef.current;
+    const allBinaryArrays: number[][] = [];
+
+    for (let i = 0; i < frames.length; i++) {
+      const f = frames[i];
+      const captureDebug = showDebug && i === 0;
+      const capturedUrl = captureDebug ? f.canvas.toDataURL() : null;
+
+      const corrected = applyPerspective(f.canvas, f.corners, f.cropRect);
+      try { f.canvas.width = 0; f.canvas.height = 0; } catch(_) {}
+      if (!corrected) continue;
+
+      const perspectiveUrl = captureDebug ? corrected.toDataURL() : null;
+      const oriented = correctOrientation(corrected, f.orientation);
+      const orientedUrl = captureDebug ? oriented.toDataURL() : null;
+      const aligned = eccAlign(oriented);
+      const eccAlignedUrl = captureDebug ? aligned.toDataURL() : null;
+
+      if (captureDebug && capturedUrl && perspectiveUrl && orientedUrl && eccAlignedUrl)
+        setDebugPipeline({ capturedUrl, perspectiveUrl, orientedUrl, eccAlignedUrl });
+
+      const bits = binarizeAndExtract(aligned);
+      if (bits) allBinaryArrays.push(bits);
+
+      if (i % 2 === 1) await new Promise(r => setTimeout(r, 0));
+    }
+
+    if (allBinaryArrays.length === 0) {
+      setErrorMsg('Processing failed — no frames could be analyzed');
+      setStatus('error');
+      return;
+    }
+
+    try {
+      const data = await sendBatch(companyId, allBinaryArrays);
+      if (data?.error || !data?.final_auth_result) {
+        setErrorMsg(typeof data?.error === 'string' ? data.error : 'Verification failed — please try again');
+        setStatus('error');
+        return;
+      }
+      if (data.reference_id) setReferenceId(data.reference_id);
+      switch (data.final_auth_result) {
+        case 'genuine':
+          setAuthResult(true);
+          setStatus('done');
+          break;
+        case 'counterfeit':
+          setAuthResult(false);
+          setStatus('done');
+          break;
+        case 'blurred':
+          setErrorMsg('Blurred scan — try again with better lighting or focus');
+          setStatus('error');
+          break;
+        default:
+          setErrorMsg('Unknown result — please try again');
+          setStatus('error');
+      }
+    } catch(e) {
+      console.error('[API]', e);
+      setErrorMsg('Network error — check your connection and try again');
+      setStatus('error');
+    }
+  };
+
+  useEffect(() => { if (status === 'processing') processAndSendAllFrames(); }, [status]);
+
+  const reset = () => {
+    capturedFramesRef.current.forEach(f => { try { f.canvas.width=0; f.canvas.height=0; } catch(_){} });
+    capturedFramesRef.current = [];
+    setCaptureCount(0);
+    setAuthResult(null);
+    setReferenceId(null);
+    setErrorMsg(null);
+    setDebugPipeline(null);
+    setStatus('capturing');
+    isRunning.current = true;
+    loop();
+  };
+
+  // ─── Render ──────────────────────────────────────────────────────────────
+
+  const guideDimen  = videoDimensions ? Math.min(videoDimensions.width, videoDimensions.height) : 3000;
+  const guideSizePx = (DEFAULT_TARGET_PX / guideDimen) * 384;
+
+  return (
+    <div className="relative w-full min-h-screen overflow-hidden bg-white" onClick={handleDoubleTap}>
+      {/* Landing page (QR-style) — shown until the user taps Scan */}
+      {!showScanner && (
+        <div className="bg-gray-100 min-h-screen">
+          {product ? (
+            ["Active", "Compromised", "Calibration", "Active_Test"].includes(product.status) ? (
+              <ActiveQRLandingPage
+                status={product.status}
+                productImages={
+                  product.productImages?.length
+                    ? product.productImages
+                    : product.companyGenericImage
+                      ? [product.companyGenericImage]
+                      : []
+                }
+                productName={product.productName}
+                productDetails={product.productDetails}
+                onScan={handleScanClick}
+                brandName={product.companyName}
+                brandLogo={product.companyLogo}
+                cobranding={product.cobranding}
+              />
+            ) : (
+              <InActiveQRLandingPage
+                status={product.status}
+                brandName={product.companyName}
+                brandLogo={product.companyLogo}
+                cobranding={product.cobranding}
+              />
+            )
+          ) : productLoadError ? (
+            <div className="flex flex-col items-center justify-center min-h-screen gap-4 px-8 text-center">
+              <p className="text-body text-black">
+                Unable to load product information. Please check your connection and refresh the page.
+              </p>
+              <button
+                onClick={() => window.location.reload()}
+                className="px-8 py-3 bg-black text-white rounded-full text-btn font-medium"
+              >
+                Refresh
+              </button>
+            </div>
+          ) : (
+            <div className="flex items-center justify-center min-h-screen">
+              <Loader className="w-8 h-8 animate-spin text-gray-400" />
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Scanner — shown after the user taps Scan */}
+      {showScanner && (
+      <div className="min-h-screen bg-gray-50">
+        <div className="max-w-md mx-auto p-4">
+          <div className="text-center mb-6">
+            {/* eslint-disable-next-line @next/next/no-img-element */}
+            <h1 className="text-2xl font-bold text-gray-800">Scan and verify</h1>
+            <p className="text-[1rem] text-gray-600 mt-1">Fit the marker perfectly in the square guide</p>
+          </div>
+
+          <div className="relative w-fit mx-auto z-50 rounded-2xl overflow-hidden bg-black shadow-lg">
+            <video ref={videoRef} className="w-96 h-96 object-cover" autoPlay playsInline muted />
+            <canvas ref={overlayRef} className="absolute top-0 left-0 w-full h-full pointer-events-none z-20" />
+            <canvas ref={canvasRef} className="hidden" />
+            {status !== 'done' && status !== 'error' && (
+              <>
+                <div className="absolute top-1/2 left-1/2 pointer-events-none z-10"
+                  style={{ width:`${guideSizePx}px`, height:`${guideSizePx}px`, transform:'translate(-50%,-50%)' }}>
+                  {/* eslint-disable-next-line @next/next/no-img-element */}
+                  <img src="/Guide.png" alt="Scanning guide" className="w-full h-full" style={{opacity:0.8}} />
+                </div>
+                <div className="absolute top-4 left-1/2 -translate-x-1/2 pointer-events-none z-30">
+                  <div className="bg-black/70 text-white px-4 py-2 rounded-full text-sm font-medium whitespace-nowrap">
+                    Fit the marker perfectly in the frame
+                  </div>
+                </div>
+              </>
+            )}
+          </div>
+
+          {zoomRange.max > zoomRange.min && (
+            <div className="mt-3 px-1">
+              <div className="flex items-center gap-3">
+                <span className="text-xs text-gray-500 w-10">Zoom</span>
+                <input type="range" min={zoomRange.min} max={zoomRange.max} step={0.1} value={zoomLevel}
+                  onChange={e => handleZoomChange(Number(e.target.value))} className="flex-1 accent-blue-600" />
+                <span className="text-xs font-mono text-gray-700 w-10 text-right">{zoomLevel.toFixed(1)}×</span>
+              </div>
+            </div>
+          )}
+
+          {status === 'capturing' && captureCount > 0 && (
+            <div className="bg-white mt-5 border border-gray-300 rounded-2xl p-4">
+              <div className="flex items-center justify-between mb-2">
+                <span className="text-sm font-semibold text-black">Capturing frames</span>
+                <span className="text-sm font-bold text-black">{captureCount}/20</span>
+              </div>
+              <div className="w-full h-2 rounded-full bg-gray-200 overflow-hidden">
+                <div className="h-full rounded-full transition-all duration-200"
+                  style={{ width:`${Math.round((captureCount/20)*100)}%`, backgroundColor:'#1CE882' }} />
+              </div>
+            </div>
+          )}
+
+          {status === 'processing' && (
+            <div className="bg-white mt-5 border border-gray-300 rounded-2xl p-4 flex items-center gap-4">
+              <div className="w-12 h-12 flex items-center justify-center">
+                <Loader className="w-8 h-8 animate-spin text-blue-500" />
+              </div>
+              <h4 className="text-[#000000] text-center font-bold text-[1.2rem]">Analyzing Marker Fingerprint</h4>
+            </div>
+          )}
+
+          {status === 'done' && authResult !== null && (
+            <div className="bg-white mt-5 border border-gray-300 rounded-2xl p-4 flex flex-col">
+              {authResult === true && (
+                <div className="flex items-center gap-4">
+                  {/* eslint-disable-next-line @next/next/no-img-element */}
+                  <img src="/genuine.svg" alt="Genuine" className="w-12 h-12 shrink-0" />
+                  <div>
+                    <h4 className="text-black font-bold text-[1.2rem]">Genuine Product</h4>
+                    <p className="text-black text-sm">This is a genuine product</p>
+                  </div>
+                </div>
+              )}
+              {authResult === false && (
+                <div className="flex items-center gap-4">
+                  {/* eslint-disable-next-line @next/next/no-img-element */}
+                  <img src="/counterfeit.svg" alt="Counterfeit" className="w-12 h-12 shrink-0" />
+                  <div>
+                    <h4 className="text-black font-bold text-[1.2rem]">Tampering Detected</h4>
+                    <p className="text-black text-sm">This product could not be verified</p>
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+
+          {status === 'error' && (
+            <div className="bg-white mt-5 border border-gray-300 rounded-2xl p-4">
+              <div className="flex items-center gap-4">
+                <div className="w-12 h-12 shrink-0 flex items-center justify-center rounded-full bg-amber-100">
+                  <RefreshCw className="w-7 h-7 text-amber-600" />
+                </div>
+                <div>
+                  <h4 className="text-black font-bold text-[1.2rem]">Scan Failed</h4>
+                  <p className="text-black text-sm">{errorMsg ?? 'Please try again'}</p>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {(status === 'done' || status === 'error') && (
+            <button onClick={reset}
+              className="mt-4 px-12 mx-auto py-4 flex justify-center items-center gap-2 text-[1rem] bg-[#02bc5f] text-white rounded-full hover:bg-green-600 transition-colors">
+              Scan Again
+            </button>
+          )}
+
+          {showDebug && (
+            <div className="mt-6 space-y-4 border-t-2 border-dashed border-gray-400 pt-4">
+              <p className="text-xs font-bold text-black uppercase tracking-widest text-center">
+                Debug panel · double-tap to hide
+              </p>
+
+              <div className="bg-white rounded-xl p-3 shadow-sm border border-gray-200 space-y-1">
+                <p className="text-xs font-medium text-black">Company: <span className="font-mono">{companyId}</span></p>
+                <p className="text-xs font-medium text-black">
+                  Size: <span className="font-mono">{markerSizeLetter}</span> → {sizeConfig.markerSize}px, border={sizeConfig.borderWidth}, align={sizeConfig.alignmentSize}px (×{sizeConfig.alignmentMultiple})
+                </p>
+                <p className="text-xs font-medium text-black">
+                  Grid: {sizeConfig.markerSize - 2 * sizeConfig.borderWidth}×{sizeConfig.markerSize - 2 * sizeConfig.borderWidth} = {(sizeConfig.markerSize - 2 * sizeConfig.borderWidth) ** 2} bits
+                </p>
+                {referenceId && <p className="text-xs font-medium text-black">Ref ID: <span className="font-mono">{referenceId}</span></p>}
+                <p className="text-xs font-medium text-black">
+                  Location: {locationRef.current ? `${locationRef.current.latitude.toFixed(4)}, ${locationRef.current.longitude.toFixed(4)}` : 'pending'}
+                </p>
+              </div>
+
+              {referenceUrl && (
+                <div className="bg-white rounded-xl p-3 shadow-sm border border-gray-200">
+                  <p className="text-xs font-bold text-black mb-2">Reference marker ({sizeConfig.alignmentSize}×{sizeConfig.alignmentSize})</p>
+                  {/* eslint-disable-next-line @next/next/no-img-element */}
+                  <img src={referenceUrl} alt="Reference" className="w-full rounded border border-gray-100" style={{ imageRendering: 'pixelated' }} />
+                </div>
+              )}
+
+              {debugPipeline ? (
+                <div className="bg-white rounded-xl p-3 shadow-sm border border-gray-200">
+                  <p className="text-xs font-bold text-black mb-2">Pipeline · frame 1</p>
+                  <div className="grid grid-cols-2 gap-2">
+                    <div>
+                      <p className="text-[10px] text-gray-500 mb-1">Captured (cropped)</p>
+                      {/* eslint-disable-next-line @next/next/no-img-element */}
+                      <img src={debugPipeline.capturedUrl} alt="Captured" className="w-full rounded border border-gray-100" style={{ imageRendering: 'pixelated' }} />
+                    </div>
+                    <div>
+                      <p className="text-[10px] text-gray-500 mb-1">Perspective ({sizeConfig.alignmentSize}px)</p>
+                      {/* eslint-disable-next-line @next/next/no-img-element */}
+                      <img src={debugPipeline.perspectiveUrl} alt="Perspective" className="w-full rounded border border-gray-100" style={{ imageRendering: 'pixelated' }} />
+                    </div>
+                    <div>
+                      <p className="text-[10px] text-gray-500 mb-1">Oriented</p>
+                      {/* eslint-disable-next-line @next/next/no-img-element */}
+                      <img src={debugPipeline.orientedUrl} alt="Oriented" className="w-full rounded border border-gray-100" style={{ imageRendering: 'pixelated' }} />
+                    </div>
+                    <div>
+                      <p className="text-[10px] text-gray-500 mb-1">ECC aligned</p>
+                      {/* eslint-disable-next-line @next/next/no-img-element */}
+                      <img src={debugPipeline.eccAlignedUrl} alt="ECC aligned" className="w-full rounded border border-gray-100" style={{ imageRendering: 'pixelated' }} />
+                    </div>
+                  </div>
+                </div>
+              ) : (status === 'done' || status === 'error') && (
+                <p className="text-xs text-gray-400 text-center">Enable debug before scanning to capture pipeline images</p>
+              )}
+            </div>
+          )}
+        </div>
+      </div>
+      )}
+    </div>
+  );
+};
+
+export default CMCompanyPage;

@@ -9,19 +9,19 @@ import {
   reverseGeocode,
   checkLocationPermission,
 } from "@/utils/location";
-import PermissionStatus from "@/components/qr/PermissionStatus";
+import PermissionStatus from "@/components/PermissionStatus";
 import CameraView from "@/components/CameraView";
 import { baseURL } from "@/utils/constants";
 import { useParams } from "next/navigation";
-import ActiveQRLandingPage from "@/components/qr/ActiveQRLandingPage";
-import InActiveQRLandingPage from "@/components/qr/InActiveQRLandingPage";
+import ActiveQRLandingPage from "@/components/ActiveQRLandingPage";
+import InActiveQRLandingPage from "@/components/InActiveQRLandingPage";
 import {
   selectBestCamera as selectBestCameraShared,
   type CameraCapabilityResult,
 } from "@/lib/camera";
-import { drawGuideMessage as drawGuideMessageShared } from "@/lib/qr/scanner-ui";
+import { drawGuideMessage as drawGuideMessageShared } from "@/lib/scanner-ui";
 import type { QRScannerResult, CameraDimensions, AuthVerdict } from "@/types/scanner";
-import { SETTINGS, MIN_CAMERA_RESOLUTION, MAX_BER_FRAMES } from "@/constants/scanner";
+import { SETTINGS, MIN_CAMERA_RESOLUTION, MAX_BER_FRAMES, ZXING_DETECTION_SIZE } from "@/constants/scanner";
 import {
   extractSlug,
   extractGridSizeFromUrl,
@@ -101,6 +101,11 @@ const QRScanner = () => {
   const overlayCanvasRef = useRef<HTMLCanvasElement>(null);
   const overlayContextRef = useRef<CanvasRenderingContext2D | null>(null);
 
+  // Detection canvas: downscaled copy fed to ZXing for fast corner-point detection only.
+  // The full-res canvasRef is still used for the actual QR crop — no quality impact.
+  const detectionCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const detectionContextRef = useRef<CanvasRenderingContext2D | null>(null);
+
   const consecutiveNoQRDetections = useRef<number>(0);
 
   // BER refs
@@ -163,11 +168,7 @@ const QRScanner = () => {
   useEffect(() => {
     (async () => {
       try {
-        const response = await fetch(`${baseURL}/company/qr-app-detail/`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ company_id: companyId }),
-        });
+        const response = await fetch(`${baseURL}/company/qr-company-details/${companyId}/`);
         if (!response.ok) {
           setCompanyLoadError(true);
           return;
@@ -792,10 +793,21 @@ const QRScanner = () => {
       const context = canvasRef.current.getContext("2d");
       context?.clearRect(0, 0, canvasRef.current.width, canvasRef.current.height);
     }
+
+    if (detectionCanvasRef.current) {
+      const context = detectionCanvasRef.current.getContext("2d");
+      context?.clearRect(0, 0, detectionCanvasRef.current.width, detectionCanvasRef.current.height);
+    }
   };
 
   const resetState = () => {
     shouldContinueProcessing.current = true;
+    // Kill any pending frame from the previous scan so re-scan starts one clean loop.
+    if (animationFrameId.current) {
+      cancelAnimationFrame(animationFrameId.current);
+      animationFrameId.current = null;
+    }
+    lastProcessedTime.current = 0;
     consecutiveNoQRDetections.current = 0;
     capabilitiesRetryAttempted.current = false;
     setError(null);
@@ -897,6 +909,16 @@ const QRScanner = () => {
     }
   };
 
+  // Schedules the next frame, guaranteeing only ONE rAF loop is ever pending.
+  // The video fires several ready events (loadedmetadata/loadeddata/play/canplay)
+  // and each — plus every re-scan — used to start its own self-rescheduling chain,
+  // so frameCount advanced multiple times per tick (progress jumped 30/60/90 on
+  // re-scan). Cancelling the prior pending frame collapses them into one loop.
+  const scheduleNextFrame = () => {
+    if (animationFrameId.current) cancelAnimationFrame(animationFrameId.current);
+    animationFrameId.current = requestAnimationFrame(processFrame);
+  };
+
   const processFrame = async () => {
     if (
       !shouldContinueProcessing.current ||
@@ -912,7 +934,7 @@ const QRScanner = () => {
       currentTime - lastProcessedTime.current <
       SETTINGS.FRAME_PROCESSING_INTERVAL
     ) {
-      animationFrameId.current = requestAnimationFrame(processFrame);
+      scheduleNextFrame();
       return;
     }
 
@@ -921,7 +943,7 @@ const QRScanner = () => {
 
     if (!canvasContext.current) {
       processingRef.current = false;
-      animationFrameId.current = requestAnimationFrame(processFrame);
+      scheduleNextFrame();
       return;
     }
 
@@ -937,21 +959,45 @@ const QRScanner = () => {
       }
       canvasContext.current.drawImage(video, 0, 0);
 
-      const imageData = canvasContext.current.getImageData(
-        0,
-        0,
-        video.videoWidth,
-        video.videoHeight,
+      // Downscale to detection canvas for ZXing — faster scan, same corner-point accuracy.
+      // The full-res canvasRef is preserved for the crop below; no noise quality impact.
+      const detScale = Math.min(
+        ZXING_DETECTION_SIZE / video.videoWidth,
+        ZXING_DETECTION_SIZE / video.videoHeight,
       );
+      const detW = Math.round(video.videoWidth * detScale);
+      const detH = Math.round(video.videoHeight * detScale);
+      if (!detectionCanvasRef.current) {
+        detectionCanvasRef.current = document.createElement("canvas");
+      }
+      const detCanvas = detectionCanvasRef.current;
+      if (detCanvas.width !== detW || detCanvas.height !== detH) {
+        detCanvas.width = detW;
+        detCanvas.height = detH;
+        detectionContextRef.current = detCanvas.getContext("2d");
+      }
+      if (!detectionContextRef.current) {
+        detectionContextRef.current = detCanvas.getContext("2d");
+      }
+      detectionContextRef.current!.drawImage(video, 0, 0, detW, detH);
+      const smallImageData = detectionContextRef.current!.getImageData(0, 0, detW, detH);
 
       if (!shouldContinueProcessing.current) {
         return;
       }
 
-      const result = await scanWithZxingWasm(imageData);
-      if (!result) {
+      const detResult = await scanWithZxingWasm(smallImageData);
+      if (!detResult) {
         throw new Error("No QR code found");
       }
+      // Scale corner points back to full-res coordinates for cropping and size checks.
+      const result: QRScannerResult = {
+        data: detResult.data,
+        cornerPoints: detResult.cornerPoints.map((p) => ({
+          x: p.x / detScale,
+          y: p.y / detScale,
+        })),
+      };
 
       if (overlayCanvasRef.current && overlayContextRef.current) {
         const overlay = overlayCanvasRef.current;
@@ -963,6 +1009,10 @@ const QRScanner = () => {
           overlay.height = video.videoHeight;
         }
         overlayContextRef.current.clearRect(0, 0, overlay.width, overlay.height);
+        if (frameCount.current > 0 && frameCount.current < MAX_BER_FRAMES) {
+          const prog = Math.round((frameCount.current / MAX_BER_FRAMES) * 100);
+          drawGuideMessage(overlayContextRef.current, `Scanning... ${prog}%`, video.videoWidth, video.videoHeight, "#037a3f", prog);
+        }
       }
 
       if (
@@ -1202,6 +1252,10 @@ const QRScanner = () => {
           overlayCanvasRef.current.width,
           overlayCanvasRef.current.height,
         );
+        if (frameCount.current > 0 && frameCount.current < MAX_BER_FRAMES && videoRef.current) {
+          const prog = Math.round((frameCount.current / MAX_BER_FRAMES) * 100);
+          drawGuideMessage(overlayContextRef.current, `Scanning... ${prog}%`, videoRef.current.videoWidth, videoRef.current.videoHeight, "#037a3f", prog);
+        }
       }
       if (
         (err as Error).message !== "No QR code found" &&
@@ -1212,7 +1266,7 @@ const QRScanner = () => {
     } finally {
       processingRef.current = false;
       if (shouldContinueProcessing.current) {
-        animationFrameId.current = requestAnimationFrame(processFrame);
+        scheduleNextFrame();
       }
     }
   };

@@ -79,7 +79,7 @@ export async function sendBatch(
     body.longitude = location.longitude;
   }
 
-  const resp = await fetch(`${baseURL}/fingerprints/qr-details/frames/`, {
+  const resp = await fetch(`${baseURL}/fingerprints/qr-authentication/`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body),

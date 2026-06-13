@@ -59,6 +59,7 @@ export function generateReferenceQRCanvas(url: string): HTMLCanvasElement {
 export function eccAlignFullQR(
   refCanvas: HTMLCanvasElement,
   inputCanvas: HTMLCanvasElement,
+  warpSize: number = WARP_SIZE, // override for non-QR symbols (e.g. DM at 720)
 ): HTMLCanvasElement {
   // eslint-disable-next-line @typescript-eslint/no-explicit-any -- OpenCV loaded at runtime via WASM
   const cv = (window as any).cv;
@@ -79,7 +80,7 @@ export function eccAlignFullQR(
     inputMat = cv.imread(inputCanvas);
 
     inputResized = new cv.Mat();
-    cv.resize(inputMat, inputResized, new cv.Size(WARP_SIZE, WARP_SIZE));
+    cv.resize(inputMat, inputResized, new cv.Size(warpSize, warpSize));
 
     refGray = new cv.Mat();
     cv.cvtColor(refMat, refGray, cv.COLOR_RGBA2GRAY);
@@ -94,8 +95,8 @@ export function eccAlignFullQR(
 
     const criteria = new cv.TermCriteria(
       cv.TERM_CRITERIA_EPS | cv.TERM_CRITERIA_COUNT,
-      200,
-      1e-3,
+      50,
+      1e-2,
     );
 
     let eccOk = false;
@@ -122,7 +123,7 @@ export function eccAlignFullQR(
         inputResized,
         alignedMat,
         warpMatrix,
-        new cv.Size(WARP_SIZE, WARP_SIZE),
+        new cv.Size(warpSize, warpSize),
         cv.INTER_LINEAR | cv.WARP_INVERSE_MAP,
       );
     } else {
@@ -135,9 +136,9 @@ export function eccAlignFullQR(
   } catch (e) {
     console.error("[eccAlignFullQR] error:", e);
     const fallback = document.createElement("canvas");
-    fallback.width = WARP_SIZE;
-    fallback.height = WARP_SIZE;
-    fallback.getContext("2d")!.drawImage(inputCanvas, 0, 0, WARP_SIZE, WARP_SIZE);
+    fallback.width = warpSize;
+    fallback.height = warpSize;
+    fallback.getContext("2d")!.drawImage(inputCanvas, 0, 0, warpSize, warpSize);
     return fallback;
   } finally {
     [
@@ -184,7 +185,12 @@ export function extractNoise324(alignedQR: HTMLCanvasElement): HTMLCanvasElement
 }
 
 // Adaptive-threshold binarize a canvas using OpenCV.
-export function binarizeCanvas(canvas: HTMLCanvasElement): HTMLCanvasElement {
+// blockSize/C default to QR's tuning (11, 3); DM passes (17, 1).
+export function binarizeCanvas(
+  canvas: HTMLCanvasElement,
+  blockSize: number = 11,
+  C: number = 3,
+): HTMLCanvasElement {
   // eslint-disable-next-line @typescript-eslint/no-explicit-any -- OpenCV loaded at runtime via WASM
   const cv = (window as any).cv;
 
@@ -204,8 +210,8 @@ export function binarizeCanvas(canvas: HTMLCanvasElement): HTMLCanvasElement {
       255,
       cv.ADAPTIVE_THRESH_GAUSSIAN_C,
       cv.THRESH_BINARY,
-      11,
-      3,
+      blockSize,
+      C,
     );
     const out = document.createElement("canvas");
     cv.imshow(out, dst);

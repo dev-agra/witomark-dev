@@ -8,6 +8,8 @@ interface Props {
   backCameraDevices: MediaDeviceInfo[];
   selectedDeviceId: string | null;
   onDeviceChange: (id: string) => void;
+  // DM-only: show the Data Matrix warp-size input (px). Omitted for QR.
+  showDmWarp?: boolean;
 }
 
 export default function DebugPanel({
@@ -16,8 +18,10 @@ export default function DebugPanel({
   backCameraDevices,
   selectedDeviceId,
   onDeviceChange,
+  showDmWarp = false,
 }: Props) {
-  const { logs, extractionImages, qrSizeRange, setQRSizeRange } = useDebug();
+  const { logs, extractionImages, qrSizeRange, setQRSizeRange, dmWarpSize, setDmWarpSize } =
+    useDebug();
 
   return (
     <div className="mt-4 p-4 bg-gray-900 text-white text-xs rounded-xl space-y-4">
@@ -74,6 +78,25 @@ export default function DebugPanel({
           ))}
         </div>
       </div>
+
+      {/* DM warp size (Data Matrix only) */}
+      {showDmWarp && (
+        <div>
+          <label className="block mb-1 font-semibold text-gray-300">
+            DM Warp Size (px)
+          </label>
+          <input
+            type="number"
+            step={18}
+            value={dmWarpSize}
+            onChange={(e) => setDmWarpSize(parseInt(e.target.value) || 0)}
+            className="w-full bg-gray-800 text-white p-1.5 rounded text-center"
+          />
+          <p className="text-gray-500 mt-0.5 text-[9px]">
+            720 = 18 modules × 40px. Use multiples of 18 to keep modules whole.
+          </p>
+        </div>
+      )}
 
       {/* Extraction images */}
       {Object.values(extractionImages).some(Boolean) && (

@@ -1,0 +1,1777 @@
+"use client";
+
+import React, { useRef, useState, useEffect } from "react";
+import { Loader } from "lucide-react";
+
+import {
+  getUserLocation,
+  type Coordinates,
+  reverseGeocode,
+  checkLocationPermission,
+} from "@/utils/location";
+import PermissionStatus from "@/components/PermissionStatus";
+import CameraView from "@/components/CameraView";
+import { baseURL } from "@/utils/constants";
+import { useParams } from "next/navigation";
+import ActiveQRLandingPage from "@/components/ActiveQRLandingPage";
+import InActiveQRLandingPage from "@/components/InActiveQRLandingPage";
+import {
+  selectBestCamera as selectBestCameraShared,
+  type CameraCapabilityResult,
+} from "@/lib/camera";
+import { drawGuideMessage as drawGuideMessageShared } from "@/lib/scanner-ui";
+import type { QRScannerResult, CameraDimensions, AuthVerdict } from "@/types/scanner";
+import { SETTINGS, MIN_CAMERA_RESOLUTION, MAX_BER_FRAMES, ZXING_DETECTION_SIZE, DM_WARP_SIZE } from "@/constants/scanner";
+import {
+  extractSlug,
+  parseParts,
+  gridDimForLetter,
+} from "@/lib/dm-validation";
+import {
+  applyPerspectiveCorrection,
+  eccAlignFullQR,
+  binarizeCanvas,
+  resizeToGridSize,
+  extractBinaryArray,
+} from "@/lib/qr-processing";
+import { extractNoiseDM, generateReferenceDMCanvas } from "@/lib/dm-processing";
+import { sendDMBatch } from "@/lib/dm-frame-api";
+import { useDebug } from "@/lib/debug-context";
+import DebugPanel from "@/components/DebugPanel";
+
+// OpenCV is loaded at runtime via a CDN script tag; its API has no bundled types.
+// TODO (security): serve opencv.js from public/ and verify with a static SRI hash
+//   instead of relying on the CDN. Same applies to the zxing-wasm CDN script below.
+declare global {
+  interface Window {
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    cv: any;
+    ZXingWASM: {
+      setZXingModuleOverrides: (config: {
+        locateFile: (path: string) => string;
+      }) => void;
+      readBarcodesFromImageData: (
+        imageData: ImageData,
+        options: { tryHarder?: boolean; formats?: string[] },
+      ) => Promise<
+        Array<{
+          text: string;
+          position: {
+            topLeft: { x: number; y: number };
+            topRight: { x: number; y: number };
+            bottomLeft: { x: number; y: number };
+            bottomRight: { x: number; y: number };
+          };
+        }>
+      >;
+    };
+  }
+}
+
+const QRScanner = () => {
+  const [error, setError] = useState<string | null>(null);
+  const [dimen, setDimen] = useState<CameraDimensions | null>(null);
+  const idealResolutionRef = useRef<number>(3000);
+  const [showScanner, setShowScanner] = useState<boolean>(false);
+  const [company, setCompany] = useState<{
+    companyName: string | null;
+    companyLogo: string | null;
+    heroImage: string | null;
+    cobranding: boolean;
+  } | null>(null);
+  const [companyLoadError, setCompanyLoadError] = useState<boolean>(false);
+
+  const companyId = (useParams().company_code as string) ?? "";
+
+  const [zoomLevel, setZoomLevel] = useState(() => SETTINGS.INITIAL_ZOOM_LEVEL);
+  const savedZoomLevel = zoomLevel;
+
+  const zxingWasmLib = useRef<typeof window.ZXingWASM | null>(null);
+  const openCVLoadedRef = useRef(false);
+
+  const videoRef = useRef<HTMLVideoElement>(null);
+  const canvasRef = useRef<HTMLCanvasElement>(null);
+  const processingRef = useRef(false);
+  const animationFrameId = useRef<number | null>(null);
+  const shouldContinueProcessing = useRef(true);
+  const canvasContext = useRef<CanvasRenderingContext2D | null>(null);
+  const lastProcessedTime = useRef<number>(0);
+  const overlayCanvasRef = useRef<HTMLCanvasElement>(null);
+  const overlayContextRef = useRef<CanvasRenderingContext2D | null>(null);
+
+  // Detection canvas: downscaled copy fed to ZXing for fast corner-point detection only.
+  // The full-res canvasRef is still used for the actual QR crop — no quality impact.
+  const detectionCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const detectionContextRef = useRef<CanvasRenderingContext2D | null>(null);
+
+  const consecutiveNoQRDetections = useRef<number>(0);
+
+  // BER refs
+  const referenceQRRef = useRef<HTMLCanvasElement | null>(null);
+  const gridSizeRef = useRef<number>(48); // DM noise grid default (no letter in the company flow)
+
+  // Hybrid refs
+  const frameCount = useRef<number>(0);
+  const storedFramesRef = useRef<
+    { canvas: HTMLCanvasElement; cornerPoints: { x: number; y: number }[]; qrData: string }[]
+  >([]);
+  const scannedQRDataRef = useRef<string>("");
+  const pendingQRDataRef = useRef<string>("");
+  const pendingFramesRef = useRef<
+    { canvas: HTMLCanvasElement; cornerPoints: { x: number; y: number }[]; qrData: string }[]
+  >([]);
+
+  // Config state
+  const referenceLoadPromiseRef = useRef<Promise<void> | null>(null);
+
+  const locationRef = useRef<Coordinates | null>(null);
+  const locationReadyRef = useRef<Promise<void>>(Promise.resolve());
+
+  const [postScanStatus, setPostScanStatus] = useState({
+    stage: "",
+    progress: 0,
+    isProcessing: false,
+  });
+
+  const [authResult, setAuthResult] = useState<AuthVerdict>(null);
+  const [scanErrorMessage, setScanErrorMessage] = useState<string | null>(null);
+  const [referenceId, setReferenceId] = useState<string | null>(null);
+
+  const [showScanAgain, setShowScanAgain] = useState(false);
+  const [backCameraDevices, setBackCameraDevices] = useState<MediaDeviceInfo[]>([]);
+  const [selectedDeviceId, setSelectedDeviceId] = useState<string | null>(null);
+  const [uiSelectedDeviceId, setUiSelectedDeviceId] = useState<string | null>(null);
+  const [cameraCapabilities, setCameraCapabilities] = useState<
+    Array<{
+      deviceId: string;
+      label: string;
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any -- MediaTrackCapabilities doesn't cover vendor extensions (zoom, torch, focusMode)
+      capabilities: any;
+      score: number;
+      error?: string;
+    }>
+  >([]);
+  const [locationPermissionDenied, setLocationPermissionDenied] = useState<boolean>(false);
+  const [cameraPermissionDenied, setCameraPermissionDenied] = useState<boolean>(false);
+  const capabilitiesRetryAttempted = useRef<boolean>(false);
+  const [isFlashOn, setIsFlashOn] = useState<boolean>(false);
+  const [slowNetworkWarning, setSlowNetworkWarning] = useState<boolean>(false);
+  const [cameraResolutionTooLow, setCameraResolutionTooLow] = useState<boolean>(false);
+  const [showRetryButton, setShowRetryButton] = useState<boolean>(false);
+
+  const { isDebug, setExtractionImages, qrSizeRangeRef, addLog, qaSettings } = useDebug();
+
+  // ---- Company fetch ----
+
+  useEffect(() => {
+    (async () => {
+      try {
+        const response = await fetch(`${baseURL}/company/dm-company-details/${companyId}/`);
+        if (!response.ok) {
+          setCompanyLoadError(true);
+          return;
+        }
+        const data = await response.json();
+        setCompany({
+          companyName: data.name ?? null,
+          companyLogo: data.company_logo ?? null,
+          heroImage: data.generic_landing_page_image ?? null,
+          cobranding: data.cobranding ?? true,
+        });
+      } catch (err) {
+        console.error("Error fetching company:", err);
+        setCompanyLoadError(true);
+      }
+    })();
+  }, []); // eslint-disable-line react-hooks/exhaustive-deps -- companyId is stable for the lifetime of this page
+
+  const handleScanClick = () => {
+    setShowScanner(true);
+  };
+
+  // ---- Initialization ----
+
+  const openCVInit = () => {
+    if (openCVLoadedRef.current) return;
+    openCVLoadedRef.current = true;
+
+    if (window.cv && window.cv.onRuntimeInitialized) {
+      return;
+    }
+
+    const script = document.createElement("script");
+    // TODO (security §1.1): move opencv.js to public/ and add an integrity= SRI hash
+    script.src = "https://docs.opencv.org/4.8.0/opencv.js";
+    script.async = true;
+    script.onload = () => {
+      if (window.cv) {
+        window.cv.onRuntimeInitialized = () => {};
+      }
+    };
+
+    document.body.appendChild(script);
+
+    return () => {
+      document.body.removeChild(script);
+    };
+  };
+
+  const zxingWasmInit = () => {
+    if (zxingWasmLib.current) return;
+
+    const script = document.createElement("script");
+    // TODO (security §1.1): move zxing-wasm to public/ and add an integrity= SRI hash
+    script.src =
+      "https://cdn.jsdelivr.net/npm/zxing-wasm@1.2.11/dist/iife/full/index.js";
+    script.async = true;
+    script.onload = () => {
+      if (window.ZXingWASM) {
+        window.ZXingWASM.setZXingModuleOverrides({
+          locateFile: (path: string) =>
+            `https://cdn.jsdelivr.net/npm/zxing-wasm@1.2.11/dist/full/${path}`,
+        });
+        zxingWasmLib.current = window.ZXingWASM;
+      }
+    };
+    script.onerror = () => {
+      console.error("Failed to load zxing-wasm from CDN");
+      handleError(
+        "Scanner could not start. Please check your connection and refresh the page.",
+        "zxing_load_failed",
+      );
+    };
+    document.body.appendChild(script);
+  };
+
+  // ---- Effects ----
+
+  useEffect(() => {
+    const ensureLocationPermission = async () => {
+      const hasAccess = await checkLocationPermission();
+      if (!hasAccess) {
+        setLocationPermissionDenied(true);
+        // Also check camera so both can be shown together if both are denied
+        try {
+          const camPerm = await navigator.permissions.query({ name: "camera" as PermissionName });
+          if (camPerm.state === "denied") setCameraPermissionDenied(true);
+        } catch { /* permissions API unavailable — setupCamera catch handles it */ }
+      } else {
+        setLocationPermissionDenied(false);
+      }
+      return hasAccess;
+    };
+
+    if (showScanner) {
+      // Start loading OpenCV and ZXing immediately — don't wait for location
+      // permission. On slow devices (e.g. S24 Ultra), WASM compilation can take
+      // 10–20s; starting early ensures it's ready by the time frames are processed.
+      openCVInit();
+      zxingWasmInit();
+
+      ensureLocationPermission().then((hasLocation) => {
+        if (!hasLocation) {
+          console.error("Cannot proceed without location permission");
+          return;
+        }
+
+        setupCamera();
+        locationReadyRef.current = initLocation();
+
+        if (canvasRef.current) {
+          canvasContext.current = canvasRef.current.getContext("2d");
+        }
+
+        if (overlayCanvasRef.current) {
+          overlayContextRef.current = overlayCanvasRef.current.getContext("2d");
+        }
+      });
+    } else {
+      cleanup();
+    }
+  }, [showScanner]); // eslint-disable-line react-hooks/exhaustive-deps -- intentional: setupCamera/cleanup use refs, not state
+
+  useEffect(() => {
+    if (!showScanner) return;
+
+    const video = videoRef.current;
+    if (!video) return;
+
+    const handleVideoReady = () => {
+      if (video.readyState >= video.HAVE_ENOUGH_DATA) {
+        if (video.videoWidth > 0 && video.videoHeight > 0) {
+          setDimen({
+            width: video.videoWidth,
+            height: video.videoHeight,
+          });
+        }
+
+        shouldContinueProcessing.current = true;
+        processFrame();
+
+        if (
+          cameraCapabilities.length === 0 &&
+          !capabilitiesRetryAttempted.current
+        ) {
+          capabilitiesRetryAttempted.current = true;
+          setTimeout(async () => {
+            if (
+              cameraCapabilities.length === 0 &&
+              videoRef.current?.srcObject
+            ) {
+              const stream = videoRef.current.srcObject as MediaStream;
+              const track = stream.getVideoTracks()[0];
+              const capabilities = track.getCapabilities();
+              const settings = track.getSettings();
+
+              const mediaDevices = await navigator.mediaDevices.enumerateDevices();
+              const currentDevice = mediaDevices.find(
+                (d) => d.deviceId === settings.deviceId,
+              );
+
+              if (currentDevice) {
+                setCameraCapabilities([
+                  {
+                    deviceId: currentDevice.deviceId,
+                    label: currentDevice.label,
+                    capabilities: capabilities,
+                    score: 0,
+                    error: undefined,
+                  },
+                ]);
+              }
+            }
+          }, 1000);
+        }
+      }
+    };
+
+    video.addEventListener("loadedmetadata", handleVideoReady);
+    video.addEventListener("loadeddata", handleVideoReady);
+    video.addEventListener("play", handleVideoReady);
+    video.addEventListener("canplay", handleVideoReady);
+
+    if (video.readyState >= video.HAVE_ENOUGH_DATA) {
+      if (video.videoWidth > 0 && video.videoHeight > 0) {
+        setDimen({
+          width: video.videoWidth,
+          height: video.videoHeight,
+        });
+      }
+      shouldContinueProcessing.current = true;
+      processFrame();
+    }
+
+    return () => {
+      video.removeEventListener("loadedmetadata", handleVideoReady);
+      video.removeEventListener("loadeddata", handleVideoReady);
+      video.removeEventListener("play", handleVideoReady);
+      video.removeEventListener("canplay", handleVideoReady);
+      cleanup();
+    };
+  }, [showScanner]); // eslint-disable-line react-hooks/exhaustive-deps -- processFrame/cleanup read refs only; cameraCapabilities read via closure is intentional
+
+  useEffect(() => {
+    if (selectedDeviceId) {
+      changeStream(selectedDeviceId);
+    }
+  }, [selectedDeviceId]); // eslint-disable-line react-hooks/exhaustive-deps -- changeStream uses refs only
+
+  useEffect(() => {
+    if (canvasRef.current) {
+      canvasContext.current = canvasRef.current.getContext("2d");
+    }
+  }, []);
+
+  useEffect(() => {
+    if (overlayCanvasRef.current) {
+      overlayContextRef.current = overlayCanvasRef.current.getContext("2d");
+    }
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      cleanup();
+    };
+  }, []); // eslint-disable-line react-hooks/exhaustive-deps -- cleanup-on-unmount; intentionally empty deps
+
+  // ---- Camera Functions ----
+
+  const selectBestCamera = async (
+    devices: MediaDeviceInfo[],
+  ): Promise<{ deviceId: string; zoomOverride: number | null }> => {
+    const result = await selectBestCameraShared(
+      devices,
+      (results: CameraCapabilityResult[]) => {
+        setCameraCapabilities(
+          results.map((r) => ({
+            deviceId: r.deviceId,
+            label: r.label,
+            capabilities: r.capabilities,
+            score: 0,
+            error: r.error,
+          })),
+        );
+      },
+      (message, reason) => handleError(message, reason),
+    );
+    if (result.deviceId) {
+      if (result.maxResolution !== null) {
+        idealResolutionRef.current = result.maxResolution;
+      }
+    }
+    return { deviceId: result.deviceId, zoomOverride: result.zoomOverride };
+  };
+
+  const setupCamera = async () => {
+    try {
+      const initialConstraints = {
+        video: {
+          facingMode: "environment",
+          width: { ideal: idealResolutionRef.current },
+          height: { ideal: idealResolutionRef.current },
+        },
+      };
+
+      const mediaStream = await navigator.mediaDevices.getUserMedia(initialConstraints);
+
+      const mediaDevices = await navigator.mediaDevices.enumerateDevices();
+      const filteredDevices = mediaDevices.filter(
+        (device) =>
+          device.kind === "videoinput" &&
+          device.label.toLowerCase().includes("back"),
+      );
+
+      setBackCameraDevices(filteredDevices);
+
+      let deviceId: string | null = null;
+      let zoomToApply = savedZoomLevel;
+
+      if (filteredDevices.length > 0) {
+        mediaStream.getTracks().forEach((track) => track.stop());
+
+        try {
+          const { deviceId: bestId, zoomOverride } = await selectBestCamera(filteredDevices);
+          if (!bestId) return;
+          deviceId = bestId;
+          if (zoomOverride !== null) {
+            zoomToApply = zoomOverride;
+          }
+        } catch (capabilityError) {
+          console.error("Error fetching camera capabilities:", capabilityError);
+          deviceId = filteredDevices[0].deviceId;
+        }
+
+        const constraints = {
+          video: {
+            deviceId: { exact: deviceId as string },
+            width: { ideal: idealResolutionRef.current },
+            height: { ideal: idealResolutionRef.current },
+          },
+        };
+
+        const newStream = await navigator.mediaDevices.getUserMedia(constraints);
+
+        if (videoRef.current) {
+          videoRef.current.srcObject = newStream;
+        }
+      } else {
+        if (videoRef.current) {
+          videoRef.current.srcObject = mediaStream;
+        }
+      }
+
+      const video = videoRef.current;
+      if (!video) return;
+
+      // Defer capability reads until the video is playing — on iOS/Safari,
+      // getCapabilities() returns empty until the track is active.
+      video.onloadedmetadata = async () => {
+        video.play().catch(() => {});
+
+        const activeStream = video.srcObject as MediaStream;
+        if (!activeStream) return;
+
+        const track = activeStream.getVideoTracks()[0];
+
+        const onTrackInterrupted = () => {
+          if (!shouldContinueProcessing.current) return;
+          shouldContinueProcessing.current = false;
+          setShowRetryButton(true);
+          handleError("Camera unavailable. Please close other apps using the camera and tap Retry.", "camera_interrupted");
+        };
+        track.onmute = onTrackInterrupted;
+        track.onended = onTrackInterrupted;
+
+        const capabilities = track.getCapabilities();
+
+        if (cameraCapabilities.length === 0 && filteredDevices.length > 0) {
+          const currentDeviceId = track.getSettings().deviceId;
+          const currentDevice = filteredDevices.find(
+            (d) => d.deviceId === currentDeviceId,
+          );
+          if (currentDevice) {
+            setCameraCapabilities([
+              {
+                deviceId: currentDevice.deviceId,
+                label: currentDevice.label,
+                capabilities: capabilities,
+                score: 0,
+                error: undefined,
+              },
+            ]);
+          }
+        }
+
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any -- zoom is a vendor extension not in the standard MediaTrackCapabilities type
+        const maxZoom = (capabilities as any).zoom?.max ?? zoomToApply;
+        if ("zoom" in capabilities) {
+          await track
+            .applyConstraints({
+              // eslint-disable-next-line @typescript-eslint/no-explicit-any -- zoom constraint is a vendor extension
+              advanced: [{ zoom: Math.min(zoomToApply, maxZoom) } as any],
+            })
+            .catch(() => {});
+          setZoomLevel(Math.min(zoomToApply, maxZoom));
+        }
+
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any -- focusMode is a vendor extension
+        if ((capabilities as any).focusMode) {
+          try {
+            // eslint-disable-next-line @typescript-eslint/no-explicit-any
+            const focusModes = (capabilities as any).focusMode;
+            if (focusModes.includes("continuous")) {
+              await track.applyConstraints({
+                // eslint-disable-next-line @typescript-eslint/no-explicit-any
+                advanced: [{ focusMode: "continuous" } as any],
+              });
+            } else if (focusModes.includes("single-shot")) {
+              await track.applyConstraints({
+                // eslint-disable-next-line @typescript-eslint/no-explicit-any
+                advanced: [{ focusMode: "single-shot" } as any],
+              });
+            }
+          } catch (err) {
+            console.error("Failed to apply focus mode:", err);
+          }
+        }
+
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any -- torch is a vendor extension
+        if ((capabilities as any).torch) {
+          try {
+            await track.applyConstraints({
+              // eslint-disable-next-line @typescript-eslint/no-explicit-any
+              advanced: [{ torch: false } as any],
+            });
+            setIsFlashOn(false);
+          } catch (err) {
+            console.error("Failed to set flash default:", err);
+          }
+        }
+
+        const settings = track.getSettings();
+        const w = settings.width;
+        const h = settings.height;
+
+        if (
+          w !== undefined &&
+          h !== undefined &&
+          Math.min(w, h) < (qaSettings.forceResolutionTooLow ? 999999 : MIN_CAMERA_RESOLUTION)
+        ) {
+          activeStream.getTracks().forEach((t) => t.stop());
+          video.srcObject = null;
+          setCameraResolutionTooLow(true);
+          return;
+        }
+
+        setDimen({ width: w ?? 0, height: h ?? 0 });
+
+        if (deviceId) {
+          setUiSelectedDeviceId(deviceId);
+        }
+      };
+    } catch (err) {
+      if (err instanceof Error && err.name === "NotAllowedError") {
+        setCameraPermissionDenied(true);
+      } else if (err instanceof Error && err.name === "NotReadableError") {
+        setShowRetryButton(true);
+        handleError("Camera unavailable. Please close other apps using the camera and tap Retry.", "camera_in_use");
+      } else {
+        setShowRetryButton(true);
+        handleError("Camera unavailable. Please close other apps using the camera and tap Retry.", "camera-access-error");
+      }
+    }
+  };
+
+  const changeStream = async (deviceId: string) => {
+    try {
+      if (isFlashOn && videoRef.current?.srcObject) {
+        try {
+          const oldStream = videoRef.current.srcObject as MediaStream;
+          const oldVideoTrack = oldStream.getVideoTracks()[0];
+          if (oldVideoTrack) {
+            await oldVideoTrack.applyConstraints({
+              // eslint-disable-next-line @typescript-eslint/no-explicit-any
+              advanced: [{ torch: false } as any],
+            });
+          }
+        } catch (err) {
+          console.error("Failed to turn off flash during stream change:", err);
+        }
+        setIsFlashOn(false);
+      }
+
+      const videoConstraints: MediaTrackConstraints = {
+        deviceId: { exact: deviceId },
+        width: { ideal: idealResolutionRef.current },
+        height: { ideal: idealResolutionRef.current },
+      };
+
+      if (videoRef.current?.srcObject) {
+        const oldStream = videoRef.current.srcObject as MediaStream;
+        oldStream.getTracks().forEach((track) => track.stop());
+      }
+
+      const mediaStream = await navigator.mediaDevices.getUserMedia({
+        video: videoConstraints,
+        audio: false,
+      });
+
+      const video = videoRef.current;
+      if (!video) return;
+      video.srcObject = mediaStream;
+
+      video.onloadedmetadata = async () => {
+        video.play().catch(() => {});
+
+        const track = mediaStream.getVideoTracks()[0];
+        const capabilities = track.getCapabilities();
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        const maxZoom = (capabilities as any).zoom?.max ?? savedZoomLevel;
+
+        if ("zoom" in capabilities) {
+          await track
+            .applyConstraints({
+              // eslint-disable-next-line @typescript-eslint/no-explicit-any
+              advanced: [{ zoom: Math.min(savedZoomLevel, maxZoom) } as any],
+            })
+            .catch(() => {});
+          setZoomLevel(Math.min(savedZoomLevel, maxZoom));
+        }
+
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        if ((capabilities as any).focusMode) {
+          try {
+            // eslint-disable-next-line @typescript-eslint/no-explicit-any
+            const focusModes = (capabilities as any).focusMode;
+            if (focusModes.includes("continuous")) {
+              await track.applyConstraints({
+                // eslint-disable-next-line @typescript-eslint/no-explicit-any
+                advanced: [{ focusMode: "continuous" } as any],
+              });
+            } else if (focusModes.includes("single-shot")) {
+              await track.applyConstraints({
+                // eslint-disable-next-line @typescript-eslint/no-explicit-any
+                advanced: [{ focusMode: "single-shot" } as any],
+              });
+            }
+          } catch (err) {
+            console.error("[Camera Switch] Failed to apply focus mode:", err);
+          }
+        }
+
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        if ((capabilities as any).torch) {
+          try {
+            await track.applyConstraints({
+              // eslint-disable-next-line @typescript-eslint/no-explicit-any
+              advanced: [{ torch: false } as any],
+            });
+            setIsFlashOn(false);
+          } catch (err) {
+            console.error("Failed to set flash after camera change:", err);
+          }
+        }
+
+        const settings = track.getSettings();
+        const w = settings.width;
+        const h = settings.height;
+
+        if (
+          w !== undefined &&
+          h !== undefined &&
+          Math.min(w, h) < (qaSettings.forceResolutionTooLow ? 999999 : MIN_CAMERA_RESOLUTION)
+        ) {
+          mediaStream.getTracks().forEach((t) => t.stop());
+          video.srcObject = null;
+          setCameraResolutionTooLow(true);
+          return;
+        }
+
+        setDimen({ width: w ?? 0, height: h ?? 0 });
+      };
+    } catch (err) {
+      console.error("Failed to start video stream:", err);
+      const name = (err as Error).name;
+      if (name === "NotAllowedError" || name === "PermissionDeniedError") {
+        setCameraPermissionDenied(true);
+      }
+    }
+  };
+
+  const stopCamera = async () => {
+    try {
+      await cleanup();
+    } finally {
+      setShowScanAgain(true);
+    }
+  };
+
+  const startNewScan = async () => {
+    try {
+      setShowScanAgain(false);
+      resetState();
+
+      requestAnimationFrame(() => {
+        if (videoRef.current) {
+          setupCamera();
+        } else {
+          setTimeout(startNewScan, 100);
+        }
+      });
+    } catch {
+      handleError("Something went wrong. Please try again.", "processing_error");
+    }
+  };
+
+  const handleScanAgain = async () => {
+    await startNewScan();
+  };
+
+  const cleanup = async () => {
+    shouldContinueProcessing.current = false;
+    processingRef.current = false;
+
+    if (animationFrameId.current) {
+      cancelAnimationFrame(animationFrameId.current);
+      animationFrameId.current = null;
+    }
+
+    if (isFlashOn && videoRef.current?.srcObject) {
+      try {
+        const stream = videoRef.current.srcObject as MediaStream;
+        const videoTrack = stream.getVideoTracks()[0];
+        if (videoTrack) {
+          await videoTrack.applyConstraints({
+            // eslint-disable-next-line @typescript-eslint/no-explicit-any
+            advanced: [{ torch: false } as any],
+          });
+        }
+      } catch (err) {
+        console.error("Failed to turn off flash during cleanup:", err);
+      }
+      setIsFlashOn(false);
+    }
+
+    if (videoRef.current?.srcObject) {
+      const stream = videoRef.current.srcObject as MediaStream;
+      stream.getTracks().forEach((track) => track.stop());
+      videoRef.current.srcObject = null;
+    }
+
+    if (overlayCanvasRef.current && overlayContextRef.current) {
+      overlayContextRef.current.clearRect(
+        0,
+        0,
+        overlayCanvasRef.current.width,
+        overlayCanvasRef.current.height,
+      );
+    }
+
+    if (canvasRef.current) {
+      const context = canvasRef.current.getContext("2d");
+      context?.clearRect(0, 0, canvasRef.current.width, canvasRef.current.height);
+    }
+
+    if (detectionCanvasRef.current) {
+      const context = detectionCanvasRef.current.getContext("2d");
+      context?.clearRect(0, 0, detectionCanvasRef.current.width, detectionCanvasRef.current.height);
+    }
+  };
+
+  const resetState = () => {
+    shouldContinueProcessing.current = true;
+    // Kill any pending frame from the previous scan so re-scan starts one clean loop.
+    if (animationFrameId.current) {
+      cancelAnimationFrame(animationFrameId.current);
+      animationFrameId.current = null;
+    }
+    lastProcessedTime.current = 0;
+    consecutiveNoQRDetections.current = 0;
+    capabilitiesRetryAttempted.current = false;
+    setError(null);
+    setDimen(null);
+
+    setIsFlashOn(false);
+    setSlowNetworkWarning(false);
+    setShowRetryButton(false);
+    setPostScanStatus({ stage: "", progress: 0, isProcessing: false });
+    setAuthResult(null);
+    setScanErrorMessage(null);
+    setReferenceId(null);
+    frameCount.current = 0;
+    // Aggressively release canvas GPU memory — set dimensions to 0 before removing
+    storedFramesRef.current.forEach((f) => {
+      try {
+        f.canvas.width = 0;
+        f.canvas.height = 0;
+        f.canvas.remove();
+      } catch {
+        /* ignore */
+      }
+    });
+    storedFramesRef.current = [];
+    scannedQRDataRef.current = "";
+    pendingQRDataRef.current = "";
+    pendingFramesRef.current.forEach((f) => {
+      try {
+        f.canvas.width = 0;
+        f.canvas.height = 0;
+        f.canvas.remove();
+      } catch {
+        /* ignore */
+      }
+    });
+    pendingFramesRef.current = [];
+    if (referenceQRRef.current) {
+      try {
+        referenceQRRef.current.width = 0;
+        referenceQRRef.current.height = 0;
+        referenceQRRef.current.remove();
+      } catch {
+        /* ignore */
+      }
+    }
+    referenceQRRef.current = null;
+    referenceLoadPromiseRef.current = null;
+  };
+
+  // ---- Location ----
+
+  const initLocation = async () => {
+    const location = await getUserLocation();
+    if (location) {
+      locationRef.current = location;
+      await reverseGeocode(location.latitude, location.longitude);
+    }
+  };
+
+  // ---- QR Scanning ----
+
+  const scanWithZxingWasm = async (
+    imageData: ImageData,
+  ): Promise<QRScannerResult | null> => {
+    if (!zxingWasmLib.current) {
+      return null;
+    }
+
+    try {
+      // tryInvert handles a DM printed/rendered light-on-dark. Passed via a
+      // variable so the extra option doesn't trip the shared Window type's check.
+      const scanOptions = {
+        tryHarder: true,
+        tryInvert: true,
+        formats: ["DataMatrix"],
+      };
+      const results = await zxingWasmLib.current.readBarcodesFromImageData(
+        imageData,
+        scanOptions,
+      );
+
+      if (!results || results.length === 0) {
+        return null;
+      }
+
+      const qr = results[0];
+      if (!qr.position) {
+        return null;
+      }
+
+      return {
+        data: qr.text,
+        cornerPoints: [
+          { x: qr.position.topLeft.x, y: qr.position.topLeft.y },
+          { x: qr.position.topRight.x, y: qr.position.topRight.y },
+          { x: qr.position.bottomRight.x, y: qr.position.bottomRight.y },
+          { x: qr.position.bottomLeft.x, y: qr.position.bottomLeft.y },
+        ],
+      };
+    } catch (err) {
+      console.error("zxing-wasm scan error:", err);
+      return null;
+    }
+  };
+
+  // Schedules the next frame, guaranteeing only ONE rAF loop is ever pending.
+  // The video fires several ready events (loadedmetadata/loadeddata/play/canplay)
+  // and each — plus every re-scan — used to start its own self-rescheduling chain,
+  // so frameCount advanced multiple times per tick (progress jumped 30/60/90 on
+  // re-scan). Cancelling the prior pending frame collapses them into one loop.
+  const scheduleNextFrame = () => {
+    if (animationFrameId.current) cancelAnimationFrame(animationFrameId.current);
+    animationFrameId.current = requestAnimationFrame(processFrame);
+  };
+
+  const processFrame = async () => {
+    if (
+      !shouldContinueProcessing.current ||
+      processingRef.current ||
+      !videoRef.current ||
+      !canvasRef.current
+    ) {
+      return;
+    }
+
+    const currentTime = Date.now();
+    if (
+      currentTime - lastProcessedTime.current <
+      SETTINGS.FRAME_PROCESSING_INTERVAL
+    ) {
+      scheduleNextFrame();
+      return;
+    }
+
+    processingRef.current = true;
+    lastProcessedTime.current = currentTime;
+
+    if (!canvasContext.current) {
+      processingRef.current = false;
+      scheduleNextFrame();
+      return;
+    }
+
+    try {
+      const video = videoRef.current;
+      const canvas = canvasRef.current;
+      if (
+        canvas.width !== video.videoWidth ||
+        canvas.height !== video.videoHeight
+      ) {
+        canvas.width = video.videoWidth;
+        canvas.height = video.videoHeight;
+      }
+      canvasContext.current.drawImage(video, 0, 0);
+
+      // Downscale to detection canvas for ZXing — faster scan, same corner-point accuracy.
+      // The full-res canvasRef is preserved for the crop below; no noise quality impact.
+      const detScale = Math.min(
+        ZXING_DETECTION_SIZE / video.videoWidth,
+        ZXING_DETECTION_SIZE / video.videoHeight,
+      );
+      const detW = Math.round(video.videoWidth * detScale);
+      const detH = Math.round(video.videoHeight * detScale);
+      if (!detectionCanvasRef.current) {
+        detectionCanvasRef.current = document.createElement("canvas");
+      }
+      const detCanvas = detectionCanvasRef.current;
+      if (detCanvas.width !== detW || detCanvas.height !== detH) {
+        detCanvas.width = detW;
+        detCanvas.height = detH;
+        detectionContextRef.current = detCanvas.getContext("2d");
+      }
+      if (!detectionContextRef.current) {
+        detectionContextRef.current = detCanvas.getContext("2d");
+      }
+      detectionContextRef.current!.drawImage(video, 0, 0, detW, detH);
+      const smallImageData = detectionContextRef.current!.getImageData(0, 0, detW, detH);
+
+      if (!shouldContinueProcessing.current) {
+        return;
+      }
+
+      const detResult = await scanWithZxingWasm(smallImageData);
+      if (!detResult) {
+        throw new Error("No QR code found");
+      }
+      // Scale corner points back to full-res coordinates for cropping and size checks.
+      const result: QRScannerResult = {
+        data: detResult.data,
+        cornerPoints: detResult.cornerPoints.map((p) => ({
+          x: p.x / detScale,
+          y: p.y / detScale,
+        })),
+      };
+
+      if (overlayCanvasRef.current && overlayContextRef.current) {
+        const overlay = overlayCanvasRef.current;
+        if (
+          overlay.width !== video.videoWidth ||
+          overlay.height !== video.videoHeight
+        ) {
+          overlay.width = video.videoWidth;
+          overlay.height = video.videoHeight;
+        }
+        overlayContextRef.current.clearRect(0, 0, overlay.width, overlay.height);
+        if (frameCount.current > 0 && frameCount.current < MAX_BER_FRAMES) {
+          const prog = Math.round((frameCount.current / MAX_BER_FRAMES) * 100);
+          drawGuideMessage(overlayContextRef.current, `Scanning... ${prog}%`, video.videoWidth, video.videoHeight, "#037a3f", prog);
+        }
+      }
+
+      if (
+        (result.data === "" && result.cornerPoints?.length === 4) ||
+        !result?.data
+      ) {
+        handleError(
+          "Unable to read the QR code. Please try scanning again.",
+          "qr_detection_error",
+        );
+      } else {
+        setError((prev) => (prev ? "" : prev));
+
+        const sizeStatus = checkQRSizeFromCornerPoints(result.cornerPoints);
+
+        if (overlayContextRef.current) {
+          const avgSide = sizeStatus.width;
+
+          if (avgSide < SETTINGS.MIN_QR_SIZE) {
+            drawGuideMessage(
+              overlayContextRef.current,
+              "Move closer",
+              video.videoWidth,
+              video.videoHeight,
+              "#3b14b8",
+            );
+          } else if (avgSide > SETTINGS.MAX_QR_SIZE) {
+            drawGuideMessage(
+              overlayContextRef.current,
+              "Move back",
+              video.videoWidth,
+              video.videoHeight,
+              "#ad3b00",
+            );
+          }
+        }
+
+        if (sizeStatus.valid) {
+          // Only scan if QR is in the center 1000×1000 px of the video frame
+          const pts = result.cornerPoints;
+          const qrCenterX = (pts[0].x + pts[1].x + pts[2].x + pts[3].x) / 4;
+          const qrCenterY = (pts[0].y + pts[1].y + pts[2].y + pts[3].y) / 4;
+          const vw = video.videoWidth,
+            vh = video.videoHeight;
+          const centerZone = 1000;
+          const left = (vw - centerZone) / 2,
+            top = (vh - centerZone) / 2;
+          if (
+            qrCenterX < left ||
+            qrCenterX > left + centerZone ||
+            qrCenterY < top ||
+            qrCenterY > top + centerZone
+          ) {
+            if (overlayContextRef.current) {
+              drawGuideMessage(
+                overlayContextRef.current,
+                "Center the QR code",
+                vw,
+                vh,
+                "#800e83",
+              );
+            }
+            return;
+          }
+
+          consecutiveNoQRDetections.current = 0;
+
+          {
+            // Validate format: {8-char slug}/{single valid letter}.
+            // Backend decides everything else (expired, archived, wrong company etc.).
+            const trimmed = result.data.trim();
+            // A DM encodes only the 8-char fingerprint id (no letter). Accept any
+            // valid id; the backend decides company ownership / expiry / etc.
+            const parsed = parseParts(trimmed);
+            const slugPart = parsed ? parsed[0] : trimmed;
+            const isValid = /^[A-Za-z0-9]{8}$/.test(slugPart);
+            if (!isValid) {
+              handleError("Please scan correct Data Matrix", "invalid_qr");
+              return;
+            }
+          }
+
+          // Hard cap
+          if (frameCount.current >= MAX_BER_FRAMES) return;
+
+          // Crop QR region from video using drawImage (GPU-accelerated, fast) —
+          // avoids storing full-res ImageData in the JS heap
+          const framePts = result.cornerPoints;
+          const xs = framePts.map((p) => p.x);
+          const ys = framePts.map((p) => p.y);
+          const pad = 80;
+          const cropX = Math.max(0, Math.floor(Math.min(...xs)) - pad);
+          const cropY = Math.max(0, Math.floor(Math.min(...ys)) - pad);
+          const cropW = Math.min(
+            video.videoWidth - cropX,
+            Math.ceil(Math.max(...xs)) - cropX + pad * 2,
+          );
+          const cropH = Math.min(
+            video.videoHeight - cropY,
+            Math.ceil(Math.max(...ys)) - cropY + pad * 2,
+          );
+          const cropCanvas = document.createElement("canvas");
+          cropCanvas.width = cropW;
+          cropCanvas.height = cropH;
+          cropCanvas
+            .getContext("2d")!
+            .drawImage(
+              canvasRef.current!,
+              cropX,
+              cropY,
+              cropW,
+              cropH,
+              0,
+              0,
+              cropW,
+              cropH,
+            );
+          const croppedCorners = framePts.map((p) => ({
+            x: p.x - cropX,
+            y: p.y - cropY,
+          }));
+          const frameData = {
+            canvas: cropCanvas,
+            cornerPoints: croppedCorners,
+            qrData: result.data,
+          };
+
+          // ---- QR identity guard ----
+          if (!scannedQRDataRef.current) {
+            // First QR ever — commit immediately
+            scannedQRDataRef.current = result.data;
+            pendingQRDataRef.current = "";
+            pendingFramesRef.current = [];
+            // Preload reference data in background while frames are still being captured
+            const slug = extractSlug(result.data);
+            loadReferenceData(slug, result.data);
+          } else if (result.data === scannedQRDataRef.current) {
+            // Same as committed QR — clear any pending challenge
+            if (pendingFramesRef.current.length > 0) {
+              pendingFramesRef.current = [];
+              pendingQRDataRef.current = "";
+            }
+          } else {
+            // Different QR — accumulate into pending
+            if (result.data !== pendingQRDataRef.current) {
+              // New pending QR — release old pending canvases before replacing
+              pendingFramesRef.current.forEach((f) => {
+                try {
+                  f.canvas.remove();
+                } catch {
+                  /* ignore */
+                }
+              });
+              pendingQRDataRef.current = result.data;
+              pendingFramesRef.current = [frameData];
+            } else {
+              pendingFramesRef.current.push(frameData);
+            }
+            // Promote to committed after 5 consistent pending frames
+            if (pendingFramesRef.current.length >= 5) {
+              console.log(
+                `[Capture] New QR confirmed after 5 frames: ${extractSlug(scannedQRDataRef.current)} → ${extractSlug(result.data)}`,
+              );
+              storedFramesRef.current.forEach((f) => {
+                try {
+                  f.canvas.remove();
+                } catch {
+                  /* ignore */
+                }
+              });
+              storedFramesRef.current = [...pendingFramesRef.current];
+              frameCount.current = storedFramesRef.current.length;
+              scannedQRDataRef.current = result.data;
+              pendingQRDataRef.current = "";
+              pendingFramesRef.current = [];
+              if (referenceQRRef.current) {
+                try {
+                  referenceQRRef.current.width = 0;
+                  referenceQRRef.current.height = 0;
+                } catch {
+                  /* ignore */
+                }
+              }
+              referenceQRRef.current = null;
+              const newSlug = extractSlug(result.data);
+              loadReferenceData(newSlug, result.data);
+            }
+            if (overlayContextRef.current && videoRef.current) {
+              const captureProgress = Math.round(
+                (frameCount.current / MAX_BER_FRAMES) * 100,
+              );
+              drawGuideMessage(
+                overlayContextRef.current,
+                `Scanning... ${captureProgress}%`,
+                videoRef.current.videoWidth,
+                videoRef.current.videoHeight,
+                "#037a3f",
+                captureProgress,
+              );
+            }
+            return; // pending frame handled — don't add to storedFrames below
+          }
+
+          storedFramesRef.current.push(frameData);
+          frameCount.current++;
+
+          if (overlayContextRef.current && videoRef.current) {
+            const captureProgress = Math.round(
+              (frameCount.current / MAX_BER_FRAMES) * 100,
+            );
+            drawGuideMessage(
+              overlayContextRef.current,
+              `Scanning... ${captureProgress}%`,
+              videoRef.current.videoWidth,
+              videoRef.current.videoHeight,
+              "#037a3f",
+              captureProgress,
+            );
+          }
+
+          if (frameCount.current >= MAX_BER_FRAMES) {
+            shouldContinueProcessing.current = false;
+            stopCamera();
+            processAndSendAllFrames();
+          }
+        } else {
+          consecutiveNoQRDetections.current++;
+          if (consecutiveNoQRDetections.current >= 5) {
+            setPostScanStatus({ stage: "", progress: 0, isProcessing: false });
+          }
+        }
+      }
+    } catch (err) {
+      if (overlayContextRef.current && overlayCanvasRef.current) {
+        overlayContextRef.current.clearRect(
+          0,
+          0,
+          overlayCanvasRef.current.width,
+          overlayCanvasRef.current.height,
+        );
+        if (frameCount.current > 0 && frameCount.current < MAX_BER_FRAMES && videoRef.current) {
+          const prog = Math.round((frameCount.current / MAX_BER_FRAMES) * 100);
+          drawGuideMessage(overlayContextRef.current, `Scanning... ${prog}%`, videoRef.current.videoWidth, videoRef.current.videoHeight, "#037a3f", prog);
+        }
+      }
+      if (
+        (err as Error).message !== "No QR code found" &&
+        shouldContinueProcessing.current
+      ) {
+        console.error("QR scan error:", err);
+      }
+    } finally {
+      processingRef.current = false;
+      if (shouldContinueProcessing.current) {
+        scheduleNextFrame();
+      }
+    }
+  };
+
+  // ---- Reference Data ----
+
+  // Called once per scan session (triggered by first QR detection).
+  // Generates reference QR canvas (noise area left blank) and reads grid_size from URL.
+  const loadReferenceData = (slug: string, dmData: string): Promise<void> => {
+    const promise = (async () => {
+      try {
+        // The scanned DM carries the letter (a–g); it gives the noise grid size.
+        const letter = parseParts(dmData)?.[1] ?? "";
+        const grid = gridDimForLetter(letter);
+        if (grid !== null) gridSizeRef.current = grid;
+        // Regenerate the 18×18 reference from the decoded payload (noise blanked).
+        if (dmData) {
+          referenceQRRef.current = generateReferenceDMCanvas(dmData);
+        }
+        console.log(
+          `[DM] reference loaded: slug=${slug} letter=${letter} grid=${gridSizeRef.current}`,
+        );
+      } catch (e) {
+        console.error("[DM] Failed to load reference data:", e);
+      }
+    })();
+    referenceLoadPromiseRef.current = promise;
+    return promise;
+  };
+
+  // ---- Main Processing Pipeline ----
+
+  const processAndSendAllFrames = async (): Promise<void> => {
+    try {
+      setPostScanStatus({
+        stage: "Analysing Data Matrix...",
+        progress: 42,
+        isProcessing: true,
+      });
+      const slug = extractSlug(scannedQRDataRef.current);
+      if (referenceLoadPromiseRef.current) {
+        await referenceLoadPromiseRef.current;
+      } else {
+        await loadReferenceData(slug, scannedQRDataRef.current);
+      }
+
+      // Wait for OpenCV WASM to be fully functional.
+      // Up to 90s total: after 30s, surface a "slow network" sub-message;
+      // at 90s, fail with a retry prompt.
+      // QA overrides: forceOpencvTimeout skips straight to failure;
+      // forceOpencvSlowWarning shows the 30s message immediately then continues.
+      if (qaSettings.forceOpencvTimeout) {
+        setPostScanStatus({ stage: "", progress: 0, isProcessing: false });
+        handleError(
+          "Verification could not start. Please move to a stronger network area and try again.",
+          "opencv_load_failed",
+        );
+        setShowScanAgain(true);
+        return;
+      }
+      {
+        if (qaSettings.forceOpencvSlowWarning) {
+          setSlowNetworkWarning(true);
+          await new Promise((r) => setTimeout(r, 3000));
+          setSlowNetworkWarning(false);
+        }
+        let cvWaits = 0;
+        let cvReady = false;
+        while (cvWaits < 900) {
+          if (window.cv && window.cv.findTransformECC) {
+            try {
+              const t = new window.cv.Mat(1, 1, window.cv.CV_8UC1);
+              t.delete();
+              cvReady = true;
+              break;
+            } catch {
+              /* still initialising */
+            }
+          }
+          if (cvWaits === 300) {
+            setSlowNetworkWarning(true);
+          }
+          await new Promise((r) => setTimeout(r, 100));
+          cvWaits++;
+        }
+        setSlowNetworkWarning(false);
+        if (!cvReady) {
+          setPostScanStatus({ stage: "", progress: 0, isProcessing: false });
+          handleError(
+            "Verification could not start. Please move to a stronger network area and try again.",
+            "opencv_load_failed",
+          );
+          setShowScanAgain(true);
+          return;
+        }
+      }
+
+      if (!referenceQRRef.current) {
+        referenceQRRef.current = generateReferenceDMCanvas(scannedQRDataRef.current);
+      }
+
+      const allBinaryArrays: number[][] = [];
+      const totalFrames = storedFramesRef.current.length;
+      for (let i = 0; i < totalFrames; i++) {
+        await new Promise((r) => requestAnimationFrame(r));
+        setPostScanStatus({
+          stage: "Analysing Data Matrix...",
+          progress: 50 + Math.round((i / totalFrames) * 25),
+          isProcessing: true,
+        });
+
+        const stored = storedFramesRef.current[i];
+        const croppedQR = applyPerspectiveCorrection(stored.canvas, {
+          data: stored.qrData,
+          cornerPoints: stored.cornerPoints,
+        });
+        stored.canvas.remove();
+        if (!croppedQR) continue;
+
+        const alignedQR = eccAlignFullQR(referenceQRRef.current!, croppedQR, DM_WARP_SIZE);
+        const noise324 = extractNoiseDM(alignedQR);
+        const noise324Bin = binarizeCanvas(noise324, 17, 1); // DM uses adaptive block 17, C 1
+
+        if (isDebug && i === 0) {
+          setExtractionImages({
+            captured: croppedQR.toDataURL(),
+            reference: referenceQRRef.current!.toDataURL(),
+            aligned: alignedQR.toDataURL(),
+            extracted: noise324.toDataURL(),
+            binarised: noise324Bin.toDataURL(),
+          });
+          addLog(`frame[0] captured — grid_size=${gridSizeRef.current}`);
+        }
+
+        const noise90 = resizeToGridSize(noise324Bin, gridSizeRef.current);
+        const binaryArray = extractBinaryArray(noise90);
+        allBinaryArrays.push(binaryArray);
+        croppedQR.remove();
+        [alignedQR, noise324, noise324Bin, noise90].forEach((c) => {
+          try {
+            c.remove();
+          } catch {
+            /* ignore */
+          }
+        });
+      }
+      storedFramesRef.current = [];
+
+      if (allBinaryArrays.length === 0) {
+        setPostScanStatus({ stage: "", progress: 0, isProcessing: false });
+        setAuthResult("error");
+        setShowScanAgain(true);
+        return;
+      }
+
+      setPostScanStatus({
+        stage: "Analysing Data Matrix...",
+        progress: 80,
+        isProcessing: true,
+      });
+      // Ensure location fetch has completed before sending — geolocation can
+      // take several seconds and was started concurrently with camera setup.
+      await locationReadyRef.current;
+      if (!locationRef.current) {
+        setPostScanStatus({ stage: "", progress: 0, isProcessing: false });
+        setAuthResult("error");
+        setShowScanAgain(true);
+        return;
+      }
+      const data = await sendDMBatch(slug, allBinaryArrays, locationRef.current, companyId) as Record<string, unknown>;
+
+      setShowScanAgain(true);
+
+      if (data?.error || !data?.final_auth_result) {
+        setPostScanStatus({ stage: "", progress: 0, isProcessing: false });
+        const errMsg = typeof data?.error === "string" ? data.error : "";
+        if (errMsg.toLowerCase().includes("doesn't exist") || errMsg.toLowerCase().includes("does not exist")) {
+          setScanErrorMessage("QR Fingerprint doesn't exist");
+        } else if (errMsg.toLowerCase().includes("expired")) {
+          setScanErrorMessage("QR Fingerprint expired");
+        } else if (errMsg.toLowerCase().includes("archived")) {
+          setScanErrorMessage("QR Fingerprint archived");
+        }
+        setAuthResult("error");
+        return;
+      }
+
+      if (data?.reference_id) setReferenceId(data.reference_id as string);
+
+      const authVerdict = (data.final_auth_result as string).toLowerCase();
+      if (authVerdict === "genuine") {
+        setAuthResult("genuine");
+        setPostScanStatus({ stage: "Genuine!", progress: 100, isProcessing: false });
+      } else if (authVerdict === "counterfeit") {
+        setAuthResult("counterfeit");
+        setPostScanStatus({ stage: "", progress: 0, isProcessing: false });
+      } else if (authVerdict === "genuine_test") {
+        setAuthResult("genuine_test");
+        setPostScanStatus({ stage: "Genuine Test!", progress: 100, isProcessing: false });
+      } else if (authVerdict === "counterfeit_test") {
+        setAuthResult("counterfeit_test");
+        setPostScanStatus({ stage: "", progress: 0, isProcessing: false });
+      } else if (authVerdict === "recorded") {
+        setAuthResult("recorded");
+        setPostScanStatus({ stage: "Recorded!", progress: 100, isProcessing: false });
+      } else if (authVerdict === "blurred") {
+        setPostScanStatus({ stage: "", progress: 0, isProcessing: false });
+        setAuthResult("blurred");
+      } else {
+        setPostScanStatus({ stage: "", progress: 0, isProcessing: false });
+        setAuthResult("error");
+      }
+      return;
+    } catch (e) {
+      console.error("[processAndSendAllFrames] error:", e);
+      setPostScanStatus({ stage: "", progress: 0, isProcessing: false });
+      setAuthResult("error");
+      setShowScanAgain(true);
+    }
+  };
+
+  // ---- Image Processing ----
+
+  const checkQRSizeFromCornerPoints = (
+    cornerPoints: Array<{ x: number; y: number }>,
+  ) => {
+    const avgSide =
+      (Math.hypot(
+        cornerPoints[1].x - cornerPoints[0].x,
+        cornerPoints[1].y - cornerPoints[0].y,
+      ) +
+        Math.hypot(
+          cornerPoints[2].x - cornerPoints[1].x,
+          cornerPoints[2].y - cornerPoints[1].y,
+        ) +
+        Math.hypot(
+          cornerPoints[3].x - cornerPoints[2].x,
+          cornerPoints[3].y - cornerPoints[2].y,
+        ) +
+        Math.hypot(
+          cornerPoints[0].x - cornerPoints[3].x,
+          cornerPoints[0].y - cornerPoints[3].y,
+        )) /
+      4;
+
+    const minSize = isDebug ? qrSizeRangeRef.current.min : SETTINGS.MIN_QR_SIZE;
+    const maxSize = isDebug ? qrSizeRangeRef.current.max : SETTINGS.MAX_QR_SIZE;
+    return {
+      valid: avgSide >= minSize && avgSide <= maxSize,
+      width: avgSide,
+      height: avgSide,
+    };
+  };
+
+  // ---- Drawing ----
+
+  const drawGuideMessage = drawGuideMessageShared;
+
+  // ---- Handlers ----
+
+  const handleDeviceChange = (deviceId: string) => {
+    setSelectedDeviceId(deviceId);
+    setUiSelectedDeviceId(deviceId);
+  };
+
+  const applyZoom = async (newZoom: number) => {
+    const video = videoRef.current;
+    if (!video) return;
+    const stream = video.srcObject as MediaStream | null;
+    if (!stream) return;
+    const track = stream.getVideoTracks()[0];
+    if (!track) return;
+    const capabilities = track.getCapabilities();
+    if (!("zoom" in capabilities)) return;
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const maxZoom = (capabilities as any).zoom?.max ?? newZoom;
+    await track
+      .applyConstraints({
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        advanced: [{ zoom: Math.min(newZoom, maxZoom) } as any],
+      })
+      .catch(() => {});
+    setZoomLevel(Math.min(newZoom, maxZoom));
+  };
+
+  const handleError = (message: string, error_type: string) => {
+    setError(message);
+    console.error(`[Error] ${error_type}: ${message}`);
+  };
+
+  // ---- Render ----
+
+  if (companyLoadError) {
+    return (
+      <div className="relative w-full min-h-screen overflow-hidden bg-white">
+        <div className="bg-gray-100 min-h-screen">
+          <InActiveQRLandingPage status="NotFound" />
+        </div>
+      </div>
+    );
+  }
+
+  if (!company) {
+    return (
+      <div className="flex items-center justify-center h-screen bg-white">
+        <Loader className="w-8 h-8 animate-spin text-gray-400" />
+      </div>
+    );
+  }
+
+  const guideDimen =
+    dimen !== null && dimen.width > 0 && dimen.height > 0
+      ? Math.min(dimen.width, dimen.height)
+      : idealResolutionRef.current;
+  const guideSizePx = (SETTINGS.TARGET_QR_SIZE / guideDimen) * 384;
+
+  return (
+    <div className="relative w-full h-screen overflow-hidden bg-white">
+      {/* Homepage (visible when showScanner is false) */}
+        <div
+          className={`absolute inset-0 bg-white overflow-hidden ${
+            showScanner ? "hidden" : "block"
+          }`}
+        >
+          <div className="bg-gray-100 h-screen">
+            <ActiveQRLandingPage
+              status="Active"
+              productImages={company.heroImage ? [company.heroImage] : []}
+              brandName={company.companyName ?? undefined}
+              brandLogo={company.companyLogo ?? undefined}
+              cobranding={company.cobranding}
+              onScan={handleScanClick}
+            />
+          </div>
+        </div>
+      {/* Scanner (visible when showScanner is true) */}
+      <div
+        className={`absolute inset-0 overflow-auto ${showScanner ? "block" : "hidden"}`}
+      >
+        <div className="min-h-screen bg-gray-50">
+          <div className="max-w-md mx-auto p-4">
+            {/* Header */}
+            <div className="text-center mb-6">
+              <h1 className="text-h1 font-bold text-gray-800">Scan and verify</h1>
+              <p className="text-body text-gray-600 mt-1">
+                Fit the Data Matrix in the green <br /> square frame and
+                keep it in focus
+              </p>
+            </div>
+
+            {/* Camera View */}
+            <CameraView
+              videoRef={videoRef}
+              overlayCanvasRef={overlayCanvasRef}
+              guideSizePx={guideSizePx}
+              showGuide={!showScanAgain && !cameraPermissionDenied && !locationPermissionDenied && !cameraResolutionTooLow}
+              cameraPermissionDenied={cameraPermissionDenied}
+              locationPermissionDenied={locationPermissionDenied}
+              cameraResolutionTooLow={cameraResolutionTooLow}
+            >
+              <PermissionStatus />
+
+              {/* Processing overlay */}
+              {postScanStatus.isProcessing && (
+                <div className="absolute inset-0 z-30 flex flex-col items-center justify-center bg-black/50 gap-3 p-4">
+                  <Loader className="w-10 h-10 animate-spin text-white" />
+                  <p className="text-white text-sm font-medium text-center">Verifying Fingerprint...</p>
+                  {slowNetworkWarning && (
+                    <p className="text-white/70 text-xs text-center">Taking longer than usual...</p>
+                  )}
+                </div>
+              )}
+
+              {/* Result overlay — fills camera box when scan is complete */}
+              {authResult && !postScanStatus.isProcessing && (
+                authResult === "genuine" ? (
+                  <div className="absolute inset-0 z-40 flex flex-col items-center justify-center p-6 text-center gap-3" style={{ backgroundColor: "#def9f2" }}>
+                    {/* eslint-disable-next-line @next/next/no-img-element */}
+                    <img src="/Result Genuine.png" alt="Genuine" className="w-28 h-28 object-contain" />
+                    <div>
+                      <h4 className="text-h2 font-bold text-black">Genuine Product</h4>
+                      <p className="text-body text-gray-700 mt-1">This is a genuine product</p>
+                    </div>
+                  </div>
+                ) : authResult === "counterfeit" ? (
+                  <div className="absolute inset-0 z-40 flex flex-col items-center justify-center p-6 text-center gap-3" style={{ backgroundColor: "#f9e4e4" }}>
+                    {/* eslint-disable-next-line @next/next/no-img-element */}
+                    <img src="/Result Counterfeit.png" alt="Tampering detected" className="w-28 h-28 object-contain" />
+                    <div>
+                      <h4 className="text-h2 font-bold text-black">Tampering Detected</h4>
+                      <p className="text-body text-gray-700 mt-1">This product might not be genuine</p>
+                    </div>
+                  </div>
+                ) : authResult === "genuine_test" ? (
+                  <div className="absolute inset-0 z-40 flex flex-col items-center justify-center p-6 text-center gap-3" style={{ backgroundColor: "#def9f2" }}>
+                    {/* eslint-disable-next-line @next/next/no-img-element */}
+                    <img src="/Result Genuine.png" alt="Genuine" className="w-28 h-28 object-contain" />
+                    <div>
+                      <h4 className="text-h2 font-bold text-black">Genuine Product</h4>
+                      <span className="inline-block text-[0.65rem] font-bold uppercase tracking-wide bg-yellow-100 text-yellow-700 px-2 py-0.5 rounded-full mt-1 mb-1">FOR DEMO PURPOSES ONLY</span>
+                      <p className="text-body text-gray-700">This is a genuine product</p>
+                    </div>
+                  </div>
+                ) : authResult === "counterfeit_test" ? (
+                  <div className="absolute inset-0 z-40 flex flex-col items-center justify-center p-6 text-center gap-3" style={{ backgroundColor: "#f9e4e4" }}>
+                    {/* eslint-disable-next-line @next/next/no-img-element */}
+                    <img src="/Result Counterfeit.png" alt="Tampering detected" className="w-28 h-28 object-contain" />
+                    <div>
+                      <h4 className="text-h2 font-bold text-black">Tampering Detected</h4>
+                      <span className="inline-block text-[0.65rem] font-bold uppercase tracking-wide bg-yellow-100 text-yellow-700 px-2 py-0.5 rounded-full mt-1 mb-1">FOR DEMO PURPOSES ONLY</span>
+                      <p className="text-body text-gray-700">This product might not be genuine</p>
+                    </div>
+                  </div>
+                ) : authResult === "blurred" ? (
+                  <div className="absolute inset-0 z-40 flex flex-col items-center justify-center p-6 text-center gap-3" style={{ backgroundColor: "#d7eef9" }}>
+                    {/* eslint-disable-next-line @next/next/no-img-element */}
+                    <img src="/Result Blur.png" alt="Blurry scan" className="w-28 h-28 object-contain" />
+                    <div>
+                      <h4 className="text-h2 font-bold text-black">Blurry Scan Detected</h4>
+                      <p className="text-body text-gray-700 mt-1">Hold still and scan again</p>
+                    </div>
+                  </div>
+                ) : authResult === "recorded" ? (
+                  <div className="absolute inset-0 z-40 flex flex-col items-center justify-center p-6 text-center gap-3" style={{ backgroundColor: "#e8d7f7" }}>
+                    {/* eslint-disable-next-line @next/next/no-img-element */}
+                    <img src="/Result Recorded.png" alt="Values recorded" className="w-28 h-28 object-contain" />
+                    <div>
+                      <h4 className="text-h2 font-bold text-black">Values Recorded</h4>
+                      <p className="text-body text-gray-700 mt-1">Calibration values recorded</p>
+                    </div>
+                  </div>
+                ) : authResult === "error" ? (
+                  <div className="absolute inset-0 z-40 flex flex-col items-center justify-center p-6 text-center gap-3" style={{ backgroundColor: "#f5f7df" }}>
+                    {/* eslint-disable-next-line @next/next/no-img-element */}
+                    <img src="/Result Error.png" alt="Error" className="w-28 h-28 object-contain" />
+                    <div>
+                      <h4 className="text-h2 font-bold text-black">{scanErrorMessage ?? "Something went wrong"}</h4>
+                      <p className="text-body text-gray-700 mt-1">{scanErrorMessage ? "Please scan a different QR code" : "Please scan again"}</p>
+                    </div>
+                  </div>
+                ) : null
+              )}
+
+            </CameraView>
+
+            {/* Retry button — shown for permission/interruption errors (not for resolution-too-low) */}
+            {(cameraPermissionDenied || locationPermissionDenied || showRetryButton) && !cameraResolutionTooLow && (
+              <div className="mt-4 text-center">
+                <button
+                  onClick={() => window.location.reload()}
+                  className="px-8 py-3 bg-black text-white rounded-full text-btn font-medium"
+                >
+                  Retry
+                </button>
+              </div>
+            )}
+
+            {/* Debug Panel */}
+            {isDebug && (
+              <DebugPanel
+                zoomLevel={zoomLevel}
+                onZoomChange={applyZoom}
+                backCameraDevices={backCameraDevices}
+                selectedDeviceId={uiSelectedDeviceId}
+                onDeviceChange={handleDeviceChange}
+              />
+            )}
+
+            {/* Error Display */}
+            {error && authResult === null && !postScanStatus.isProcessing && (
+              <div className="mt-5 bg-[#f9e4e4] border border-[#d15946] rounded-2xl p-4 animate-fadeIn">
+                <p className="text-[#d15946] text-body">{error}</p>
+              </div>
+            )}
+
+
+            {/* Scan Again */}
+            {showScanAgain && !postScanStatus.isProcessing && (
+              <>
+                <button
+                  onClick={handleScanAgain}
+                  className="mt-4 px-[3rem] mx-auto py-[1rem] flex justify-center items-center gap-2 text-btn font-medium bg-black
+                  text-white rounded-full hover:bg-gray-900 transition-colors"
+                >
+                  Scan Again
+                </button>
+                {referenceId && (
+                  <div className="my-4 text-ref text-gray-500 flex items-center justify-center gap-2">
+                    <span className="tracking-wide">Ref ID:</span>
+                    <span className="select-all">{referenceId}</span>
+                  </div>
+                )}
+              </>
+            )}
+
+            {/* Hidden Canvas */}
+            <canvas ref={canvasRef} className="hidden" />
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+};
+
+export default QRScanner;

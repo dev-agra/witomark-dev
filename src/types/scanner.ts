@@ -25,10 +25,10 @@ export interface Product {
   productName?: string;
   productDetails?: string;
   productImages?: string[];
+  companyGenericImage?: string;
   status: ProductStatus | string;
   companyName?: string;
   companyLogo?: string;
-  companyGenericImage?: string;
   isLaminated?: boolean;
   cobranding?: boolean;
 }
