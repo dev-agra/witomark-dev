@@ -1,5 +1,6 @@
 import { baseURL } from "@/utils/constants";
 import type { Coordinates } from "@/utils/location";
+import { encodeFrames } from "@/lib/frame-encoding";
 
 interface FrameMetadata {
   fft_magnitude: number;
@@ -67,9 +68,9 @@ export async function sendBatch(
 ): Promise<unknown> {
   const body: Record<string, unknown> = {
     fingerprint_id: fingerprintId,
-    frames,
     total_frames: frames.length,
     frame_metadata: computeFrameMetadata(frames),
+    ...encodeFrames(frames),
   };
   if (companyId) {
     body.company_id = companyId;

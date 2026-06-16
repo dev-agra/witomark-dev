@@ -1,5 +1,6 @@
 import { baseURL } from "@/utils/constants";
 import { computeFrameMetadata } from "@/lib/frame-api";
+import { encodeFrames } from "@/lib/frame-encoding";
 import type { Coordinates } from "@/utils/location";
 
 // Submit captured DM noise frames (36 values each — the 6×6 noise block) to the
@@ -13,9 +14,9 @@ export async function sendDMBatch(
 ): Promise<unknown> {
   const body: Record<string, unknown> = {
     fingerprint_id: fingerprintId,
-    frames,
     total_frames: frames.length,
     frame_metadata: computeFrameMetadata(frames),
+    ...encodeFrames(frames),
   };
   if (companyId) {
     body.company_id = companyId;
