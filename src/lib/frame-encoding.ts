@@ -16,7 +16,7 @@
 export type FrameEncoding = "json" | "base64" | "hex";
 
 // Single toggle for staging tests. Flip to "hex" or "json" and redeploy.
-export const FRAME_ENCODING: FrameEncoding = "hex";
+export const FRAME_ENCODING: FrameEncoding = "base64";
 
 // Pack a 0/1 array into bytes, MSB-first (bit 0 → high bit of byte 0).
 function packBits(frame: number[]): Uint8Array {
