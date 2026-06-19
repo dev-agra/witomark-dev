@@ -1468,10 +1468,12 @@ const QRScanner = () => {
         return;
       }
       const data = await sendBatch(slug, allBinaryArrays, locationToSend) as Record<string, unknown>;
+      addLog(`[API] auth response: ${JSON.stringify(data).slice(0, 300)}`);
 
       setShowScanAgain(true);
 
       if (data?.error || !data?.final_auth_result) {
+        addLog(`[API] auth error: ${data?.error ?? "no final_auth_result"}`);
         setPostScanStatus({ stage: "", progress: 0, isProcessing: false });
         setAuthResult("error");
         return;
@@ -1504,7 +1506,9 @@ const QRScanner = () => {
       }
       return;
     } catch (e) {
+      const msg = (e as Error)?.message ?? String(e);
       console.error("[processAndSendAllFrames] error:", e);
+      addLog(`[API] exception: ${msg}`);
       setPostScanStatus({ stage: "", progress: 0, isProcessing: false });
       setAuthResult("error");
       setShowScanAgain(true);
@@ -1577,7 +1581,9 @@ const QRScanner = () => {
 
   const handleError = (message: string, error_type: string) => {
     setError(message);
-    console.error(`[Error] ${error_type}: ${message}`);
+    const log = `[ERROR] ${error_type}: ${message}`;
+    console.error(log);
+    addLog(log);
   };
 
   // ---- Render ----
