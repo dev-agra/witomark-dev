@@ -1437,6 +1437,7 @@ const QRScanner = () => {
       storedFramesRef.current = [];
 
       if (allBinaryArrays.length === 0) {
+        addLog("[ERROR] no_binary_arrays: all frames failed processing");
         setPostScanStatus({ stage: "", progress: 0, isProcessing: false });
         setAuthResult("error");
         setShowScanAgain(true);
@@ -1462,6 +1463,7 @@ const QRScanner = () => {
       const locationToSend =
         freshLocation ?? locationRef.current ?? cachedLocationRef.current;
       if (!locationToSend) {
+        addLog("[ERROR] no_location: location unavailable at send time");
         setPostScanStatus({ stage: "", progress: 0, isProcessing: false });
         setAuthResult("error");
         setShowScanAgain(true);
