@@ -40,8 +40,8 @@ const Footer = () => {
                         viewport={{ once: true, amount: 0.2 }}
                         custom={1}
                     >
-                        <p className="mb-1">deepak@alemeno.com</p>
-                        <p>+91 9618698062</p>
+                        <p className="mb-1">hello@witomark.com</p>
+                        <p>+91 99202 92255</p>
                     </motion.div>
 
                     {/* Address */}
