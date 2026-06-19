@@ -169,7 +169,13 @@ const QRScanner = () => {
         const response = await fetch(`${baseURL}/fingerprints/qr-fingerprint-details/${slug}/`);
         const data = await response.json();
         if (!response.ok || !data.status) {
-          setProduct({ status: "NotFound" });
+          if (data?.error === "Fingerprint is expired") {
+            setProduct({ status: "Expired" });
+          } else if (data?.error === "Fingerprint is archived") {
+            setProduct({ status: "Archived" });
+          } else {
+            setProduct({ status: "NotFound" });
+          }
           return;
         }
         validQrRulesRef.current = Array.isArray(data.valid_qr_check_rules)

@@ -38,7 +38,7 @@ function getBannerContent(status: string): BannerContent {
     }
 }
 
-const InActiveQRLandingPage: React.FC<Props> = ({ status, brandLogo, brandName, cobranding = true }) => {
+const InActiveQRLandingPage: React.FC<Props> = ({ status, brandLogo, brandName, cobranding = false }) => {
     const { heading, body } = getBannerContent(status);
 
     return (
