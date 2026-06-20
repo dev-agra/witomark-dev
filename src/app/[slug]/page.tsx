@@ -216,18 +216,7 @@ const QRScanner = () => {
     setShowScanner(true);
   };
 
-  // Re-check permissions without a full page reload.
-  // For location: just re-verify and clear the denied flag — camera is already running.
-  // For camera: reload is the only reliable way to restart a denied camera stream.
-  const handleRetry = async () => {
-    if (locationPermissionDenied && !cameraPermissionDenied) {
-      const hasAccess = await checkLocationPermission();
-      if (hasAccess) {
-        setLocationPermissionDenied(false);
-        locationReadyRef.current = initLocation();
-      }
-      return;
-    }
+  const handleRetry = () => {
     window.location.reload();
   };
 
