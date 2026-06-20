@@ -3,14 +3,17 @@ export interface Coordinates {
     longitude: number;
 }
 
+type Logger = (msg: string) => void;
+
 const tryGetPosition = (
     enableHighAccuracy: boolean,
     timeout: number,
     maximumAge: number,
+    log?: Logger,
 ): Promise<Coordinates | null> =>
     new Promise((resolve) => {
         if (!navigator.geolocation) {
-            console.error("[location] navigator.geolocation unavailable");
+            log?.("[LOC] navigator.geolocation unavailable");
             resolve(null);
             return;
         }
@@ -18,7 +21,7 @@ const tryGetPosition = (
             (pos) => resolve({ latitude: pos.coords.latitude, longitude: pos.coords.longitude }),
             (err) => {
                 // err.code: 1=PERMISSION_DENIED 2=POSITION_UNAVAILABLE 3=TIMEOUT
-                console.error(`[location] getCurrentPosition failed: highAcc=${enableHighAccuracy} timeout=${timeout} code=${err.code} msg=${err.message}`);
+                log?.(`[LOC] failed: highAcc=${enableHighAccuracy} code=${err.code} msg=${err.message}`);
                 resolve(null);
             },
             { enableHighAccuracy, timeout, maximumAge },
@@ -36,24 +39,25 @@ export const isIOS = (): boolean =>
 // On Android, GPS lock is fast so we keep the original high-accuracy-only behavior.
 export const getUserLocation = async (
     options: { timeout?: number; maximumAge?: number } = {},
+    log?: Logger,
 ): Promise<Coordinates | null> => {
     const { timeout = 100000, maximumAge = 0 } = options;
     const ios = isIOS();
-    console.log(`[location] getUserLocation isIOS=${ios} timeout=${timeout} maximumAge=${maximumAge}`);
+    log?.(`[LOC] getUserLocation isIOS=${ios} timeout=${timeout} maxAge=${maximumAge}`);
 
     if (ios) {
-        const highAccuracy = await tryGetPosition(true, Math.min(timeout, 8000), maximumAge);
+        const highAccuracy = await tryGetPosition(true, Math.min(timeout, 8000), maximumAge, log);
         if (highAccuracy) {
-            console.log("[location] GPS succeeded");
+            log?.("[LOC] GPS succeeded");
             return highAccuracy;
         }
-        console.warn("[location] GPS failed/timeout, trying WiFi/cellular fallback");
-        const lowAccuracy = await tryGetPosition(false, 5000, Math.max(maximumAge, 60000));
-        if (!lowAccuracy) console.error("[location] WiFi/cellular fallback also failed");
+        log?.("[LOC] GPS failed, trying WiFi/cellular fallback");
+        const lowAccuracy = await tryGetPosition(false, 5000, Math.max(maximumAge, 60000), log);
+        if (!lowAccuracy) log?.("[LOC] WiFi/cellular fallback also failed");
         return lowAccuracy;
     }
 
-    return tryGetPosition(true, timeout, maximumAge);
+    return tryGetPosition(true, timeout, maximumAge, log);
 };
 
 const verifyLocationWithGeolocation = (): Promise<boolean> => {
@@ -66,24 +70,16 @@ const verifyLocationWithGeolocation = (): Promise<boolean> => {
     });
 };
 
-// Returns true if location access is available. Handles the iOS-Safari quirk
-// where the Permissions API sometimes reports "denied" even when the user has
-// actually granted access — in that case we fall back to an actual geolocation call.
+// Returns true if location access is available.
+// Always verifies with an actual getCurrentPosition call — the Permissions API
+// "granted" state is not reliable on iOS Safari ("Allow Once" can expire or
+// site-specific permission can be revoked while the API still reports "granted").
 export const checkLocationPermission = async (): Promise<boolean> => {
     try {
         const result = await navigator.permissions.query({ name: "geolocation" });
-
-        if (result.state === "granted") {
-            // Trust the Permissions API — calling getCurrentPosition again triggers an extra iOS dialog
-            return true;
-        }
-
-        if (result.state === "denied") {
-            // Safari sometimes reports 'denied' incorrectly — verify with actual call
-            return await verifyLocationWithGeolocation();
-        }
-
-        // 'prompt' — trigger the permission dialog
+        // "denied" from the Permissions API is reliable — skip the extra call.
+        if (result.state === "denied") return false;
+        // For "granted" or "prompt", verify with an actual call to catch iOS edge cases.
         return await verifyLocationWithGeolocation();
     } catch {
         return await verifyLocationWithGeolocation();
