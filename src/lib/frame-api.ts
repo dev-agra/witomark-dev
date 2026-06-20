@@ -60,6 +60,134 @@ export function computeFrameMetadata(frames: number[][]): FrameMetadata[] {
   });
 }
 
+// ─── New batched endpoint ─────────────────────────────────────────────────────
+
+type Logger = (msg: string) => void;
+
+const BATCH_SIZE = 5;
+const MAX_RETRIES = 3;
+const BACKOFF_MS = [1000, 2000, 4000];
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+interface BatchResponse {
+  session_id: string;
+  status: "accumulating" | "complete";
+  final_auth_result?: string;
+  frames_received?: number;
+  frames_needed?: number;
+  error?: string;
+}
+
+// Thrown when server returns 404 (session lost after a crash/restart).
+class SessionLostError extends Error {}
+
+async function postBatch(
+  body: Record<string, unknown>,
+  attempt: number,
+  log?: Logger,
+): Promise<BatchResponse> {
+  let res: Response;
+  let data: BatchResponse;
+  try {
+    res = await fetch(`${baseURL}/fingerprints/qr-frame-batch/`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(15000),
+    });
+    data = await res.json();
+  } catch (err) {
+    // Network error or 15 s timeout — retry with backoff.
+    if (attempt < MAX_RETRIES) {
+      log?.(`[API] network error, retry ${attempt + 1}/${MAX_RETRIES}`);
+      await sleep(BACKOFF_MS[attempt]);
+      return postBatch(body, attempt + 1, log);
+    }
+    throw err;
+  }
+
+  if (res.status === 200 || res.status === 202) return data;
+
+  // Session lost (server restart) — caller resets sessionId and retries from batch 1.
+  if (res.status === 404) throw new SessionLostError();
+
+  // Client errors — payload problem, no point retrying.
+  if (res.status === 400 || res.status === 410) {
+    throw new Error(data.error ?? `HTTP ${res.status}`);
+  }
+
+  // 500 / unexpected — retry same batch, same session_id.
+  if (attempt < MAX_RETRIES) {
+    log?.(`[API] server error ${res.status}, retry ${attempt + 1}/${MAX_RETRIES}`);
+    await sleep(BACKOFF_MS[attempt]);
+    return postBatch(body, attempt + 1, log);
+  }
+  throw new Error(`Server error after ${MAX_RETRIES} retries (HTTP ${res.status})`);
+}
+
+export async function authenticateWithBatches(
+  fingerprintId: string,
+  frames: number[][],
+  location: Coordinates,
+  companyId?: string,
+  log?: Logger,
+): Promise<BatchResponse> {
+  const encoded = encodeFrames(frames);
+  const encodedFrames = encoded.frames as string[];
+  const bits_per_frame = encoded.bits_per_frame as number;
+  const frame_encoding = encoded.frame_encoding as string;
+  const deviceName =
+    typeof navigator !== "undefined" ? navigator.userAgent.slice(0, 200) : undefined;
+
+  let sessionId: string | undefined;
+  let i = 0;
+  let sessionRestarts = 0;
+
+  while (i < encodedFrames.length) {
+    const batchNum = Math.floor(i / BATCH_SIZE) + 1;
+    const batchFrames = encodedFrames.slice(i, i + BATCH_SIZE);
+
+    const body: Record<string, unknown> = {
+      fingerprint_id: fingerprintId,
+      latitude: location.latitude,
+      longitude: location.longitude,
+      frames: batchFrames,
+      bits_per_frame,
+      frame_encoding,
+    };
+    if (sessionId) body.session_id = sessionId;
+    if (i === 0 && deviceName) body.device_name = deviceName;
+    if (companyId) body.company_id = companyId;
+
+    log?.(`[API] batch ${batchNum}/${Math.ceil(encodedFrames.length / BATCH_SIZE)} frames=${batchFrames.length} session=${sessionId ?? "null"}`);
+
+    let result: BatchResponse;
+    try {
+      result = await postBatch(body, 0, log);
+    } catch (err) {
+      if (err instanceof SessionLostError && sessionRestarts < MAX_RETRIES) {
+        log?.("[API] session lost — restarting from batch 1");
+        sessionId = undefined;
+        i = 0;
+        sessionRestarts++;
+        continue;
+      }
+      throw err;
+    }
+
+    sessionId = result.session_id;
+    log?.(`[API] batch ${batchNum} → status=${result.status} received=${result.frames_received ?? "?"}`);
+
+    if (result.status === "complete") return result;
+
+    i += BATCH_SIZE;
+  }
+
+  throw new Error("Authentication incomplete after all frames sent");
+}
+
+// ─── Legacy single-request endpoint (used by company flow) ───────────────────
+
 export async function sendBatch(
   fingerprintId: string,
   frames: number[][],

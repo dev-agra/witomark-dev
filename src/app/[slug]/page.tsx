@@ -35,7 +35,7 @@ import {
   resizeToGridSize,
   extractBinaryArray,
 } from "@/lib/qr-processing";
-import { sendBatch } from "@/lib/frame-api";
+import { authenticateWithBatches } from "@/lib/frame-api";
 import { useDebug } from "@/lib/debug-context";
 import DebugPanel from "@/components/DebugPanel";
 
@@ -1479,21 +1479,19 @@ const QRScanner = () => {
         setShowScanAgain(true);
         return;
       }
-      const data = await sendBatch(slug, allBinaryArrays, locationToSend) as Record<string, unknown>;
-      addLog(`[API] auth response: ${JSON.stringify(data).slice(0, 300)}`);
+      const data = await authenticateWithBatches(slug, allBinaryArrays, locationToSend, undefined, addLog);
+      addLog(`[API] auth response: status=${data.status} result=${data.final_auth_result ?? "none"} received=${data.frames_received ?? "?"}`);
 
       setShowScanAgain(true);
 
-      if (data?.error || !data?.final_auth_result) {
-        addLog(`[API] auth error: ${data?.error ?? "no final_auth_result"}`);
+      if (!data.final_auth_result) {
+        addLog("[API] auth error: no final_auth_result in complete response");
         setPostScanStatus({ stage: "", progress: 0, isProcessing: false });
         setAuthResult("error");
         return;
       }
 
-      if (data?.reference_id) setReferenceId(data.reference_id as string);
-
-      const authVerdict = (data.final_auth_result as string).toLowerCase();
+      const authVerdict = data.final_auth_result.toLowerCase();
       if (authVerdict === "genuine") {
         setAuthResult("genuine");
         setPostScanStatus({ stage: "Genuine!", progress: 100, isProcessing: false });
