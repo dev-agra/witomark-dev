@@ -5,7 +5,6 @@ import { Loader } from "lucide-react";
 
 import {
   getUserLocation,
-  isIOS,
   type Coordinates,
   reverseGeocode,
   checkLocationPermission,
@@ -200,16 +199,16 @@ const QRScanner = () => {
     })();
   }, []); // eslint-disable-line react-hooks/exhaustive-deps -- params.slug is stable for the lifetime of this page
 
-  // Capture location early on the landing page. If the user grants here and
-  // later revokes before/while scanning, we still have a fallback at send time.
+  // Best-effort cache seed on landing page load — no UI blocking.
+  // If location is already granted, we pre-cache coordinates so the fallback
+  // chain at send time always has a value even if the scan-time fetch is slow.
   useEffect(() => {
     (async () => {
-      addLog(`[LOC] landing page fetch start isIOS=${isIOS()}`);
       const loc = await getUserLocation({}, addLog);
-      addLog(`[LOC] landing page fetch result=${loc ? `${loc.latitude.toFixed(4)},${loc.longitude.toFixed(4)}` : "null"}`);
       if (loc) {
         cachedLocationRef.current = loc;
         locationRef.current = loc;
+        addLog(`[LOC] pre-cached ${loc.latitude.toFixed(4)},${loc.longitude.toFixed(4)}`);
       }
     })();
   }, []); // eslint-disable-line react-hooks/exhaustive-deps -- addLog is stable
