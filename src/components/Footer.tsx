@@ -31,7 +31,8 @@ const Footer = () => {
                         alt="Witomark Logo"
                     />
 
-                    {/* Contact */}
+                    {/* Contact — hidden on deployments that set NEXT_PUBLIC_HIDE_CONTACT=true */}
+                    {process.env.NEXT_PUBLIC_HIDE_CONTACT !== "true" && (
                     <motion.div
                         className="text-sm text-gray-900"
                         variants={slideUp}
@@ -43,6 +44,7 @@ const Footer = () => {
                         <p className="mb-1">hello@witomark.com</p>
                         <p>+91 99202 92255</p>
                     </motion.div>
+                    )}
 
                     {/* Address */}
                     <motion.div
