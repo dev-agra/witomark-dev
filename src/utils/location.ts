@@ -71,19 +71,12 @@ const verifyLocationWithGeolocation = (): Promise<boolean> => {
 };
 
 // Returns true if location access is available.
-// Always verifies with an actual getCurrentPosition call — the Permissions API
-// "granted" state is not reliable on iOS Safari ("Allow Once" can expire or
-// site-specific permission can be revoked while the API still reports "granted").
+// Always verifies with an actual getCurrentPosition call — iOS Safari lies both
+// ways: reports "denied" when actually granted (after Settings change), and
+// reports "granted" when actually denied ("Allow Once" expired). Never trust
+// the Permissions API on iOS; the real call is the only reliable check.
 export const checkLocationPermission = async (): Promise<boolean> => {
-    try {
-        const result = await navigator.permissions.query({ name: "geolocation" });
-        // "denied" from the Permissions API is reliable — skip the extra call.
-        if (result.state === "denied") return false;
-        // For "granted" or "prompt", verify with an actual call to catch iOS edge cases.
-        return await verifyLocationWithGeolocation();
-    } catch {
-        return await verifyLocationWithGeolocation();
-    }
+    return await verifyLocationWithGeolocation();
 };
 
 export async function reverseGeocode(lat: number, lon: number): Promise<string | null> {
