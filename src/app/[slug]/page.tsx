@@ -5,6 +5,7 @@ import { Loader } from "lucide-react";
 
 import {
   getUserLocation,
+  isIOS,
   type Coordinates,
   reverseGeocode,
   checkLocationPermission,
@@ -203,13 +204,15 @@ const QRScanner = () => {
   // later revokes before/while scanning, we still have a fallback at send time.
   useEffect(() => {
     (async () => {
+      addLog(`[LOC] landing page fetch start isIOS=${isIOS()}`);
       const loc = await getUserLocation();
+      addLog(`[LOC] landing page fetch result=${loc ? `${loc.latitude.toFixed(4)},${loc.longitude.toFixed(4)}` : "null"}`);
       if (loc) {
         cachedLocationRef.current = loc;
         locationRef.current = loc;
       }
     })();
-  }, []);
+  }, []); // eslint-disable-line react-hooks/exhaustive-deps -- addLog is stable
 
   const handleScanClick = () => {
     setShowScanner(true);
@@ -883,7 +886,9 @@ const QRScanner = () => {
   // ---- Location ----
 
   const initLocation = async () => {
+    addLog("[LOC] initLocation start");
     const location = await getUserLocation();
+    addLog(`[LOC] initLocation result=${location ? `${location.latitude.toFixed(4)},${location.longitude.toFixed(4)}` : "null"}`);
     if (location) {
       locationRef.current = location;
       cachedLocationRef.current = location;
@@ -1456,7 +1461,9 @@ const QRScanner = () => {
       // Fresh-first, cached fallback: try a quick fix (accepting a ~1-min-old
       // cached browser fix), then fall back to whatever we captured earlier on
       // the landing page so a mid-session permission revoke doesn't dead-end.
+      addLog("[LOC] send-time fetch start");
       const freshLocation = await getUserLocation({ timeout: 4000, maximumAge: 60000 });
+      addLog(`[LOC] send-time: fresh=${freshLocation ? "ok" : "null"} locationRef=${locationRef.current ? "ok" : "null"} cached=${cachedLocationRef.current ? "ok" : "null"}`);
       if (freshLocation) {
         locationRef.current = freshLocation;
         cachedLocationRef.current = freshLocation;

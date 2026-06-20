@@ -9,15 +9,23 @@ const tryGetPosition = (
     maximumAge: number,
 ): Promise<Coordinates | null> =>
     new Promise((resolve) => {
-        if (!navigator.geolocation) { resolve(null); return; }
+        if (!navigator.geolocation) {
+            console.error("[location] navigator.geolocation unavailable");
+            resolve(null);
+            return;
+        }
         navigator.geolocation.getCurrentPosition(
             (pos) => resolve({ latitude: pos.coords.latitude, longitude: pos.coords.longitude }),
-            () => resolve(null),
+            (err) => {
+                // err.code: 1=PERMISSION_DENIED 2=POSITION_UNAVAILABLE 3=TIMEOUT
+                console.error(`[location] getCurrentPosition failed: highAcc=${enableHighAccuracy} timeout=${timeout} code=${err.code} msg=${err.message}`);
+                resolve(null);
+            },
             { enableHighAccuracy, timeout, maximumAge },
         );
     });
 
-const isIOS = (): boolean =>
+export const isIOS = (): boolean =>
     typeof navigator !== "undefined" &&
     (/iPad|iPhone|iPod/.test(navigator.userAgent) ||
         (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1));
@@ -30,11 +38,19 @@ export const getUserLocation = async (
     options: { timeout?: number; maximumAge?: number } = {},
 ): Promise<Coordinates | null> => {
     const { timeout = 100000, maximumAge = 0 } = options;
+    const ios = isIOS();
+    console.log(`[location] getUserLocation isIOS=${ios} timeout=${timeout} maximumAge=${maximumAge}`);
 
-    if (isIOS()) {
+    if (ios) {
         const highAccuracy = await tryGetPosition(true, Math.min(timeout, 8000), maximumAge);
-        if (highAccuracy) return highAccuracy;
-        return tryGetPosition(false, 5000, Math.max(maximumAge, 60000));
+        if (highAccuracy) {
+            console.log("[location] GPS succeeded");
+            return highAccuracy;
+        }
+        console.warn("[location] GPS failed/timeout, trying WiFi/cellular fallback");
+        const lowAccuracy = await tryGetPosition(false, 5000, Math.max(maximumAge, 60000));
+        if (!lowAccuracy) console.error("[location] WiFi/cellular fallback also failed");
+        return lowAccuracy;
     }
 
     return tryGetPosition(true, timeout, maximumAge);
