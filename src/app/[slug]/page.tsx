@@ -886,6 +886,7 @@ const QRScanner = () => {
     const location = await getUserLocation();
     if (location) {
       locationRef.current = location;
+      cachedLocationRef.current = location;
       await reverseGeocode(location.latitude, location.longitude);
     }
   };

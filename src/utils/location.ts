@@ -3,35 +3,41 @@ export interface Coordinates {
     longitude: number;
 }
 
-export const getUserLocation = (
+const tryGetPosition = (
+    enableHighAccuracy: boolean,
+    timeout: number,
+    maximumAge: number,
+): Promise<Coordinates | null> =>
+    new Promise((resolve) => {
+        if (!navigator.geolocation) { resolve(null); return; }
+        navigator.geolocation.getCurrentPosition(
+            (pos) => resolve({ latitude: pos.coords.latitude, longitude: pos.coords.longitude }),
+            () => resolve(null),
+            { enableHighAccuracy, timeout, maximumAge },
+        );
+    });
+
+const isIOS = (): boolean =>
+    typeof navigator !== "undefined" &&
+    (/iPad|iPhone|iPod/.test(navigator.userAgent) ||
+        (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1));
+
+// On iOS, enableHighAccuracy=true forces a GPS fix which can take 30-60s indoors
+// and frequently fails, causing no_location errors. We try GPS first with a short
+// window, then fall back to WiFi/cellular (still accurate to ~10-50m on iOS).
+// On Android, GPS lock is fast so we keep the original high-accuracy-only behavior.
+export const getUserLocation = async (
     options: { timeout?: number; maximumAge?: number } = {},
 ): Promise<Coordinates | null> => {
     const { timeout = 100000, maximumAge = 0 } = options;
-    return new Promise((resolve) => {
-        if (!navigator.geolocation) {
-            console.warn("Geolocation is not supported by this browser.");
-            resolve(null);
-            return;
-        }
 
-        navigator.geolocation.getCurrentPosition(
-            (position) => {
-                resolve({
-                    latitude: position.coords.latitude,
-                    longitude: position.coords.longitude,
-                });
-            },
-            (error) => {
-                console.error("Error fetching location:", error.message);
-                resolve(null);
-            },
-            {
-                enableHighAccuracy: true,
-                timeout,
-                maximumAge,
-            }
-        );
-    });
+    if (isIOS()) {
+        const highAccuracy = await tryGetPosition(true, Math.min(timeout, 8000), maximumAge);
+        if (highAccuracy) return highAccuracy;
+        return tryGetPosition(false, 5000, Math.max(maximumAge, 60000));
+    }
+
+    return tryGetPosition(true, timeout, maximumAge);
 };
 
 const verifyLocationWithGeolocation = (): Promise<boolean> => {
