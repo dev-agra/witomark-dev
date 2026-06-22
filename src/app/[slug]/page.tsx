@@ -1725,7 +1725,7 @@ const QRScanner = () => {
               videoRef={videoRef}
               overlayCanvasRef={overlayCanvasRef}
               guideSizePx={guideSizePx}
-              showGuide={!showScanAgain && !cameraPermissionDenied && !locationPermissionDenied && !cameraResolutionTooLow}
+              showGuide={!cameraInitialising && !showScanAgain && !cameraPermissionDenied && !locationPermissionDenied && !cameraResolutionTooLow}
               cameraPermissionDenied={cameraPermissionDenied}
               locationPermissionDenied={locationPermissionDenied}
               cameraResolutionTooLow={cameraResolutionTooLow}
