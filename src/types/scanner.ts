@@ -53,4 +53,5 @@ export type AuthVerdict =
   | "recorded"
   | "blurred"
   | "error"
+  | "network_error"
   | null;

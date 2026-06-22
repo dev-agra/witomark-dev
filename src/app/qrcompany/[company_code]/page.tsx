@@ -37,7 +37,7 @@ import {
   resizeToGridSize,
   extractBinaryArray,
 } from "@/lib/qr-processing";
-import { sendBatch } from "@/lib/frame-api";
+import { authenticateWithBatches } from "@/lib/frame-api";
 import { useDebug } from "@/lib/debug-context";
 import DebugPanel from "@/components/DebugPanel";
 
@@ -1436,7 +1436,7 @@ const QRScanner = () => {
         setShowScanAgain(true);
         return;
       }
-      const data = await sendBatch(slug, allBinaryArrays, locationRef.current, companyId) as Record<string, unknown>;
+      const data = await authenticateWithBatches(slug, allBinaryArrays, locationRef.current, companyId);
 
       setShowScanAgain(true);
 

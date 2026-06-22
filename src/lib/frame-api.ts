@@ -65,7 +65,7 @@ export function computeFrameMetadata(frames: number[][]): FrameMetadata[] {
 type Logger = (msg: string) => void;
 
 const BATCH_SIZE = 5;
-const MAX_RETRIES = 3;
+const MAX_RETRIES = 2;           // 3 attempts × 8s + 3s backoff = ~27s < 30s session TTL
 const BACKOFF_MS = [1000, 2000, 4000];
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
@@ -73,6 +73,7 @@ interface BatchResponse {
   session_id: string;
   status: "accumulating" | "complete";
   final_auth_result?: string;
+  reference_id?: string;
   frames_received?: number;
   frames_needed?: number;
   error?: string;
@@ -89,15 +90,15 @@ async function postBatch(
   let res: Response;
   let data: BatchResponse;
   try {
-    res = await fetch(`${baseURL}/fingerprints/qr-frame-batch/`, {
+    res = await fetch(`${baseURL}/fingerprints/qr-authentication/`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(body),
-      signal: AbortSignal.timeout(15000),
+      signal: AbortSignal.timeout(8000),
     });
     data = await res.json();
   } catch (err) {
-    // Network error or 15 s timeout — retry with backoff.
+    // Network error or 8 s timeout — retry with backoff.
     if (attempt < MAX_RETRIES) {
       log?.(`[API] network error, retry ${attempt + 1}/${MAX_RETRIES}`);
       await sleep(BACKOFF_MS[attempt]);
@@ -186,37 +187,3 @@ export async function authenticateWithBatches(
   throw new Error("Authentication incomplete after all frames sent");
 }
 
-// ─── Legacy single-request endpoint (used by company flow) ───────────────────
-
-export async function sendBatch(
-  fingerprintId: string,
-  frames: number[][],
-  location: Coordinates | null,
-  companyId?: string,
-): Promise<unknown> {
-  const body: Record<string, unknown> = {
-    fingerprint_id: fingerprintId,
-    total_frames: frames.length,
-    frame_metadata: computeFrameMetadata(frames),
-    ...encodeFrames(frames),
-  };
-  if (companyId) {
-    body.company_id = companyId;
-  }
-  if (location) {
-    body.latitude = location.latitude;
-    body.longitude = location.longitude;
-  }
-
-  const resp = await fetch(`${baseURL}/fingerprints/qr-authentication/`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(body),
-  });
-  const rawText = await resp.text();
-  try {
-    return JSON.parse(rawText);
-  } catch {
-    throw new Error(`Non-JSON response (${resp.status}): ${rawText}`);
-  }
-}

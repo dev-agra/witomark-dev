@@ -152,6 +152,7 @@ const QRScanner = () => {
   const capabilitiesRetryAttempted = useRef<boolean>(false);
   const [isFlashOn, setIsFlashOn] = useState<boolean>(false);
   const [slowNetworkWarning, setSlowNetworkWarning] = useState<boolean>(false);
+  const [cameraInitialising, setCameraInitialising] = useState<boolean>(false);
   const [cameraResolutionTooLow, setCameraResolutionTooLow] = useState<boolean>(false);
   const [showRetryButton, setShowRetryButton] = useState<boolean>(false);
 
@@ -329,6 +330,7 @@ const QRScanner = () => {
 
     const handleVideoReady = () => {
       if (video.readyState >= video.HAVE_ENOUGH_DATA) {
+        setCameraInitialising(false);
         if (video.videoWidth > 0 && video.videoHeight > 0) {
           setDimen({
             width: video.videoWidth,
@@ -454,6 +456,7 @@ const QRScanner = () => {
   };
 
   const setupCamera = async () => {
+    setCameraInitialising(true);
     try {
       const initialConstraints = {
         video: {
@@ -741,6 +744,7 @@ const QRScanner = () => {
         setDimen({ width: w ?? 0, height: h ?? 0 });
       };
     } catch (err) {
+      setCameraInitialising(false);
       console.error("Failed to start video stream:", err);
       const name = (err as Error).name;
       if (name === "NotAllowedError" || name === "PermissionDeniedError") {
@@ -844,6 +848,7 @@ const QRScanner = () => {
 
     setIsFlashOn(false);
     setSlowNetworkWarning(false);
+    setCameraInitialising(false);
     setShowRetryButton(false);
     setPostScanStatus({ stage: "", progress: 0, isProcessing: false });
     setAuthResult(null);
@@ -1479,7 +1484,14 @@ const QRScanner = () => {
         setShowScanAgain(true);
         return;
       }
-      const data = await authenticateWithBatches(slug, allBinaryArrays, locationToSend, undefined, addLog);
+      const slowTimer = setTimeout(() => setSlowNetworkWarning(true), 4000);
+      let data;
+      try {
+        data = await authenticateWithBatches(slug, allBinaryArrays, locationToSend, undefined, addLog);
+      } finally {
+        clearTimeout(slowTimer);
+        setSlowNetworkWarning(false);
+      }
       addLog(`[API] auth response: status=${data.status} result=${data.final_auth_result ?? "none"} received=${data.frames_received ?? "?"}`);
 
       setShowScanAgain(true);
@@ -1516,11 +1528,19 @@ const QRScanner = () => {
       }
       return;
     } catch (e) {
-      const msg = (e as Error)?.message ?? String(e);
+      const err = e as Error;
+      const msg = err?.message ?? String(e);
       console.error("[processAndSendAllFrames] error:", e);
       addLog(`[API] exception: ${msg}`);
       setPostScanStatus({ stage: "", progress: 0, isProcessing: false });
-      setAuthResult("error");
+      const isNetworkError =
+        err?.name === "TypeError" ||
+        err?.name === "TimeoutError" ||
+        msg.toLowerCase().includes("load failed") ||
+        msg.toLowerCase().includes("failed to fetch") ||
+        msg.toLowerCase().includes("network") ||
+        msg.toLowerCase().includes("retries");
+      setAuthResult(isNetworkError ? "network_error" : "error");
       setShowScanAgain(true);
     }
   };
@@ -1710,13 +1730,22 @@ const QRScanner = () => {
               locationPermissionDenied={locationPermissionDenied}
               cameraResolutionTooLow={cameraResolutionTooLow}
             >
+              {/* Camera initialising */}
+              {cameraInitialising && (
+                <div className="absolute inset-0 z-10 flex items-center justify-center">
+                  <p className="text-gray-400 text-body">Initialising camera...</p>
+                </div>
+              )}
+
               {/* Processing overlay */}
               {postScanStatus.isProcessing && (
                 <div className="absolute inset-0 z-30 flex flex-col items-center justify-center bg-black/50 gap-3 p-4">
                   <Loader className="w-10 h-10 animate-spin text-white" />
                   <p className="text-white text-body font-medium text-center">Verifying Fingerprint...</p>
                   {slowNetworkWarning && (
-                    <p className="text-white/70 text-ref text-center">Taking longer than usual...</p>
+                    <span className="px-4 py-1.5 rounded-full bg-white/20 border border-white/40 text-white text-ref font-medium">
+                      Slow internet connection
+                    </span>
                   )}
                 </div>
               )}
@@ -1786,6 +1815,18 @@ const QRScanner = () => {
                     <div>
                       <h4 className="text-h2 font-bold text-black">Something went wrong</h4>
                       <p className="text-body text-black mt-1">Please scan again</p>
+                    </div>
+                  </div>
+                ) : authResult === "network_error" ? (
+                  <div className="absolute inset-0 z-40 flex flex-col items-center justify-center p-6 text-center gap-3" style={{ backgroundColor: "#f5f5de" }}>
+                    <svg width="72" height="72" viewBox="0 0 72 72" fill="none" xmlns="http://www.w3.org/2000/svg">
+                      <path d="M36 8L66 60H6L36 8Z" fill="#E6A817" stroke="#E6A817" strokeWidth="2" strokeLinejoin="round"/>
+                      <rect x="33" y="28" width="6" height="18" rx="3" fill="white"/>
+                      <rect x="33" y="50" width="6" height="6" rx="3" fill="white"/>
+                    </svg>
+                    <div>
+                      <h4 className="text-h2 font-bold text-black">Unstable internet</h4>
+                      <p className="text-body text-black mt-1">Please scan again with better connection</p>
                     </div>
                   </div>
                 ) : null
