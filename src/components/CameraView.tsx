@@ -54,6 +54,7 @@ export default function CameraView({
             height={384}
             className="w-full h-full"
             style={{ opacity: 0.8 }}
+            priority
           />
         </div>
       )}

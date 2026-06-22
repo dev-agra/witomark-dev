@@ -1,7 +1,7 @@
 import type { ScanningSettings } from "@/types/scanner";
 
 export const SETTINGS: ScanningSettings = {
-  FRAME_PROCESSING_INTERVAL: 30,
+  FRAME_PROCESSING_INTERVAL: 60,
   BLUR_THRESHOLD: 999,
   MIN_BLUR_THRESHOLD: 14,
   TARGET_QR_SIZE: 700,
@@ -29,7 +29,7 @@ export const MAX_BER_FRAMES = 20;
 // Max dimension for the downscaled detection canvas fed to ZXing.
 // ZXing only needs corner points — this canvas is never used for noise extraction.
 // At 1200px, a 600px MIN_QR_SIZE maps to ~240px at detection scale, well within ZXing's range.
-export const ZXING_DETECTION_SIZE = 1200;
+export const ZXING_DETECTION_SIZE = 900;
 
 // ---- Data Matrix (DM) ----
 // Matches the backend generator (DM_CREATOR, pylibdmtx ECC200).

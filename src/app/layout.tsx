@@ -30,6 +30,9 @@ export default function RootLayout({
 }>) {
     return (
         <html lang="en">
+            <head>
+                <link rel="preload" as="image" href="/Green-Guide-Frame.png" />
+            </head>
             <body className={`${geistSans.variable} ${geistMono.variable} ${inter.variable} antialiased`}>
                 <ClientProviders>{children}</ClientProviders>
             </body>
