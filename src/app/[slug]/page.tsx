@@ -152,7 +152,7 @@ const QRScanner = () => {
   const capabilitiesRetryAttempted = useRef<boolean>(false);
   const [isFlashOn, setIsFlashOn] = useState<boolean>(false);
   const [slowNetworkWarning, setSlowNetworkWarning] = useState<boolean>(false);
-  const [cameraInitialising, setCameraInitialising] = useState<boolean>(false);
+  const [cameraInitialising, setCameraInitialising] = useState<boolean>(true);
   const [cameraResolutionTooLow, setCameraResolutionTooLow] = useState<boolean>(false);
   const [showRetryButton, setShowRetryButton] = useState<boolean>(false);
 
@@ -848,7 +848,7 @@ const QRScanner = () => {
 
     setIsFlashOn(false);
     setSlowNetworkWarning(false);
-    setCameraInitialising(false);
+    setCameraInitialising(true);
     setShowRetryButton(false);
     setPostScanStatus({ stage: "", progress: 0, isProcessing: false });
     setAuthResult(null);
