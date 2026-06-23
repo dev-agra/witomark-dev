@@ -77,10 +77,30 @@ interface BatchResponse {
   frames_received?: number;
   frames_needed?: number;
   error?: string;
+  maintenance?: boolean;
 }
 
 // Thrown when server returns 404 (session lost after a crash/restart).
 class SessionLostError extends Error {}
+
+export async function pollUntilMaintenanceOver(log?: Logger): Promise<void> {
+  log?.("[MAINTENANCE] polling every 10s until server is back...");
+  while (true) {
+    await sleep(10000);
+    try {
+      const res = await fetch(`${baseURL}/maintenance/`, { signal: AbortSignal.timeout(5000) });
+      if (res.ok) {
+        const data = await res.json();
+        if (data.maintenance === false) {
+          log?.("[MAINTENANCE] server back online");
+          return;
+        }
+      }
+    } catch {
+      // Server still down — keep polling.
+    }
+  }
+}
 
 async function postBatch(
   body: Record<string, unknown>,

@@ -37,7 +37,7 @@ import {
   resizeToGridSize,
   extractBinaryArray,
 } from "@/lib/qr-processing";
-import { authenticateWithBatches } from "@/lib/frame-api";
+import { authenticateWithBatches, pollUntilMaintenanceOver } from "@/lib/frame-api";
 import { useDebug } from "@/lib/debug-context";
 import DebugPanel from "@/components/DebugPanel";
 
@@ -158,6 +158,7 @@ const QRScanner = () => {
   const capabilitiesRetryAttempted = useRef<boolean>(false);
   const [isFlashOn, setIsFlashOn] = useState<boolean>(false);
   const [slowNetworkWarning, setSlowNetworkWarning] = useState<boolean>(false);
+  const [showMaintenance, setShowMaintenance] = useState<boolean>(false);
   const [cameraResolutionTooLow, setCameraResolutionTooLow] = useState<boolean>(false);
   const [showRetryButton, setShowRetryButton] = useState<boolean>(false);
 
@@ -166,14 +167,20 @@ const QRScanner = () => {
   // ---- Company fetch ----
 
   useEffect(() => {
-    (async () => {
+    const fetchCompany = async () => {
       try {
         const response = await fetch(`${baseURL}/company/qr-company-details/${companyId}/`);
+        const data = await response.json();
+        if ((response.status === 502 || response.status === 503 || response.status === 504) && data?.maintenance === true) {
+          setShowMaintenance(true);
+          await pollUntilMaintenanceOver();
+          setShowMaintenance(false);
+          return fetchCompany();
+        }
         if (!response.ok) {
           setCompanyLoadError(true);
           return;
         }
-        const data = await response.json();
         setCompany({
           companyName: data.name ?? null,
           companyLogo: data.company_logo ?? null,
@@ -184,7 +191,8 @@ const QRScanner = () => {
         console.error("Error fetching company:", err);
         setCompanyLoadError(true);
       }
-    })();
+    };
+    fetchCompany();
   }, []); // eslint-disable-line react-hooks/exhaustive-deps -- companyId is stable for the lifetime of this page
 
   const handleScanClick = () => {
@@ -1585,6 +1593,24 @@ const QRScanner = () => {
 
   return (
     <div className="relative w-full h-screen overflow-hidden bg-white">
+      {/* Maintenance overlay */}
+      {showMaintenance && (
+        <div className="fixed inset-0 z-50 flex flex-col items-center justify-center p-6 text-center gap-3" style={{ backgroundColor: "#f5f5de" }}>
+          <svg width="64" height="64" viewBox="0 0 24 24" fill="none" stroke="#E6A817" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+            <path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z"/>
+          </svg>
+          <div>
+            <h4 className="text-h2 font-bold text-black">Under maintenance</h4>
+            <p className="text-body text-black mt-1">Server is being updated. We&apos;ll reconnect automatically.</p>
+          </div>
+          <span className="flex gap-1.5 mt-1">
+            <span className="w-2 h-2 rounded-full bg-gray-400 animate-bounce" style={{ animationDelay: "0ms" }} />
+            <span className="w-2 h-2 rounded-full bg-gray-400 animate-bounce" style={{ animationDelay: "150ms" }} />
+            <span className="w-2 h-2 rounded-full bg-gray-400 animate-bounce" style={{ animationDelay: "300ms" }} />
+          </span>
+        </div>
+      )}
+
       {/* Homepage (visible when showScanner is false) */}
         <div
           className={`absolute inset-0 bg-white overflow-hidden ${
