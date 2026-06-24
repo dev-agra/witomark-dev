@@ -18,9 +18,14 @@ const inter = Inter({
     subsets: ["latin"],
 });
 
+const isFasiculus = process.env.NEXT_PUBLIC_HIDE_CONTACT === "true";
+
 export const metadata: Metadata = {
-    title: "Witomark",
+    title: isFasiculus ? "Fasiculus" : "Witomark",
     description: "Scan and verify QR",
+    icons: {
+        icon: isFasiculus ? "/Fasiculus-App-Icon.png" : "/favicon.ico",
+    },
 };
 
 export default function RootLayout({
