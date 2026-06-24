@@ -1,5 +1,15 @@
 @import "tailwindcss";
 
+/* Suppress iOS Safari's native "Live Broadcast" badge and media controls that
+   appear briefly when a MediaStream starts on a <video> element. Our scanner
+   provides its own UI so no native controls are needed. */
+video::-webkit-media-controls,
+video::-webkit-media-controls-enclosure,
+video::-webkit-media-controls-panel,
+video::-webkit-media-controls-start-playback-button {
+  display: none !important;
+}
+
 :root {
   --background: #ffffff;
   --foreground: #171717;

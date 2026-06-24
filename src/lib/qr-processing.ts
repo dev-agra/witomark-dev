@@ -61,6 +61,7 @@ export function eccAlignFullQR(
   refCanvas: HTMLCanvasElement,
   inputCanvas: HTMLCanvasElement,
   warpSize: number = WARP_SIZE, // override for non-QR symbols (e.g. DM at 720)
+  logFn?: (msg: string) => void,
 ): HTMLCanvasElement {
   // eslint-disable-next-line @typescript-eslint/no-explicit-any -- OpenCV loaded at runtime via WASM
   const cv = (window as any).cv;
@@ -104,8 +105,8 @@ export function eccAlignFullQR(
         5,
       );
       eccOk = true;
-    } catch {
-      /* fallback to resize-only */
+    } catch (eccErr) {
+      logFn?.(`ecc-align fell back to resize: ${(eccErr as Error)?.message ?? String(eccErr)}`);
     }
 
     const alignedMat = track(new cv.Mat());
@@ -125,7 +126,8 @@ export function eccAlignFullQR(
     cv.imshow(resultCanvas, alignedMat);
     return resultCanvas;
   } catch (e) {
-    console.error("[eccAlignFullQR] error:", e);
+    const msg = (e as Error)?.message ?? String(e);
+    logFn?.(`ecc-align error: ${msg}`);
     const fallback = document.createElement("canvas");
     fallback.width = warpSize;
     fallback.height = warpSize;
@@ -212,23 +214,24 @@ export function extractBinaryArray(canvas: HTMLCanvasElement): number[] {
 export function applyPerspectiveCorrection(
   sourceCanvas: HTMLCanvasElement,
   result: QRScannerResult,
+  logFn?: (msg: string) => void,
 ): HTMLCanvasElement | null {
   // eslint-disable-next-line @typescript-eslint/no-explicit-any -- OpenCV loaded at runtime via WASM
   const cv = (window as any).cv;
 
   if (!cv) {
-    console.error("[PerspCorr] OpenCV not available");
+    logFn?.("perspCorr: OpenCV not available");
     return null;
   }
 
   if (!result?.cornerPoints || result.cornerPoints.length !== 4) {
-    console.error("[PerspCorr] Invalid corner points:", result?.cornerPoints);
+    logFn?.(`perspCorr: invalid corner points (${result?.cornerPoints?.length ?? 0})`);
     return null;
   }
 
   const ctx = sourceCanvas.getContext("2d");
   if (!ctx) {
-    console.error("[PerspCorr] Failed to get canvas context");
+    logFn?.("perspCorr: failed to get canvas context");
     return null;
   }
 
@@ -259,7 +262,7 @@ export function applyPerspectiveCorrection(
   const finalSize = Math.ceil(Math.max(width, height));
 
   if (finalSize <= 0 || !Number.isFinite(finalSize) || finalSize > 4000) {
-    console.error(`[PerspCorr] Invalid finalSize: ${finalSize}`);
+    logFn?.(`perspCorr: invalid finalSize=${finalSize}`);
     return null;
   }
 
@@ -285,7 +288,8 @@ export function applyPerspectiveCorrection(
     cv.imshow(outputCanvas, dst);
     return outputCanvas;
   } catch (e) {
-    console.error("[PerspCorr] Error:", e);
+    const msg = (e as Error)?.message ?? String(e);
+    logFn?.(`perspCorr error: ${msg}`);
     return null;
   } finally {
     cleanup();

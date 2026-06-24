@@ -1427,14 +1427,17 @@ const QRScanner = () => {
         });
 
         const stored = storedFramesRef.current[i];
+        const frameLog = (msg: string) => addLog(`[WARN] frame[${i}] ${msg}`);
         const croppedQR = applyPerspectiveCorrection(stored.canvas, {
           data: stored.qrData,
           cornerPoints: stored.cornerPoints,
-        });
+        }, frameLog);
+        stored.canvas.width = 0;
+        stored.canvas.height = 0;
         stored.canvas.remove();
-        if (!croppedQR) { addLog(`[WARN] frame[${i}] perspCorr failed (check browser console for OpenCV error) — skipping`); continue; }
+        if (!croppedQR) { continue; }
 
-        const alignedQR = eccAlignFullQR(referenceQRRef.current!, croppedQR);
+        const alignedQR = eccAlignFullQR(referenceQRRef.current!, croppedQR, undefined, frameLog);
         const noise324 = extractNoise324(alignedQR);
         const noise324Bin = binarizeCanvas(noise324);
 
@@ -1452,9 +1455,10 @@ const QRScanner = () => {
         const noise90 = resizeToGridSize(noise324Bin, gridSizeRef.current);
         const binaryArray = extractBinaryArray(noise90);
         allBinaryArrays.push(binaryArray);
-        croppedQR.remove();
-        [alignedQR, noise324, noise324Bin, noise90].forEach((c) => {
+        [croppedQR, alignedQR, noise324, noise324Bin, noise90].forEach((c) => {
           try {
+            c.width = 0;
+            c.height = 0;
             c.remove();
           } catch {
             /* ignore */
