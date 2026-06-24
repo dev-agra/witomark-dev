@@ -1765,7 +1765,7 @@ const QRScanner = () => {
             >
               {/* Camera initialising */}
               {cameraInitialising && !cameraPermissionDenied && !locationPermissionDenied && !cameraResolutionTooLow && (
-                <div className="absolute inset-0 z-10 flex items-center justify-center">
+                <div className="absolute inset-0 z-10 flex items-center justify-center bg-[#f2f2f2]">
                   <p className="text-gray-400 text-body">Initialising camera...</p>
                 </div>
               )}
