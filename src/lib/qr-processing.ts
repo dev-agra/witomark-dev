@@ -2,6 +2,7 @@
 import { qrcodegen } from "@/lib/qrcodegen";
 import type { QRScannerResult } from "@/types/scanner";
 import { QR_MODULES, NOISE_MODULES_DIM, WARP_SIZE } from "@/constants/scanner";
+import { cvTracker } from "@/lib/cv-utils";
 
 // Generate the reference QR canvas from a URL.
 // Uses qrcode-generator (same lib as backend) with version 5, error correction H.
@@ -64,45 +65,35 @@ export function eccAlignFullQR(
   // eslint-disable-next-line @typescript-eslint/no-explicit-any -- OpenCV loaded at runtime via WASM
   const cv = (window as any).cv;
 
-  let refMat: any = null,
-    inputMat: any = null,
-    inputResized: any = null;
-  let refGray: any = null,
-    inputResizedGray: any = null;
-  let refFloat: any = null,
-    inputFloat: any = null;
-  let warpMatrix: any = null,
-    alignedMat: any = null,
-    emptyMask: any = null;
-
+  const { track, cleanup } = cvTracker();
   try {
-    refMat = cv.imread(refCanvas);
-    inputMat = cv.imread(inputCanvas);
+    const refMat = track(cv.imread(refCanvas));
+    const inputMat = track(cv.imread(inputCanvas));
 
-    inputResized = new cv.Mat();
-    cv.resize(inputMat, inputResized, new cv.Size(warpSize, warpSize));
+    const inputResized = track(new cv.Mat());
+    cv.resize(inputMat, inputResized, track(new cv.Size(warpSize, warpSize)));
 
-    refGray = new cv.Mat();
+    const refGray = track(new cv.Mat());
     cv.cvtColor(refMat, refGray, cv.COLOR_RGBA2GRAY);
 
-    inputResizedGray = new cv.Mat();
+    const inputResizedGray = track(new cv.Mat());
     cv.cvtColor(inputResized, inputResizedGray, cv.COLOR_RGBA2GRAY);
 
-    refFloat = new cv.Mat();
-    inputFloat = new cv.Mat();
+    const refFloat = track(new cv.Mat());
+    const inputFloat = track(new cv.Mat());
     refGray.convertTo(refFloat, cv.CV_32F);
     inputResizedGray.convertTo(inputFloat, cv.CV_32F);
 
-    const criteria = new cv.TermCriteria(
+    const criteria = track(new cv.TermCriteria(
       cv.TERM_CRITERIA_EPS | cv.TERM_CRITERIA_COUNT,
       50,
       1e-2,
-    );
+    ));
 
     let eccOk = false;
-    emptyMask = new cv.Mat();
+    const emptyMask = track(new cv.Mat());
+    const warpMatrix = track(cv.Mat.eye(2, 3, cv.CV_32F));
     try {
-      warpMatrix = cv.Mat.eye(2, 3, cv.CV_32F);
       cv.findTransformECC(
         refFloat,
         inputFloat,
@@ -117,13 +108,13 @@ export function eccAlignFullQR(
       /* fallback to resize-only */
     }
 
-    alignedMat = new cv.Mat();
+    const alignedMat = track(new cv.Mat());
     if (eccOk) {
       cv.warpAffine(
         inputResized,
         alignedMat,
         warpMatrix,
-        new cv.Size(warpSize, warpSize),
+        track(new cv.Size(warpSize, warpSize)),
         cv.INTER_LINEAR | cv.WARP_INVERSE_MAP,
       );
     } else {
@@ -141,24 +132,7 @@ export function eccAlignFullQR(
     fallback.getContext("2d")!.drawImage(inputCanvas, 0, 0, warpSize, warpSize);
     return fallback;
   } finally {
-    [
-      refMat,
-      inputMat,
-      inputResized,
-      refGray,
-      inputResizedGray,
-      refFloat,
-      inputFloat,
-      warpMatrix,
-      alignedMat,
-      emptyMask,
-    ].forEach((m) => {
-      try {
-        if (m) m.delete();
-      } catch {
-        /* ignore cleanup errors */
-      }
-    });
+    cleanup();
   }
 }
 
@@ -196,34 +170,18 @@ export function binarizeCanvas(
 
   const w = canvas.width,
     h = canvas.height;
-  let src: any = null,
-    grayMat: any = null,
-    dst: any = null;
+  const { track, cleanup } = cvTracker();
   try {
-    src = cv.matFromImageData(canvas.getContext("2d")!.getImageData(0, 0, w, h));
-    grayMat = new cv.Mat();
+    const src = track(cv.matFromImageData(canvas.getContext("2d")!.getImageData(0, 0, w, h)));
+    const grayMat = track(new cv.Mat());
     cv.cvtColor(src, grayMat, cv.COLOR_RGBA2GRAY);
-    dst = new cv.Mat();
-    cv.adaptiveThreshold(
-      grayMat,
-      dst,
-      255,
-      cv.ADAPTIVE_THRESH_GAUSSIAN_C,
-      cv.THRESH_BINARY,
-      blockSize,
-      C,
-    );
+    const dst = track(new cv.Mat());
+    cv.adaptiveThreshold(grayMat, dst, 255, cv.ADAPTIVE_THRESH_GAUSSIAN_C, cv.THRESH_BINARY, blockSize, C);
     const out = document.createElement("canvas");
     cv.imshow(out, dst);
     return out;
   } finally {
-    [src, grayMat, dst].forEach((m) => {
-      try {
-        if (m) m.delete();
-      } catch {
-        /* ignore cleanup errors */
-      }
-    });
+    cleanup();
   }
 }
 
@@ -309,26 +267,17 @@ export function applyPerspectiveCorrection(
     0, 0, finalSize, 0, finalSize, finalSize, 0, finalSize,
   ]);
 
-  let srcPoints: any,
-    dstPoints: any,
-    perspectiveMatrix: any,
-    src: any,
-    dst: any;
+  const { track, cleanup } = cvTracker();
   try {
-    srcPoints = cv.matFromArray(4, 1, cv.CV_32FC2, srcPointsArray);
-    dstPoints = cv.matFromArray(4, 1, cv.CV_32FC2, dstPointsArray);
-    perspectiveMatrix = cv.getPerspectiveTransform(srcPoints, dstPoints);
+    const srcPoints = track(cv.matFromArray(4, 1, cv.CV_32FC2, srcPointsArray));
+    const dstPoints = track(cv.matFromArray(4, 1, cv.CV_32FC2, dstPointsArray));
+    const perspectiveMatrix = track(cv.getPerspectiveTransform(srcPoints, dstPoints));
 
     const imgData = ctx.getImageData(0, 0, sourceCanvas.width, sourceCanvas.height);
-    src = cv.matFromImageData(imgData);
+    const src = track(cv.matFromImageData(imgData));
 
-    dst = new cv.Mat();
-    cv.warpPerspective(
-      src,
-      dst,
-      perspectiveMatrix,
-      new cv.Size(finalSize, finalSize),
-    );
+    const dst = track(new cv.Mat());
+    cv.warpPerspective(src, dst, perspectiveMatrix, track(new cv.Size(finalSize, finalSize)));
 
     const outputCanvas = document.createElement("canvas");
     outputCanvas.width = finalSize;
@@ -339,12 +288,6 @@ export function applyPerspectiveCorrection(
     console.error("[PerspCorr] Error:", e);
     return null;
   } finally {
-    [src, dst, srcPoints, dstPoints, perspectiveMatrix].forEach((m) => {
-      try {
-        if (m) m.delete();
-      } catch {
-        /* ignore cleanup errors */
-      }
-    });
+    cleanup();
   }
 }

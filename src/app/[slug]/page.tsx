@@ -1410,6 +1410,8 @@ const QRScanner = () => {
         referenceQRRef.current = generateReferenceQRCanvas(scannedQRDataRef.current);
       }
 
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      if (!(window as any).cv?.Mat) addLog("[WARN] OpenCV not available at processing time — all frames will fail");
       const allBinaryArrays: number[][] = [];
       const totalFrames = storedFramesRef.current.length;
       for (let i = 0; i < totalFrames; i++) {
@@ -1426,7 +1428,7 @@ const QRScanner = () => {
           cornerPoints: stored.cornerPoints,
         });
         stored.canvas.remove();
-        if (!croppedQR) continue;
+        if (!croppedQR) { addLog(`[WARN] frame[${i}] perspCorr failed (check browser console for OpenCV error) — skipping`); continue; }
 
         const alignedQR = eccAlignFullQR(referenceQRRef.current!, croppedQR);
         const noise324 = extractNoise324(alignedQR);
@@ -1456,6 +1458,7 @@ const QRScanner = () => {
         });
       }
       storedFramesRef.current = [];
+      addLog(`[PROC] frames collected=${totalFrames} passed=${allBinaryArrays.length} dropped=${totalFrames - allBinaryArrays.length}`);
 
       if (allBinaryArrays.length === 0) {
         addLog("[ERROR] no_binary_arrays: all frames failed processing");

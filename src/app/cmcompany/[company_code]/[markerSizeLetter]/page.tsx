@@ -16,6 +16,7 @@ import {
 } from "@/lib/camera";
 import { drawGuideMessage } from "@/lib/scanner-ui";
 import { encodeFrames } from "@/lib/frame-encoding";
+import { cvTracker } from "@/lib/cv-utils";
 
 declare global {
   interface Window { cv: any; }
@@ -676,22 +677,22 @@ const CMCompanyPage = ({ params }: { params: Promise<{ company_code: string; mar
     if (!window.cv || !sizeConfig) return null;
     const cv = window.cv;
     const T = sizeConfig.alignmentSize;
-    let srcMat: any, srcPts: any, dstPts: any, M: any, dst: any;
+    const { track, cleanup } = cvTracker();
     try {
       const imgData = sourceCanvas.getContext('2d')!.getImageData(0, 0, sourceCanvas.width, sourceCanvas.height);
-      srcMat = cv.matFromImageData(imgData);
+      const srcMat = track(cv.matFromImageData(imgData));
       const [tl,tr,br,bl] = corners;
-      srcPts = cv.matFromArray(4,1,cv.CV_32FC2, new Float32Array([tl.x,tl.y,tr.x,tr.y,br.x,br.y,bl.x,bl.y]));
-      dstPts = cv.matFromArray(4,1,cv.CV_32FC2, new Float32Array([0,0,T,0,T,T,0,T]));
-      M = cv.getPerspectiveTransform(srcPts, dstPts);
-      dst = new cv.Mat();
-      cv.warpPerspective(srcMat, dst, M, new cv.Size(T, T));
+      const srcPts = track(cv.matFromArray(4,1,cv.CV_32FC2, new Float32Array([tl.x,tl.y,tr.x,tr.y,br.x,br.y,bl.x,bl.y])));
+      const dstPts = track(cv.matFromArray(4,1,cv.CV_32FC2, new Float32Array([0,0,T,0,T,T,0,T])));
+      const M = track(cv.getPerspectiveTransform(srcPts, dstPts));
+      const dst = track(new cv.Mat());
+      cv.warpPerspective(srcMat, dst, M, track(new cv.Size(T, T)));
       const out = document.createElement('canvas');
       out.width = out.height = T;
       cv.imshow(out, dst);
       return out;
     } catch(e) { console.error('[Persp]', e); return null; }
-    finally { [srcMat,srcPts,dstPts,M,dst].forEach(m => { try { m?.delete(); } catch(_){} }); }
+    finally { cleanup(); }
   };
 
   const correctOrientation = (canvas: HTMLCanvasElement, orientation: number): HTMLCanvasElement => {
@@ -761,17 +762,17 @@ const CMCompanyPage = ({ params }: { params: Promise<{ company_code: string; mar
     const A  = sizeConfig.alignmentSize;
     const S  = sizeConfig.markerSize;
     const BW = sizeConfig.borderWidth;
-    let mat: any, gray: any, binFull: any, small: any, bin: any;
+    const { track, cleanup } = cvTracker();
     try {
       const imgData = aligned.getContext('2d', { willReadFrequently: true })!.getImageData(0, 0, A, A);
-      mat = cv.matFromImageData(imgData);
-      gray = new cv.Mat();
+      const mat = track(cv.matFromImageData(imgData));
+      const gray = track(new cv.Mat());
       cv.cvtColor(mat, gray, cv.COLOR_RGBA2GRAY);
-      binFull = new cv.Mat();
+      const binFull = track(new cv.Mat());
       cv.adaptiveThreshold(gray, binFull, 255, cv.ADAPTIVE_THRESH_GAUSSIAN_C, cv.THRESH_BINARY, 17, 1);
-      small = new cv.Mat();
-      cv.resize(binFull, small, new cv.Size(S, S), 0, 0, cv.INTER_AREA);
-      bin = new cv.Mat();
+      const small = track(new cv.Mat());
+      cv.resize(binFull, small, track(new cv.Size(S, S)), 0, 0, cv.INTER_AREA);
+      const bin = track(new cv.Mat());
       cv.threshold(small, bin, 128, 255, cv.THRESH_BINARY);
       const result: number[] = [];
       for (let row = BW; row < S - BW; row++)
@@ -779,7 +780,7 @@ const CMCompanyPage = ({ params }: { params: Promise<{ company_code: string; mar
           result.push(bin.ucharAt(row, col) > 128 ? 1 : 0);
       return result;
     } catch(e) { console.error('[Extract]', e); return null; }
-    finally { [mat,gray,binFull,small,bin].forEach(m => { try { m?.delete(); } catch(_){} }); }
+    finally { cleanup(); }
   };
 
   // ─── API ─────────────────────────────────────────────────────────────────
