@@ -337,7 +337,10 @@ const QRScanner = () => {
     if (!video) return;
 
     const handleVideoReady = () => {
-      if (video.readyState >= video.HAVE_ENOUGH_DATA) {
+      // HAVE_FUTURE_DATA (3) = canplay level — camera is already showing frames
+      // at this point. Waiting for HAVE_ENOUGH_DATA (4) causes a visible stagger
+      // on repeat scans because the guide is blocked while the camera is already live.
+      if (video.readyState >= video.HAVE_FUTURE_DATA) {
         setCameraInitialising(false);
         if (video.videoWidth > 0 && video.videoHeight > 0) {
           setDimen({
@@ -391,7 +394,8 @@ const QRScanner = () => {
     video.addEventListener("play", handleVideoReady);
     video.addEventListener("canplay", handleVideoReady);
 
-    if (video.readyState >= video.HAVE_ENOUGH_DATA) {
+    if (video.readyState >= video.HAVE_FUTURE_DATA) {
+      setCameraInitialising(false);
       if (video.videoWidth > 0 && video.videoHeight > 0) {
         setDimen({
           width: video.videoWidth,
