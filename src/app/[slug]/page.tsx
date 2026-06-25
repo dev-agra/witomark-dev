@@ -1494,6 +1494,8 @@ const QRScanner = () => {
       }
       addLog(`[API] auth response: status=${data.status} result=${data.final_auth_result ?? "none"} received=${data.frames_received ?? "?"}`);
 
+      if (data.reference_id) setReferenceId(data.reference_id);
+
       setShowScanAgain(true);
 
       if (!data.final_auth_result) {
