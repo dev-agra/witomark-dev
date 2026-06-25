@@ -17,6 +17,7 @@ import { cvTracker } from "@/lib/cv-utils";
 let eccConsecutiveFailures = 0;
 let eccDisabledForSession = false;
 let eccErrorLogged = false; // log the decoded ECC failure reason only once per session
+let eccCriteriaLogged = false; // log the resolved criteria.type once, to confirm the fix is live
 const ECC_FAILURE_LIMIT = 5;
 
 // When opencv.js (a C++/WASM build) throws, the JS catch receives a bare heap
@@ -124,11 +125,29 @@ export function eccAlignFullQR(
       refGray.convertTo(refFloat, cv.CV_32F);
       inputResizedGray.convertTo(inputFloat, cv.CV_32F);
 
-      const criteria = track(new cv.TermCriteria(
-        cv.TERM_CRITERIA_EPS | cv.TERM_CRITERIA_COUNT,
-        50,
-        1e-2,
-      ));
+      // opencv.js 4.8.0 does not expose cv.TERM_CRITERIA_EPS / cv.TERM_CRITERIA_COUNT
+      // (they resolve to undefined → type 0 → "criteria.type & COUNT || EPS" assertion
+      // fails inside findTransformECC, which is why ECC has always thrown). Prefer the
+      // named constants when present, else fall back to the stable ABI values:
+      // COUNT/MAX_ITER = 1, EPS = 2.
+      const TERM_COUNT = cv.TERM_CRITERIA_COUNT ?? cv.TermCriteria_COUNT ?? 1;
+      const TERM_EPS = cv.TERM_CRITERIA_EPS ?? cv.TermCriteria_EPS ?? 2;
+      const TERM_TYPE = TERM_COUNT | TERM_EPS;
+      const criteria = track(new cv.TermCriteria(TERM_TYPE, 50, 1e-2));
+      // Belt-and-suspenders: some opencv.js builds don't populate fields from the
+      // constructor args, so set them explicitly too.
+      try {
+        criteria.type = TERM_TYPE;
+        criteria.maxCount = 50;
+        criteria.epsilon = 1e-2;
+      } catch {
+        /* read-only in this build — constructor value stands */
+      }
+      // One-shot confirmation that the fix is live: type must be non-zero (3).
+      if (!eccCriteriaLogged) {
+        eccCriteriaLogged = true;
+        logFn?.(`ecc criteria.type=${criteria.type} (expect 3)`);
+      }
 
       const emptyMask = track(new cv.Mat());
       const warpMatrix = track(cv.Mat.eye(2, 3, cv.CV_32F));
