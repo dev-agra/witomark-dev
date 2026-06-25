@@ -4,6 +4,37 @@ import type { QRScannerResult } from "@/types/scanner";
 import { QR_MODULES, NOISE_MODULES_DIM, WARP_SIZE } from "@/constants/scanner";
 import { cvTracker } from "@/lib/cv-utils";
 
+// findTransformECC throws (cv::Error::StsNoConv) whenever it fails to converge.
+// On some devices/images it fails on every frame, and each thrown C++ exception
+// leaks WASM heap memory — emscripten cannot free exceptions caught in JS unless
+// opencv.js was built with EXPORT_EXCEPTION_HANDLING_HELPERS (it is not). Twenty
+// throws per scan progressively exhaust the heap and, after ~15 scans, even
+// unrelated allocations (e.g. perspective correction) start failing. To bound the
+// leak we count consecutive ECC non-convergences and, past a small threshold,
+// stop attempting ECC for the rest of the page session and use the resize-only
+// fallback, which is functionally equivalent for these scans. Any single success
+// resets the counter, so devices where ECC genuinely works keep using it.
+let eccConsecutiveFailures = 0;
+let eccDisabledForSession = false;
+let eccErrorLogged = false; // log the decoded ECC failure reason only once per session
+const ECC_FAILURE_LIMIT = 5;
+
+// When opencv.js (a C++/WASM build) throws, the JS catch receives a bare heap
+// pointer (a number), not an Error — so .message is undefined and String() just
+// prints the address. cv.exceptionFromPtr turns that pointer into the real
+// cv::Exception so we can see the actual reason (e.g. "did not converge" vs an
+// argument/overload error). Used for one-shot diagnostics; safe if unavailable.
+function decodeCvException(cv: any, err: unknown): string {
+  try {
+    if (typeof err === "number" && cv?.exceptionFromPtr) {
+      return cv.exceptionFromPtr(err).msg ?? String(err);
+    }
+  } catch {
+    /* fall through to best-effort string */
+  }
+  return (err as Error)?.message ?? String(err);
+}
+
 // Generate the reference QR canvas from a URL.
 // Uses qrcode-generator (same lib as backend) with version 5, error correction H.
 // Draws QR modules at cellSize px each, leaves the noise area blank (white),
@@ -68,57 +99,75 @@ export function eccAlignFullQR(
 
   const { track, cleanup } = cvTracker();
   try {
-    const refMat = track(cv.imread(refCanvas));
     const inputMat = track(cv.imread(inputCanvas));
 
     const inputResized = track(new cv.Mat());
     cv.resize(inputMat, inputResized, track(new cv.Size(warpSize, warpSize)));
 
-    const refGray = track(new cv.Mat());
-    cv.cvtColor(refMat, refGray, cv.COLOR_RGBA2GRAY);
-
-    const inputResizedGray = track(new cv.Mat());
-    cv.cvtColor(inputResized, inputResizedGray, cv.COLOR_RGBA2GRAY);
-
-    const refFloat = track(new cv.Mat());
-    const inputFloat = track(new cv.Mat());
-    refGray.convertTo(refFloat, cv.CV_32F);
-    inputResizedGray.convertTo(inputFloat, cv.CV_32F);
-
-    const criteria = track(new cv.TermCriteria(
-      cv.TERM_CRITERIA_EPS | cv.TERM_CRITERIA_COUNT,
-      50,
-      1e-2,
-    ));
-
+    const alignedMat = track(new cv.Mat());
     let eccOk = false;
-    const emptyMask = track(new cv.Mat());
-    const warpMatrix = track(cv.Mat.eye(2, 3, cv.CV_32F));
-    try {
-      cv.findTransformECC(
-        refFloat,
-        inputFloat,
-        warpMatrix,
-        cv.MOTION_EUCLIDEAN,
-        criteria,
-        emptyMask,
-        5,
-      );
-      eccOk = true;
-    } catch (eccErr) {
-      logFn?.(`ecc-align fell back to resize: ${(eccErr as Error)?.message ?? String(eccErr)}`);
+
+    // Skip ECC entirely once it has proven it won't converge on this device —
+    // every attempt would otherwise throw and leak a C++ exception (see note at
+    // top of file). The ECC-only work (gray/float conversions) is also skipped.
+    if (!eccDisabledForSession) {
+      const refMat = track(cv.imread(refCanvas));
+
+      const refGray = track(new cv.Mat());
+      cv.cvtColor(refMat, refGray, cv.COLOR_RGBA2GRAY);
+
+      const inputResizedGray = track(new cv.Mat());
+      cv.cvtColor(inputResized, inputResizedGray, cv.COLOR_RGBA2GRAY);
+
+      const refFloat = track(new cv.Mat());
+      const inputFloat = track(new cv.Mat());
+      refGray.convertTo(refFloat, cv.CV_32F);
+      inputResizedGray.convertTo(inputFloat, cv.CV_32F);
+
+      const criteria = track(new cv.TermCriteria(
+        cv.TERM_CRITERIA_EPS | cv.TERM_CRITERIA_COUNT,
+        50,
+        1e-2,
+      ));
+
+      const emptyMask = track(new cv.Mat());
+      const warpMatrix = track(cv.Mat.eye(2, 3, cv.CV_32F));
+      try {
+        cv.findTransformECC(
+          refFloat,
+          inputFloat,
+          warpMatrix,
+          cv.MOTION_EUCLIDEAN,
+          criteria,
+          emptyMask,
+          5,
+        );
+        cv.warpAffine(
+          inputResized,
+          alignedMat,
+          warpMatrix,
+          track(new cv.Size(warpSize, warpSize)),
+          cv.INTER_LINEAR | cv.WARP_INVERSE_MAP,
+        );
+        eccOk = true;
+        eccConsecutiveFailures = 0;
+      } catch (eccErr) {
+        eccConsecutiveFailures++;
+        // Decode and surface the real OpenCV reason exactly once per session.
+        if (!eccErrorLogged) {
+          eccErrorLogged = true;
+          logFn?.(`ecc-align reason: ${decodeCvException(cv, eccErr)}`);
+        }
+        if (eccConsecutiveFailures >= ECC_FAILURE_LIMIT) {
+          eccDisabledForSession = true;
+          logFn?.(`ecc-align disabled for session after ${ECC_FAILURE_LIMIT} failures (resize fallback)`);
+        } else {
+          logFn?.("ecc-align fell back to resize");
+        }
+      }
     }
 
-    const alignedMat = track(new cv.Mat());
-    if (eccOk) {
-      cv.warpAffine(
-        inputResized,
-        alignedMat,
-        warpMatrix,
-        track(new cv.Size(warpSize, warpSize)),
-        cv.INTER_LINEAR | cv.WARP_INVERSE_MAP,
-      );
-    } else {
+    if (!eccOk) {
       inputResized.copyTo(alignedMat);
     }
 
