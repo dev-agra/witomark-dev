@@ -1513,7 +1513,9 @@ const QRScanner = () => {
       }
       addLog(`[API] auth response: status=${data.status} result=${data.final_auth_result ?? "none"} received=${data.frames_received ?? "?"}`);
 
-      if (data.reference_id) setReferenceId(data.reference_id);
+      // Backend returns the short session code as the user-facing reference. Prefer
+      // an explicit reference_id if present, otherwise fall back to session_id.
+      setReferenceId(data.reference_id ?? data.session_id ?? null);
 
       setShowScanAgain(true);
 
