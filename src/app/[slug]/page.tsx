@@ -535,6 +535,13 @@ const QRScanner = () => {
 
         const capabilities = track.getCapabilities();
 
+        // Instrumentation only (no behaviour change): log the resolution the device
+        // ACTUALLY negotiated vs what we requested. On low-end Android a 3000px
+        // request often silently falls back or returns upscaled pixels — this tells
+        // us whether soft captures are a resolution/interpolation issue or focus.
+        const camSettings = track.getSettings();
+        addLog(`[CAM] requested=${idealResolutionRef.current} actual=${camSettings.width}x${camSettings.height} fps=${Math.round(camSettings.frameRate ?? 0)}`);
+
         if (cameraCapabilities.length === 0 && filteredDevices.length > 0) {
           const currentDeviceId = track.getSettings().deviceId;
           const currentDevice = filteredDevices.find(
