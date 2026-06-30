@@ -334,6 +334,21 @@ export function applyPerspectiveCorrection(
     return null;
   }
 
+  // Diagnostic: the four side lengths of the zxing corner quad. For a correctly
+  // detected QR they should be ~equal (it's square, even under perspective). A
+  // side that's noticeably off means zxing placed a corner off the QR edge — the
+  // root cause of a mis-framed (beige-band) capture, since the warp maps THESE
+  // corners to the square. TL/TR/BR/BL are in cropped-canvas coordinates.
+  const sideT = Math.round(Math.hypot(topRight.x - topLeft.x, topRight.y - topLeft.y));
+  const sideR = Math.round(Math.hypot(bottomRight.x - topRight.x, bottomRight.y - topRight.y));
+  const sideB = Math.round(Math.hypot(bottomRight.x - bottomLeft.x, bottomRight.y - bottomLeft.y));
+  const sideL = Math.round(Math.hypot(bottomLeft.x - topLeft.x, bottomLeft.y - topLeft.y));
+  logFn?.(
+    `persp sides T=${sideT} R=${sideR} B=${sideB} L=${sideL} sz=${finalSize} | ` +
+      `TL=${Math.round(topLeft.x)},${Math.round(topLeft.y)} TR=${Math.round(topRight.x)},${Math.round(topRight.y)} ` +
+      `BR=${Math.round(bottomRight.x)},${Math.round(bottomRight.y)} BL=${Math.round(bottomLeft.x)},${Math.round(bottomLeft.y)}`,
+  );
+
   const dstPointsArray = new Float32Array([
     0, 0, finalSize, 0, finalSize, finalSize, 0, finalSize,
   ]);
