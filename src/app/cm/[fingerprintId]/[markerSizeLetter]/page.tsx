@@ -4,7 +4,9 @@
 
 import React, { useRef, useState, useEffect, useCallback, use } from "react";
 import { RefreshCw, Loader } from "lucide-react";
-import { getUserLocation, Coordinates, checkLocationPermission } from "@/utils/location";
+import { Coordinates, checkLocationPermission } from "@/utils/location";
+import { useLocationManager } from "@/hooks/useLocationManager";
+import { useDebug } from "@/lib/debug-context";
 import { baseURL } from "@/utils/constants";
 import PermissionStatus from "@/components/PermissionStatus";
 import ActiveQRLandingPage from "@/components/ActiveQRLandingPage";
@@ -254,7 +256,8 @@ const CMPage = ({ params }: { params: Promise<{ fingerprintId: string; markerSiz
   const [authResult, setAuthResult] = useState<AuthVerdict>(null);
   const [referenceId, setReferenceId] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
-  const locationRef = useRef<Coordinates | null>(null);
+  const location = useLocationManager();
+  const { isDebug, addLog, logs } = useDebug();
 
   const [backCameraDevices, setBackCameraDevices] = useState<MediaDeviceInfo[]>([]);
   const [selectedDeviceId, setSelectedDeviceId] = useState<string | null>(null);
@@ -304,6 +307,7 @@ const CMPage = ({ params }: { params: Promise<{ fingerprintId: string; markerSiz
 
   const handleError = (msg: string, code: string) => {
     console.error(`[CM Error] ${code}: ${msg}`);
+    addLog(`[ERROR] ${code}: ${msg}`);
     setErrorMsg(msg);
   };
 
@@ -426,7 +430,7 @@ const CMPage = ({ params }: { params: Promise<{ fingerprintId: string; markerSiz
         return;
       }
       setLocationPermissionDenied(false);
-      setTimeout(() => initLocation(), 300);
+      setTimeout(() => location.prefetch(addLog), 300);
     })();
   }, [showScanner]);
 
@@ -439,13 +443,6 @@ const CMPage = ({ params }: { params: Promise<{ fingerprintId: string; markerSiz
     if (selectedDeviceId) changeStream(selectedDeviceId);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selectedDeviceId]);
-
-  // ─── Location ────────────────────────────────────────────────────────────
-
-  const initLocation = async () => {
-    const loc = await getUserLocation();
-    if (loc) locationRef.current = loc;
-  };
 
   // ─── Camera ──────────────────────────────────────────────────────────────
 
@@ -814,17 +811,15 @@ const CMPage = ({ params }: { params: Promise<{ fingerprintId: string; markerSiz
     });
   };
 
-  const sendBatch = async (fpId: string, frames: number[][]): Promise<any> => {
+  const sendBatch = async (fpId: string, frames: number[][], coords: Coordinates): Promise<any> => {
     const body: Record<string, any> = {
       fingerprint_id: fpId,
       total_frames: frames.length,
       frame_metadata: computeFrameMetadata(frames),
       ...encodeFrames(frames),
+      latitude: coords.latitude,
+      longitude: coords.longitude,
     };
-    if (locationRef.current) {
-      body.latitude  = locationRef.current.latitude;
-      body.longitude = locationRef.current.longitude;
-    }
     const res = await fetch(`${baseURL}/fingerprints/cm-authentication/`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -1016,6 +1011,7 @@ const CMPage = ({ params }: { params: Promise<{ fingerprintId: string; markerSiz
               videoRef.current.srcObject = null;
             }
             activeTrackRef.current = null;
+            addLog(`[CAPTURE] complete — ${capturedFramesRef.current.length} frames captured`);
             setStatus('processing');
             return;
           }
@@ -1035,7 +1031,7 @@ const CMPage = ({ params }: { params: Promise<{ fingerprintId: string; markerSiz
 
     for (let i = 0; i < frames.length; i++) {
       const f = frames[i];
-      const captureDebug = showDebug && i === 0;
+      const captureDebug = (showDebug || isDebug) && i === 0;
       const capturedUrl = captureDebug ? f.canvas.toDataURL() : null;
 
       const corrected = applyPerspective(f.canvas, f.corners, f.cropRect);
@@ -1057,14 +1053,32 @@ const CMPage = ({ params }: { params: Promise<{ fingerprintId: string; markerSiz
       if (i % 2 === 1) await new Promise(r => setTimeout(r, 0));
     }
 
+    addLog(`[PROC] frames collected=${frames.length} passed=${allBinaryArrays.length} dropped=${frames.length - allBinaryArrays.length}`);
+
     if (allBinaryArrays.length === 0) {
       handleError('Processing failed — no frames could be analyzed', 'cm_process_error');
       setStatus('error');
       return;
     }
 
+    // Guarantee a location before sending — the backend rejects requests without
+    // one ("latitude is required"). Wait for the prefetch, try a fresh fix, fall
+    // back to cached; only error out if it is genuinely unavailable.
+    const coords = await location.ensure(addLog);
+    if (!coords) {
+      setLocationPermissionDenied(true);
+      handleError(
+        "Location access is needed to verify this product. Please enable it in your settings.",
+        "location_permission_error",
+      );
+      setStatus('error');
+      return;
+    }
+
     try {
-      const data = await sendBatch(fingerprintId, allBinaryArrays);
+      addLog(`[API] sending batch frames=${allBinaryArrays.length}`);
+      const data = await sendBatch(fingerprintId, allBinaryArrays, coords);
+      addLog(`[API] response: result=${data?.final_auth_result ?? "none"} ref=${data?.reference_id ?? "none"}${data?.error ? ` error=${data.error}` : ""}`);
       if (data?.error || !data?.final_auth_result) {
         handleError(
           typeof data?.error === 'string' ? data.error : 'Verification failed — please try again',
@@ -1402,7 +1416,7 @@ const CMPage = ({ params }: { params: Promise<{ fingerprintId: string; markerSiz
             </div>
           )}
 
-          {showDebug && (
+          {(showDebug || isDebug) && (
             <div className="mt-6 space-y-4 border-t-2 border-dashed border-gray-400 pt-4">
               <p className="text-xs font-bold text-black uppercase tracking-widest text-center">
                 Debug panel · double-tap to hide
@@ -1429,7 +1443,7 @@ const CMPage = ({ params }: { params: Promise<{ fingerprintId: string; markerSiz
                 </p>
                 {referenceId && <p className="text-xs font-medium text-black">Ref ID: <span className="font-mono">{referenceId}</span></p>}
                 <p className="text-xs font-medium text-black">
-                  Location: {locationRef.current ? `${locationRef.current.latitude.toFixed(4)}, ${locationRef.current.longitude.toFixed(4)}` : 'pending'}
+                  Location: {location.current() ? `${location.current()!.latitude.toFixed(4)}, ${location.current()!.longitude.toFixed(4)}` : 'pending'}
                 </p>
               </div>
 
@@ -1470,6 +1484,16 @@ const CMPage = ({ params }: { params: Promise<{ fingerprintId: string; markerSiz
               ) : (status === 'done' || status === 'error') && (
                 <p className="text-xs text-gray-400 text-center">Enable debug before scanning to capture pipeline images</p>
               )}
+
+              {/* Live log console — same addLog stream as the QR debug console */}
+              <div className="bg-gray-900 rounded-xl p-3 shadow-sm border border-gray-200">
+                <p className="text-xs font-bold text-yellow-400 mb-2">Logs</p>
+                <textarea
+                  readOnly
+                  value={logs.join("\n")}
+                  className="w-full h-40 bg-gray-800 text-green-400 p-2 rounded font-mono text-[9px] resize-none"
+                />
+              </div>
             </div>
           )}
         </div>

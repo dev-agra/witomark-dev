@@ -3,12 +3,8 @@
 import React, { useRef, useState, useEffect } from "react";
 import { Loader } from "lucide-react";
 
-import {
-  getUserLocation,
-  type Coordinates,
-  reverseGeocode,
-  checkLocationPermission,
-} from "@/utils/location";
+import { checkLocationPermission } from "@/utils/location";
+import { useLocationManager } from "@/hooks/useLocationManager";
 import PermissionStatus from "@/components/PermissionStatus";
 import CameraView from "@/components/CameraView";
 import { baseURL } from "@/utils/constants";
@@ -124,8 +120,7 @@ const QRScanner = () => {
   // Config state
   const referenceLoadPromiseRef = useRef<Promise<void> | null>(null);
 
-  const locationRef = useRef<Coordinates | null>(null);
-  const locationReadyRef = useRef<Promise<void>>(Promise.resolve());
+  const location = useLocationManager();
 
   const [postScanStatus, setPostScanStatus] = useState({
     stage: "",
@@ -275,7 +270,7 @@ const QRScanner = () => {
         }
 
         setupCamera();
-        locationReadyRef.current = initLocation();
+        location.prefetch();
 
         if (canvasRef.current) {
           canvasContext.current = canvasRef.current.getContext("2d");
@@ -855,15 +850,6 @@ const QRScanner = () => {
     referenceLoadPromiseRef.current = null;
   };
 
-  // ---- Location ----
-
-  const initLocation = async () => {
-    const location = await getUserLocation();
-    if (location) {
-      locationRef.current = location;
-      await reverseGeocode(location.latitude, location.longitude);
-    }
-  };
 
   // ---- QR Scanning ----
 
@@ -1430,16 +1416,16 @@ const QRScanner = () => {
         progress: 80,
         isProcessing: true,
       });
-      // Ensure location fetch has completed before sending — geolocation can
-      // take several seconds and was started concurrently with camera setup.
-      await locationReadyRef.current;
-      if (!locationRef.current) {
+      // Ensure location before sending — fresh-first with cached fallback so a
+      // slow/late GPS fix doesn't dead-end. Only error if genuinely unavailable.
+      const coords = await location.ensure();
+      if (!coords) {
         setPostScanStatus({ stage: "", progress: 0, isProcessing: false });
         setAuthResult("error");
         setShowScanAgain(true);
         return;
       }
-      const data = await sendDMBatch(slug, allBinaryArrays, locationRef.current, companyId) as Record<string, unknown>;
+      const data = await sendDMBatch(slug, allBinaryArrays, coords, companyId) as Record<string, unknown>;
 
       setShowScanAgain(true);
 

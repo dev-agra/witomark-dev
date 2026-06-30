@@ -3,12 +3,8 @@
 import React, { useRef, useState, useEffect } from "react";
 import { Loader } from "lucide-react";
 
-import {
-  getUserLocation,
-  type Coordinates,
-  reverseGeocode,
-  checkLocationPermission,
-} from "../../utils/location";
+import { checkLocationPermission } from "../../utils/location";
+import { useLocationManager } from "@/hooks/useLocationManager";
 import CameraView from "@/components/CameraView";
 import { baseURL } from "@/utils/constants";
 import { useParams } from "next/navigation";
@@ -118,11 +114,7 @@ const QRScanner = () => {
   const referenceLoadPromiseRef = useRef<Promise<void> | null>(null);
   const validQrRulesRef = useRef<string[]>([]);
 
-  const locationRef = useRef<Coordinates | null>(null);
-  // Coords captured early on the landing page; used as a fallback if the user
-  // later revokes location permission before/while scanning.
-  const cachedLocationRef = useRef<Coordinates | null>(null);
-  const locationReadyRef = useRef<Promise<void>>(Promise.resolve());
+  const location = useLocationManager();
 
   const [postScanStatus, setPostScanStatus] = useState({
     stage: "",
@@ -207,19 +199,12 @@ const QRScanner = () => {
     fetchProduct();
   }, []); // eslint-disable-line react-hooks/exhaustive-deps -- params.slug is stable for the lifetime of this page
 
-  // Best-effort cache seed on landing page load — no UI blocking.
-  // If location is already granted, we pre-cache coordinates so the fallback
-  // chain at send time always has a value even if the scan-time fetch is slow.
+  // Best-effort cache seed on landing page load — no UI blocking. If location is
+  // already granted, we pre-cache coordinates so the fallback chain at send time
+  // always has a value even if the scan-time fetch is slow.
   useEffect(() => {
-    (async () => {
-      const loc = await getUserLocation({}, addLog);
-      if (loc) {
-        cachedLocationRef.current = loc;
-        locationRef.current = loc;
-        addLog(`[LOC] pre-cached ${loc.latitude.toFixed(4)},${loc.longitude.toFixed(4)}`);
-      }
-    })();
-  }, []); // eslint-disable-line react-hooks/exhaustive-deps -- addLog is stable
+    location.prefetch(addLog);
+  }, []); // eslint-disable-line react-hooks/exhaustive-deps -- addLog/location are stable
 
   const handleScanClick = () => {
     setShowScanner(true);
@@ -315,7 +300,7 @@ const QRScanner = () => {
         }
 
         setupCamera();
-        locationReadyRef.current = initLocation();
+        location.prefetch(addLog);
 
         if (canvasRef.current) {
           canvasContext.current = canvasRef.current.getContext("2d");
@@ -902,19 +887,6 @@ const QRScanner = () => {
     referenceLoadPromiseRef.current = null;
   };
 
-  // ---- Location ----
-
-  const initLocation = async () => {
-    addLog("[LOC] initLocation start");
-    const location = await getUserLocation({}, addLog);
-    addLog(`[LOC] initLocation result=${location ? `${location.latitude.toFixed(4)},${location.longitude.toFixed(4)}` : "null"}`);
-    if (location) {
-      locationRef.current = location;
-      cachedLocationRef.current = location;
-      await reverseGeocode(location.latitude, location.longitude);
-    }
-  };
-
   // ---- QR Scanning ----
 
   const scanWithZxingWasm = async (
@@ -1481,21 +1453,11 @@ const QRScanner = () => {
         progress: 80,
         isProcessing: true,
       });
-      // Ensure location fetch has completed before sending — geolocation can
-      // take several seconds and was started concurrently with camera setup.
-      await locationReadyRef.current;
-      // Fresh-first, cached fallback: try a quick fix (accepting a ~1-min-old
-      // cached browser fix), then fall back to whatever we captured earlier on
-      // the landing page so a mid-session permission revoke doesn't dead-end.
+      // Ensure location before sending — awaits the prefetch, tries a quick fresh
+      // fix, then falls back to the cached one so a slow/late GPS lock or a
+      // mid-session permission revoke doesn't dead-end. Errors only if truly none.
       addLog("[LOC] send-time fetch start");
-      const freshLocation = await getUserLocation({ timeout: 4000, maximumAge: 60000 }, addLog);
-      addLog(`[LOC] send-time: fresh=${freshLocation ? "ok" : "null"} locationRef=${locationRef.current ? "ok" : "null"} cached=${cachedLocationRef.current ? "ok" : "null"}`);
-      if (freshLocation) {
-        locationRef.current = freshLocation;
-        cachedLocationRef.current = freshLocation;
-      }
-      const locationToSend =
-        freshLocation ?? locationRef.current ?? cachedLocationRef.current;
+      const locationToSend = await location.ensure(addLog);
       if (!locationToSend) {
         addLog("[ERROR] no_location: location unavailable at send time");
         setPostScanStatus({ stage: "", progress: 0, isProcessing: false });
