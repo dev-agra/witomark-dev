@@ -29,7 +29,7 @@ export const MAX_BER_FRAMES = 20;
 // Max dimension for the downscaled detection canvas fed to ZXing.
 // ZXing only needs corner points — this canvas is never used for noise extraction.
 // At 1200px, a 600px MIN_QR_SIZE maps to ~240px at detection scale, well within ZXing's range.
-export const ZXING_DETECTION_SIZE = 900;
+export const ZXING_DETECTION_SIZE = 1200;
 
 // ---- Data Matrix (DM) ----
 // Matches the backend generator (DM_CREATOR, pylibdmtx ECC200).

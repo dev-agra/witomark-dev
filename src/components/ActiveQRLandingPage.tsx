@@ -18,6 +18,29 @@ interface Props {
 
 const DESCRIPTION_LIMIT = 120;
 
+// Turn any http(s) URLs in a block of text into clickable links, styled the same
+// green as the READ MORE / READ LESS controls. Split keeps the matched URLs as
+// separate array entries; everything else stays plain text.
+const URL_REGEX = /(https?:\/\/[^\s]+)/g;
+function linkifyText(text: string): React.ReactNode[] {
+    return text.split(URL_REGEX).map((part, i) =>
+        /^https?:\/\//.test(part) ? (
+            <a
+                key={i}
+                href={part}
+                target="_blank"
+                rel="noopener noreferrer"
+                onClick={(e) => e.stopPropagation()}
+                className="text-[#02BC5F] underline break-all"
+            >
+                {part}
+            </a>
+        ) : (
+            part
+        ),
+    );
+}
+
 const ActiveQRLandingPage: React.FC<Props> = ({
     status,
     productImages,
@@ -152,7 +175,7 @@ const ActiveQRLandingPage: React.FC<Props> = ({
                     <h2 className="text-h2 font-bold mb-1">{productName}</h2>
                     {productDetails && (
                         <p className="text-body text-black leading-snug">
-                            {displayedText}
+                            {linkifyText(displayedText ?? "")}
                             {isLong && !expanded && (
                                 <>
                                     {"... "}

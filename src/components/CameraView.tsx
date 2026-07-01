@@ -32,6 +32,7 @@ export default function CameraView({
         autoPlay
         muted
         playsInline
+        disablePictureInPicture
       />
       <canvas
         ref={overlayCanvasRef}

@@ -3,12 +3,8 @@
 import React, { useRef, useState, useEffect } from "react";
 import { Loader } from "lucide-react";
 
-import {
-  getUserLocation,
-  type Coordinates,
-  reverseGeocode,
-  checkLocationPermission,
-} from "../../utils/location";
+import { checkLocationPermission } from "../../utils/location";
+import { useLocationManager } from "@/hooks/useLocationManager";
 import CameraView from "@/components/CameraView";
 import { baseURL } from "@/utils/constants";
 import { useParams } from "next/navigation";
@@ -35,7 +31,7 @@ import {
   resizeToGridSize,
   extractBinaryArray,
 } from "@/lib/qr-processing";
-import { authenticateWithBatches } from "@/lib/frame-api";
+import { authenticateWithBatches, pollUntilMaintenanceOver } from "@/lib/frame-api";
 import { useDebug } from "@/lib/debug-context";
 import DebugPanel from "@/components/DebugPanel";
 
@@ -118,11 +114,7 @@ const QRScanner = () => {
   const referenceLoadPromiseRef = useRef<Promise<void> | null>(null);
   const validQrRulesRef = useRef<string[]>([]);
 
-  const locationRef = useRef<Coordinates | null>(null);
-  // Coords captured early on the landing page; used as a fallback if the user
-  // later revokes location permission before/while scanning.
-  const cachedLocationRef = useRef<Coordinates | null>(null);
-  const locationReadyRef = useRef<Promise<void>>(Promise.resolve());
+  const location = useLocationManager();
 
   const [postScanStatus, setPostScanStatus] = useState({
     stage: "",
@@ -152,6 +144,7 @@ const QRScanner = () => {
   const capabilitiesRetryAttempted = useRef<boolean>(false);
   const [isFlashOn, setIsFlashOn] = useState<boolean>(false);
   const [slowNetworkWarning, setSlowNetworkWarning] = useState<boolean>(false);
+  const [showMaintenance, setShowMaintenance] = useState<boolean>(false);
   const [cameraInitialising, setCameraInitialising] = useState<boolean>(true);
   const [cameraResolutionTooLow, setCameraResolutionTooLow] = useState<boolean>(false);
   const [showRetryButton, setShowRetryButton] = useState<boolean>(false);
@@ -163,11 +156,17 @@ const QRScanner = () => {
   // ---- Product fetch ----
 
   useEffect(() => {
-    (async () => {
+    const fetchProduct = async () => {
       try {
         const slug = encodeURIComponent(params.slug as string);
         const response = await fetch(`${baseURL}/fingerprints/qr-fingerprint-details/${slug}/`);
         const data = await response.json();
+        if ((response.status === 502 || response.status === 503 || response.status === 504) && data?.maintenance === true) {
+          setShowMaintenance(true);
+          await pollUntilMaintenanceOver();
+          setShowMaintenance(false);
+          return fetchProduct();
+        }
         if (!response.ok || !data.status) {
           if (data?.error === "Fingerprint is expired") {
             setProduct({ status: "Expired" });
@@ -196,22 +195,16 @@ const QRScanner = () => {
         console.error("Error fetching product:", err);
         setProductLoadError(true);
       }
-    })();
+    };
+    fetchProduct();
   }, []); // eslint-disable-line react-hooks/exhaustive-deps -- params.slug is stable for the lifetime of this page
 
-  // Best-effort cache seed on landing page load — no UI blocking.
-  // If location is already granted, we pre-cache coordinates so the fallback
-  // chain at send time always has a value even if the scan-time fetch is slow.
+  // Best-effort cache seed on landing page load — no UI blocking. If location is
+  // already granted, we pre-cache coordinates so the fallback chain at send time
+  // always has a value even if the scan-time fetch is slow.
   useEffect(() => {
-    (async () => {
-      const loc = await getUserLocation({}, addLog);
-      if (loc) {
-        cachedLocationRef.current = loc;
-        locationRef.current = loc;
-        addLog(`[LOC] pre-cached ${loc.latitude.toFixed(4)},${loc.longitude.toFixed(4)}`);
-      }
-    })();
-  }, []); // eslint-disable-line react-hooks/exhaustive-deps -- addLog is stable
+    location.prefetch(addLog);
+  }, []); // eslint-disable-line react-hooks/exhaustive-deps -- addLog/location are stable
 
   const handleScanClick = () => {
     setShowScanner(true);
@@ -307,7 +300,7 @@ const QRScanner = () => {
         }
 
         setupCamera();
-        locationReadyRef.current = initLocation();
+        location.prefetch(addLog);
 
         if (canvasRef.current) {
           canvasContext.current = canvasRef.current.getContext("2d");
@@ -329,7 +322,10 @@ const QRScanner = () => {
     if (!video) return;
 
     const handleVideoReady = () => {
-      if (video.readyState >= video.HAVE_ENOUGH_DATA) {
+      // HAVE_FUTURE_DATA (3) = canplay level — camera is already showing frames
+      // at this point. Waiting for HAVE_ENOUGH_DATA (4) causes a visible stagger
+      // on repeat scans because the guide is blocked while the camera is already live.
+      if (video.readyState >= video.HAVE_FUTURE_DATA) {
         setCameraInitialising(false);
         if (video.videoWidth > 0 && video.videoHeight > 0) {
           setDimen({
@@ -383,7 +379,8 @@ const QRScanner = () => {
     video.addEventListener("play", handleVideoReady);
     video.addEventListener("canplay", handleVideoReady);
 
-    if (video.readyState >= video.HAVE_ENOUGH_DATA) {
+    if (video.readyState >= video.HAVE_FUTURE_DATA) {
+      setCameraInitialising(false);
       if (video.videoWidth > 0 && video.videoHeight > 0) {
         setDimen({
           width: video.videoWidth,
@@ -537,6 +534,13 @@ const QRScanner = () => {
         track.onended = onTrackInterrupted;
 
         const capabilities = track.getCapabilities();
+
+        // Instrumentation only (no behaviour change): log the resolution the device
+        // ACTUALLY negotiated vs what we requested. On low-end Android a 3000px
+        // request often silently falls back or returns upscaled pixels — this tells
+        // us whether soft captures are a resolution/interpolation issue or focus.
+        const camSettings = track.getSettings();
+        addLog(`[CAM] requested=${idealResolutionRef.current} actual=${camSettings.width}x${camSettings.height} fps=${Math.round(camSettings.frameRate ?? 0)}`);
 
         if (cameraCapabilities.length === 0 && filteredDevices.length > 0) {
           const currentDeviceId = track.getSettings().deviceId;
@@ -888,19 +892,6 @@ const QRScanner = () => {
     }
     referenceQRRef.current = null;
     referenceLoadPromiseRef.current = null;
-  };
-
-  // ---- Location ----
-
-  const initLocation = async () => {
-    addLog("[LOC] initLocation start");
-    const location = await getUserLocation({}, addLog);
-    addLog(`[LOC] initLocation result=${location ? `${location.latitude.toFixed(4)},${location.longitude.toFixed(4)}` : "null"}`);
-    if (location) {
-      locationRef.current = location;
-      cachedLocationRef.current = location;
-      await reverseGeocode(location.latitude, location.longitude);
-    }
   };
 
   // ---- QR Scanning ----
@@ -1402,6 +1393,8 @@ const QRScanner = () => {
         referenceQRRef.current = generateReferenceQRCanvas(scannedQRDataRef.current);
       }
 
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      if (!(window as any).cv?.Mat) addLog("[WARN] OpenCV not available at processing time — all frames will fail");
       const allBinaryArrays: number[][] = [];
       const totalFrames = storedFramesRef.current.length;
       for (let i = 0; i < totalFrames; i++) {
@@ -1413,14 +1406,17 @@ const QRScanner = () => {
         });
 
         const stored = storedFramesRef.current[i];
+        const frameLog = (msg: string) => addLog(`[WARN] frame[${i}] ${msg}`);
         const croppedQR = applyPerspectiveCorrection(stored.canvas, {
           data: stored.qrData,
           cornerPoints: stored.cornerPoints,
-        });
+        }, frameLog);
+        stored.canvas.width = 0;
+        stored.canvas.height = 0;
         stored.canvas.remove();
-        if (!croppedQR) continue;
+        if (!croppedQR) { continue; }
 
-        const alignedQR = eccAlignFullQR(referenceQRRef.current!, croppedQR);
+        const alignedQR = eccAlignFullQR(referenceQRRef.current!, croppedQR, undefined, frameLog);
         const noise324 = extractNoise324(alignedQR);
         const noise324Bin = binarizeCanvas(noise324);
 
@@ -1438,9 +1434,10 @@ const QRScanner = () => {
         const noise90 = resizeToGridSize(noise324Bin, gridSizeRef.current);
         const binaryArray = extractBinaryArray(noise90);
         allBinaryArrays.push(binaryArray);
-        croppedQR.remove();
-        [alignedQR, noise324, noise324Bin, noise90].forEach((c) => {
+        [croppedQR, alignedQR, noise324, noise324Bin, noise90].forEach((c) => {
           try {
+            c.width = 0;
+            c.height = 0;
             c.remove();
           } catch {
             /* ignore */
@@ -1448,6 +1445,7 @@ const QRScanner = () => {
         });
       }
       storedFramesRef.current = [];
+      addLog(`[PROC] frames collected=${totalFrames} passed=${allBinaryArrays.length} dropped=${totalFrames - allBinaryArrays.length}`);
 
       if (allBinaryArrays.length === 0) {
         addLog("[ERROR] no_binary_arrays: all frames failed processing");
@@ -1462,21 +1460,11 @@ const QRScanner = () => {
         progress: 80,
         isProcessing: true,
       });
-      // Ensure location fetch has completed before sending — geolocation can
-      // take several seconds and was started concurrently with camera setup.
-      await locationReadyRef.current;
-      // Fresh-first, cached fallback: try a quick fix (accepting a ~1-min-old
-      // cached browser fix), then fall back to whatever we captured earlier on
-      // the landing page so a mid-session permission revoke doesn't dead-end.
+      // Ensure location before sending — awaits the prefetch, tries a quick fresh
+      // fix, then falls back to the cached one so a slow/late GPS lock or a
+      // mid-session permission revoke doesn't dead-end. Errors only if truly none.
       addLog("[LOC] send-time fetch start");
-      const freshLocation = await getUserLocation({ timeout: 4000, maximumAge: 60000 }, addLog);
-      addLog(`[LOC] send-time: fresh=${freshLocation ? "ok" : "null"} locationRef=${locationRef.current ? "ok" : "null"} cached=${cachedLocationRef.current ? "ok" : "null"}`);
-      if (freshLocation) {
-        locationRef.current = freshLocation;
-        cachedLocationRef.current = freshLocation;
-      }
-      const locationToSend =
-        freshLocation ?? locationRef.current ?? cachedLocationRef.current;
+      const locationToSend = await location.ensure(addLog);
       if (!locationToSend) {
         addLog("[ERROR] no_location: location unavailable at send time");
         setPostScanStatus({ stage: "", progress: 0, isProcessing: false });
@@ -1494,7 +1482,9 @@ const QRScanner = () => {
       }
       addLog(`[API] auth response: status=${data.status} result=${data.final_auth_result ?? "none"} received=${data.frames_received ?? "?"}`);
 
-      if (data.reference_id) setReferenceId(data.reference_id);
+      // Backend returns the short session code as the user-facing reference. Prefer
+      // an explicit reference_id if present, otherwise fall back to session_id.
+      setReferenceId(data.reference_id ?? data.session_id ?? null);
 
       setShowScanAgain(true);
 
@@ -1644,6 +1634,24 @@ const QRScanner = () => {
 
   return (
     <div className="relative w-full h-screen overflow-hidden bg-white">
+      {/* Maintenance overlay — fixed full-screen, shown when landing page fetch hits maintenance */}
+      {showMaintenance && (
+        <div className="fixed inset-0 z-50 flex flex-col items-center justify-center p-6 text-center gap-3" style={{ backgroundColor: "#f5f5de" }}>
+          <svg width="64" height="64" viewBox="0 0 24 24" fill="none" stroke="#E6A817" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+            <path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z"/>
+          </svg>
+          <div>
+            <h4 className="text-h2 font-bold text-black">Under maintenance</h4>
+            <p className="text-body text-black mt-1">Server is being updated. We&apos;ll reconnect automatically.</p>
+          </div>
+          <span className="flex gap-1.5 mt-1">
+            <span className="w-2 h-2 rounded-full bg-gray-400 animate-bounce" style={{ animationDelay: "0ms" }} />
+            <span className="w-2 h-2 rounded-full bg-gray-400 animate-bounce" style={{ animationDelay: "150ms" }} />
+            <span className="w-2 h-2 rounded-full bg-gray-400 animate-bounce" style={{ animationDelay: "300ms" }} />
+          </span>
+        </div>
+      )}
+
       {/* Homepage (visible when showScanner is false) */}
       <div
         className={`absolute inset-0 bg-white overflow-hidden ${
@@ -1734,7 +1742,7 @@ const QRScanner = () => {
             >
               {/* Camera initialising */}
               {cameraInitialising && !cameraPermissionDenied && !locationPermissionDenied && !cameraResolutionTooLow && (
-                <div className="absolute inset-0 z-10 flex items-center justify-center">
+                <div className="absolute inset-0 z-10 flex items-center justify-center bg-[#f2f2f2]">
                   <p className="text-gray-400 text-body">Initialising camera...</p>
                 </div>
               )}

@@ -3,12 +3,8 @@
 import React, { useRef, useState, useEffect } from "react";
 import { Loader } from "lucide-react";
 
-import {
-  getUserLocation,
-  type Coordinates,
-  reverseGeocode,
-  checkLocationPermission,
-} from "@/utils/location";
+import { checkLocationPermission } from "@/utils/location";
+import { useLocationManager } from "@/hooks/useLocationManager";
 import PermissionStatus from "@/components/PermissionStatus";
 import CameraView from "@/components/CameraView";
 import { baseURL } from "@/utils/constants";
@@ -138,11 +134,7 @@ const QRScanner = () => {
   const referenceLoadPromiseRef = useRef<Promise<void> | null>(null);
   const validQrRulesRef = useRef<string[]>([]);
 
-  const locationRef = useRef<Coordinates | null>(null);
-  // Coords captured early on the landing page; used as a fallback if the user
-  // later revokes location permission before/while scanning.
-  const cachedLocationRef = useRef<Coordinates | null>(null);
-  const locationReadyRef = useRef<Promise<void>>(Promise.resolve());
+  const location = useLocationManager();
 
   const [postScanStatus, setPostScanStatus] = useState({
     stage: "",
@@ -237,14 +229,8 @@ const QRScanner = () => {
   // Capture location early on the landing page. If the user grants here and
   // later revokes before/while scanning, we still have a fallback at send time.
   useEffect(() => {
-    (async () => {
-      const loc = await getUserLocation();
-      if (loc) {
-        cachedLocationRef.current = loc;
-        locationRef.current = loc;
-      }
-    })();
-  }, []);
+    location.prefetch(addLog);
+  }, []); // eslint-disable-line react-hooks/exhaustive-deps -- addLog/location are stable
 
   const handleScanClick = () => {
     setShowScanner(true);
@@ -350,7 +336,7 @@ const QRScanner = () => {
           }
 
           setupCamera();
-          locationReadyRef.current = initLocation();
+          location.prefetch(addLog);
           initContexts();
         });
       }
@@ -921,16 +907,6 @@ const QRScanner = () => {
     }
     referenceQRRef.current = null;
     referenceLoadPromiseRef.current = null;
-  };
-
-  // ---- Location ----
-
-  const initLocation = async () => {
-    const location = await getUserLocation();
-    if (location) {
-      locationRef.current = location;
-      await reverseGeocode(location.latitude, location.longitude);
-    }
   };
 
   // ---- QR Scanning ----
@@ -1561,19 +1537,10 @@ const QRScanner = () => {
         progress: 80,
         isProcessing: true,
       });
-      // Ensure location fetch has completed before sending — geolocation can
-      // take several seconds and was started concurrently with camera setup.
-      await locationReadyRef.current;
-      // Fresh-first, cached fallback: try a quick fix (accepting a ~1-min-old
-      // cached browser fix), then fall back to whatever we captured earlier on
-      // the landing page so a mid-session permission revoke doesn't dead-end.
-      const freshLocation = await getUserLocation({ timeout: 4000, maximumAge: 60000 });
-      if (freshLocation) {
-        locationRef.current = freshLocation;
-        cachedLocationRef.current = freshLocation;
-      }
-      const locationToSend =
-        freshLocation ?? locationRef.current ?? cachedLocationRef.current;
+      // Ensure location before sending — awaits the prefetch, tries a quick fresh
+      // fix, then falls back to the cached one so a slow/late GPS lock or a
+      // mid-session permission revoke doesn't dead-end. Errors only if truly none.
+      const locationToSend = await location.ensure(addLog);
       if (!locationToSend) {
         setPostScanStatus({ stage: "", progress: 0, isProcessing: false });
         setAuthResult("error");

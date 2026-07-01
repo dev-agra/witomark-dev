@@ -4,7 +4,9 @@
 
 import React, { useRef, useState, useEffect, useCallback, use } from "react";
 import { RefreshCw, Loader } from "lucide-react";
-import { getUserLocation, Coordinates, checkLocationPermission } from "@/utils/location";
+import { Coordinates, checkLocationPermission } from "@/utils/location";
+import { useLocationManager } from "@/hooks/useLocationManager";
+import { useDebug } from "@/lib/debug-context";
 import { baseURL } from "@/utils/constants";
 import PermissionStatus from "@/components/PermissionStatus";
 import ActiveQRLandingPage from "@/components/ActiveQRLandingPage";
@@ -16,6 +18,7 @@ import {
 } from "@/lib/camera";
 import { drawGuideMessage } from "@/lib/scanner-ui";
 import { encodeFrames } from "@/lib/frame-encoding";
+import { cvTracker } from "@/lib/cv-utils";
 
 declare global {
   interface Window { cv: any; }
@@ -253,7 +256,8 @@ const CMCompanyPage = ({ params }: { params: Promise<{ company_code: string; mar
   const [authResult, setAuthResult] = useState<AuthVerdict>(null);
   const [referenceId, setReferenceId] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
-  const locationRef = useRef<Coordinates | null>(null);
+  const location = useLocationManager();
+  const { isDebug, addLog, logs } = useDebug();
 
   const [backCameraDevices, setBackCameraDevices] = useState<MediaDeviceInfo[]>([]);
   const [selectedDeviceId, setSelectedDeviceId] = useState<string | null>(null);
@@ -303,6 +307,7 @@ const CMCompanyPage = ({ params }: { params: Promise<{ company_code: string; mar
 
   const handleError = (msg: string, code: string) => {
     console.error(`[CM Error] ${code}: ${msg}`);
+    addLog(`[ERROR] ${code}: ${msg}`);
     setErrorMsg(msg);
   };
 
@@ -428,7 +433,7 @@ const CMCompanyPage = ({ params }: { params: Promise<{ company_code: string; mar
         return;
       }
       setLocationPermissionDenied(false);
-      setTimeout(() => initLocation(), 300);
+      setTimeout(() => location.prefetch(addLog), 300);
     })();
   }, [showScanner]);
 
@@ -441,13 +446,6 @@ const CMCompanyPage = ({ params }: { params: Promise<{ company_code: string; mar
     if (selectedDeviceId) changeStream(selectedDeviceId);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selectedDeviceId]);
-
-  // ─── Location ────────────────────────────────────────────────────────────
-
-  const initLocation = async () => {
-    const loc = await getUserLocation();
-    if (loc) locationRef.current = loc;
-  };
 
   // ─── Camera ──────────────────────────────────────────────────────────────
 
@@ -676,22 +674,22 @@ const CMCompanyPage = ({ params }: { params: Promise<{ company_code: string; mar
     if (!window.cv || !sizeConfig) return null;
     const cv = window.cv;
     const T = sizeConfig.alignmentSize;
-    let srcMat: any, srcPts: any, dstPts: any, M: any, dst: any;
+    const { track, cleanup } = cvTracker();
     try {
       const imgData = sourceCanvas.getContext('2d')!.getImageData(0, 0, sourceCanvas.width, sourceCanvas.height);
-      srcMat = cv.matFromImageData(imgData);
+      const srcMat = track(cv.matFromImageData(imgData));
       const [tl,tr,br,bl] = corners;
-      srcPts = cv.matFromArray(4,1,cv.CV_32FC2, new Float32Array([tl.x,tl.y,tr.x,tr.y,br.x,br.y,bl.x,bl.y]));
-      dstPts = cv.matFromArray(4,1,cv.CV_32FC2, new Float32Array([0,0,T,0,T,T,0,T]));
-      M = cv.getPerspectiveTransform(srcPts, dstPts);
-      dst = new cv.Mat();
-      cv.warpPerspective(srcMat, dst, M, new cv.Size(T, T));
+      const srcPts = track(cv.matFromArray(4,1,cv.CV_32FC2, new Float32Array([tl.x,tl.y,tr.x,tr.y,br.x,br.y,bl.x,bl.y])));
+      const dstPts = track(cv.matFromArray(4,1,cv.CV_32FC2, new Float32Array([0,0,T,0,T,T,0,T])));
+      const M = track(cv.getPerspectiveTransform(srcPts, dstPts));
+      const dst = track(new cv.Mat());
+      cv.warpPerspective(srcMat, dst, M, track(new cv.Size(T, T)));
       const out = document.createElement('canvas');
       out.width = out.height = T;
       cv.imshow(out, dst);
       return out;
     } catch(e) { console.error('[Persp]', e); return null; }
-    finally { [srcMat,srcPts,dstPts,M,dst].forEach(m => { try { m?.delete(); } catch(_){} }); }
+    finally { cleanup(); }
   };
 
   const correctOrientation = (canvas: HTMLCanvasElement, orientation: number): HTMLCanvasElement => {
@@ -761,17 +759,17 @@ const CMCompanyPage = ({ params }: { params: Promise<{ company_code: string; mar
     const A  = sizeConfig.alignmentSize;
     const S  = sizeConfig.markerSize;
     const BW = sizeConfig.borderWidth;
-    let mat: any, gray: any, binFull: any, small: any, bin: any;
+    const { track, cleanup } = cvTracker();
     try {
       const imgData = aligned.getContext('2d', { willReadFrequently: true })!.getImageData(0, 0, A, A);
-      mat = cv.matFromImageData(imgData);
-      gray = new cv.Mat();
+      const mat = track(cv.matFromImageData(imgData));
+      const gray = track(new cv.Mat());
       cv.cvtColor(mat, gray, cv.COLOR_RGBA2GRAY);
-      binFull = new cv.Mat();
+      const binFull = track(new cv.Mat());
       cv.adaptiveThreshold(gray, binFull, 255, cv.ADAPTIVE_THRESH_GAUSSIAN_C, cv.THRESH_BINARY, 17, 1);
-      small = new cv.Mat();
-      cv.resize(binFull, small, new cv.Size(S, S), 0, 0, cv.INTER_AREA);
-      bin = new cv.Mat();
+      const small = track(new cv.Mat());
+      cv.resize(binFull, small, track(new cv.Size(S, S)), 0, 0, cv.INTER_AREA);
+      const bin = track(new cv.Mat());
       cv.threshold(small, bin, 128, 255, cv.THRESH_BINARY);
       const result: number[] = [];
       for (let row = BW; row < S - BW; row++)
@@ -779,7 +777,7 @@ const CMCompanyPage = ({ params }: { params: Promise<{ company_code: string; mar
           result.push(bin.ucharAt(row, col) > 128 ? 1 : 0);
       return result;
     } catch(e) { console.error('[Extract]', e); return null; }
-    finally { [mat,gray,binFull,small,bin].forEach(m => { try { m?.delete(); } catch(_){} }); }
+    finally { cleanup(); }
   };
 
   // ─── API ─────────────────────────────────────────────────────────────────
@@ -818,17 +816,15 @@ const CMCompanyPage = ({ params }: { params: Promise<{ company_code: string; mar
 
   // Company (1:N) mode: send company_id only — backend matches the extracted
   // marker against the company's fingerprints. No fingerprint_id (markers embed none).
-  const sendBatch = async (companyId: string, frames: number[][]): Promise<any> => {
+  const sendBatch = async (companyId: string, frames: number[][], coords: Coordinates): Promise<any> => {
     const body: Record<string, any> = {
       company_id: companyId,
       total_frames: frames.length,
       frame_metadata: computeFrameMetadata(frames),
       ...encodeFrames(frames),
+      latitude: coords.latitude,
+      longitude: coords.longitude,
     };
-    if (locationRef.current) {
-      body.latitude  = locationRef.current.latitude;
-      body.longitude = locationRef.current.longitude;
-    }
     const res = await fetch(`${baseURL}/fingerprints/cm-authentication/`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -1020,6 +1016,7 @@ const CMCompanyPage = ({ params }: { params: Promise<{ company_code: string; mar
               videoRef.current.srcObject = null;
             }
             activeTrackRef.current = null;
+            addLog(`[CAPTURE] complete — ${capturedFramesRef.current.length} frames captured`);
             setStatus('processing');
             return;
           }
@@ -1039,7 +1036,7 @@ const CMCompanyPage = ({ params }: { params: Promise<{ company_code: string; mar
 
     for (let i = 0; i < frames.length; i++) {
       const f = frames[i];
-      const captureDebug = showDebug && i === 0;
+      const captureDebug = (showDebug || isDebug) && i === 0;
       const capturedUrl = captureDebug ? f.canvas.toDataURL() : null;
 
       const corrected = applyPerspective(f.canvas, f.corners, f.cropRect);
@@ -1061,14 +1058,32 @@ const CMCompanyPage = ({ params }: { params: Promise<{ company_code: string; mar
       if (i % 2 === 1) await new Promise(r => setTimeout(r, 0));
     }
 
+    addLog(`[PROC] frames collected=${frames.length} passed=${allBinaryArrays.length} dropped=${frames.length - allBinaryArrays.length}`);
+
     if (allBinaryArrays.length === 0) {
       handleError('Processing failed — no frames could be analyzed', 'cm_process_error');
       setStatus('error');
       return;
     }
 
+    // Guarantee a location before sending — the backend rejects requests without
+    // one ("latitude is required"). Wait for the prefetch, try a fresh fix, fall
+    // back to cached; only error out if it is genuinely unavailable.
+    const coords = await location.ensure(addLog);
+    if (!coords) {
+      setLocationPermissionDenied(true);
+      handleError(
+        "Location access is needed to verify this product. Please enable it in your settings.",
+        "location_permission_error",
+      );
+      setStatus('error');
+      return;
+    }
+
     try {
-      const data = await sendBatch(companyId, allBinaryArrays);
+      addLog(`[API] sending batch frames=${allBinaryArrays.length}`);
+      const data = await sendBatch(companyId, allBinaryArrays, coords);
+      addLog(`[API] response: result=${data?.final_auth_result ?? "none"} ref=${data?.reference_id ?? "none"}${data?.error ? ` error=${data.error}` : ""}`);
       if (data?.error || !data?.final_auth_result) {
         handleError(
           typeof data?.error === 'string' ? data.error : 'Verification failed — please try again',
@@ -1406,7 +1421,7 @@ const CMCompanyPage = ({ params }: { params: Promise<{ company_code: string; mar
             </div>
           )}
 
-          {showDebug && (
+          {(showDebug || isDebug) && (
             <div className="mt-6 space-y-4 border-t-2 border-dashed border-gray-400 pt-4">
               <p className="text-xs font-bold text-black uppercase tracking-widest text-center">
                 Debug panel · double-tap to hide
@@ -1433,7 +1448,7 @@ const CMCompanyPage = ({ params }: { params: Promise<{ company_code: string; mar
                 </p>
                 {referenceId && <p className="text-xs font-medium text-black">Ref ID: <span className="font-mono">{referenceId}</span></p>}
                 <p className="text-xs font-medium text-black">
-                  Location: {locationRef.current ? `${locationRef.current.latitude.toFixed(4)}, ${locationRef.current.longitude.toFixed(4)}` : 'pending'}
+                  Location: {location.current() ? `${location.current()!.latitude.toFixed(4)}, ${location.current()!.longitude.toFixed(4)}` : 'pending'}
                 </p>
               </div>
 
@@ -1474,6 +1489,16 @@ const CMCompanyPage = ({ params }: { params: Promise<{ company_code: string; mar
               ) : (status === 'done' || status === 'error') && (
                 <p className="text-xs text-gray-400 text-center">Enable debug before scanning to capture pipeline images</p>
               )}
+
+              {/* Live log console — same addLog stream as the QR debug console */}
+              <div className="bg-gray-900 rounded-xl p-3 shadow-sm border border-gray-200">
+                <p className="text-xs font-bold text-yellow-400 mb-2">Logs</p>
+                <textarea
+                  readOnly
+                  value={logs.join("\n")}
+                  className="w-full h-40 bg-gray-800 text-green-400 p-2 rounded font-mono text-[9px] resize-none"
+                />
+              </div>
             </div>
           )}
         </div>
