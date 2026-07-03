@@ -12,6 +12,7 @@ import ActiveQRLandingPage from "@/components/ActiveQRLandingPage";
 import InActiveQRLandingPage from "@/components/InActiveQRLandingPage";
 import {
   selectBestCamera as selectBestCameraShared,
+  zoomForFocusDistance,
   type CameraCapabilityResult,
 } from "@/lib/camera";
 import { drawGuideMessage as drawGuideMessageShared } from "@/lib/scanner-ui";
@@ -482,32 +483,65 @@ const QRScanner = () => {
       let zoomToApply = savedZoomLevel;
 
       if (filteredDevices.length > 0) {
-        mediaStream.getTracks().forEach((track) => track.stop());
+        if (filteredDevices.length === 1) {
+          // Single back camera — reuse the initial stream directly instead of
+          // closing it and opening a new one. Saves one full getUserMedia
+          // round-trip (~300-800 ms on low-end Android).
+          const initTrack = mediaStream.getVideoTracks()[0];
+          // eslint-disable-next-line @typescript-eslint/no-explicit-any
+          const initCaps = initTrack.getCapabilities() as any;
+          const minFocus = initCaps.focusDistance?.min ?? 0;
 
-        try {
-          const { deviceId: bestId, zoomOverride } = await selectBestCamera(filteredDevices);
-          if (!bestId) return;
-          deviceId = bestId;
-          if (zoomOverride !== null) {
-            zoomToApply = zoomOverride;
+          if (minFocus > 0.25) {
+            mediaStream.getTracks().forEach((t) => t.stop());
+            setDeviceNotSupported(true);
+            return;
           }
-        } catch (capabilityError) {
-          console.error("Error fetching camera capabilities:", capabilityError);
+
+          const initSettings = initTrack.getSettings();
+          const initW = initSettings.width;
+          const initH = initSettings.height;
+          if (
+            initW !== undefined &&
+            initH !== undefined &&
+            Math.min(initW, initH) < (qaSettings.forceResolutionTooLow ? 999999 : MIN_CAMERA_RESOLUTION)
+          ) {
+            mediaStream.getTracks().forEach((t) => t.stop());
+            setCameraResolutionTooLow(true);
+            return;
+          }
+
+          zoomToApply = zoomForFocusDistance(minFocus, initCaps.zoom?.max);
           deviceId = filteredDevices[0].deviceId;
-        }
+          if (videoRef.current) videoRef.current.srcObject = mediaStream;
+        } else {
+          // Multiple back cameras — probe each to select the best one, then
+          // open a new stream on the winner.
+          mediaStream.getTracks().forEach((track) => track.stop());
 
-        const constraints = {
-          video: {
-            deviceId: { exact: deviceId as string },
-            width: { ideal: idealResolutionRef.current },
-            height: { ideal: idealResolutionRef.current },
-          },
-        };
+          try {
+            const { deviceId: bestId, zoomOverride } = await selectBestCamera(filteredDevices);
+            if (!bestId) return;
+            deviceId = bestId;
+            if (zoomOverride !== null) {
+              zoomToApply = zoomOverride;
+            }
+          } catch (capabilityError) {
+            console.error("Error fetching camera capabilities:", capabilityError);
+            deviceId = filteredDevices[0].deviceId;
+          }
 
-        const newStream = await navigator.mediaDevices.getUserMedia(constraints);
+          const newStream = await navigator.mediaDevices.getUserMedia({
+            video: {
+              deviceId: { exact: deviceId as string },
+              width: { ideal: idealResolutionRef.current },
+              height: { ideal: idealResolutionRef.current },
+            },
+          });
 
-        if (videoRef.current) {
-          videoRef.current.srcObject = newStream;
+          if (videoRef.current) {
+            videoRef.current.srcObject = newStream;
+          }
         }
       } else {
         if (videoRef.current) {
