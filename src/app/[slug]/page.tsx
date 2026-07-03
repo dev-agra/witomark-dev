@@ -147,6 +147,7 @@ const QRScanner = () => {
   const [showMaintenance, setShowMaintenance] = useState<boolean>(false);
   const [cameraInitialising, setCameraInitialising] = useState<boolean>(true);
   const [cameraResolutionTooLow, setCameraResolutionTooLow] = useState<boolean>(false);
+  const [deviceNotSupported, setDeviceNotSupported] = useState<boolean>(false);
   const [showRetryButton, setShowRetryButton] = useState<boolean>(false);
 
   const { isDebug, setExtractionImages, qrSizeRangeRef, addLog, qaSettings } = useDebug();
@@ -442,7 +443,10 @@ const QRScanner = () => {
           })),
         );
       },
-      (message, reason) => handleError(message, reason),
+      (message, reason) => {
+        if (reason === "camera_focus_unsupported") setDeviceNotSupported(true);
+        handleError(message, reason);
+      },
     );
     if (result.deviceId) {
       if (result.maxResolution !== null) {
@@ -1735,13 +1739,14 @@ const QRScanner = () => {
               videoRef={videoRef}
               overlayCanvasRef={overlayCanvasRef}
               guideSizePx={guideSizePx}
-              showGuide={!cameraInitialising && !showScanAgain && !cameraPermissionDenied && !locationPermissionDenied && !cameraResolutionTooLow}
+              showGuide={!cameraInitialising && !showScanAgain && !cameraPermissionDenied && !locationPermissionDenied && !cameraResolutionTooLow && !deviceNotSupported}
               cameraPermissionDenied={cameraPermissionDenied}
               locationPermissionDenied={locationPermissionDenied}
               cameraResolutionTooLow={cameraResolutionTooLow}
+              deviceNotSupported={deviceNotSupported}
             >
               {/* Camera initialising */}
-              {cameraInitialising && !cameraPermissionDenied && !locationPermissionDenied && !cameraResolutionTooLow && (
+              {cameraInitialising && !cameraPermissionDenied && !locationPermissionDenied && !cameraResolutionTooLow && !deviceNotSupported && (
                 <div className="absolute inset-0 z-10 flex items-center justify-center bg-[#f2f2f2]">
                   <p className="text-gray-400 text-body">Initialising camera...</p>
                 </div>
@@ -1845,7 +1850,7 @@ const QRScanner = () => {
             </CameraView>
 
             {/* Retry button — shown below the frame for permission/interruption errors */}
-            {(cameraPermissionDenied || locationPermissionDenied || showRetryButton) && !cameraResolutionTooLow && (
+            {(cameraPermissionDenied || locationPermissionDenied || showRetryButton) && !cameraResolutionTooLow && !deviceNotSupported && (
               <div className="mt-4 text-center">
                 <button
                   onClick={handleRetry}

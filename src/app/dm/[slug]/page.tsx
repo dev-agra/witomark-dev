@@ -165,6 +165,7 @@ const QRScanner = () => {
   const [isFlashOn, setIsFlashOn] = useState<boolean>(false);
   const [slowNetworkWarning, setSlowNetworkWarning] = useState<boolean>(false);
   const [cameraResolutionTooLow, setCameraResolutionTooLow] = useState<boolean>(false);
+  const [deviceNotSupported, setDeviceNotSupported] = useState<boolean>(false);
   const [showRetryButton, setShowRetryButton] = useState<boolean>(false);
 
   const { isDebug, toggleDebug, setExtractionImages, qrSizeRangeRef, dmWarpSizeRef, addLog, qaSettings } = useDebug();
@@ -467,7 +468,10 @@ const QRScanner = () => {
           })),
         );
       },
-      (message, reason) => handleError(message, reason),
+      (message, reason) => {
+        if (reason === "camera_focus_unsupported") setDeviceNotSupported(true);
+        handleError(message, reason);
+      },
     );
     if (result.deviceId) {
       if (result.maxResolution !== null) {
@@ -1769,10 +1773,11 @@ const QRScanner = () => {
               videoRef={videoRef}
               overlayCanvasRef={overlayCanvasRef}
               guideSizePx={guideSizePx}
-              showGuide={!showScanAgain && !cameraPermissionDenied && !locationPermissionDenied && !cameraResolutionTooLow}
+              showGuide={!showScanAgain && !cameraPermissionDenied && !locationPermissionDenied && !cameraResolutionTooLow && !deviceNotSupported}
               cameraPermissionDenied={cameraPermissionDenied}
               locationPermissionDenied={locationPermissionDenied}
               cameraResolutionTooLow={cameraResolutionTooLow}
+              deviceNotSupported={deviceNotSupported}
             >
               <PermissionStatus />
 
@@ -1860,7 +1865,7 @@ const QRScanner = () => {
             </CameraView>
 
             {/* Retry button — shown for permission/interruption errors (not for resolution-too-low) */}
-            {(cameraPermissionDenied || locationPermissionDenied || showRetryButton) && !cameraResolutionTooLow && (
+            {(cameraPermissionDenied || locationPermissionDenied || showRetryButton) && !cameraResolutionTooLow && !deviceNotSupported && (
               <div className="mt-4 text-center">
                 <button
                   onClick={() => window.location.reload()}
