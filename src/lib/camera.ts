@@ -50,7 +50,7 @@ export const fetchCameraCapabilities = async (
 // 2. Eliminate those below 3000px min resolution
 // 3. Eliminate those with focusDistance.min > 0.25 (telephoto)
 // 4. Pick highest focus range; if max unavailable use label heuristic
-// 5. Tiered zoom by minFocus: ≤0.10 → 2x (default), >0.10–0.20 → 2.6x, >0.20–0.25 → 3.2x
+// 5. Tiered zoom by minFocus: <0.10 → 2x (default), 0.10–<0.14 → 2.5x, 0.14–<0.18 → 3x, ≥0.18 → 4x
 export const selectBestCamera = async (
   devices: MediaDeviceInfo[],
   onResults: (results: CameraCapabilityResult[]) => void,
@@ -139,16 +139,17 @@ export const selectBestCamera = async (
   };
   const minFocus = selectedCaps.focusDistance?.min ?? 0;
   let zoomOverride: number | null = null;
-  if (minFocus > 0.20) {
-    // >0.20–0.25: macro lens needs significant pull-back
-    const maxZoom = selectedCaps.zoom?.max ?? 3.2;
-    zoomOverride = Math.min(3.2, maxZoom);
-  } else if (minFocus > 0.10) {
-    // >0.10–0.20: mid-range lens
-    const maxZoom = selectedCaps.zoom?.max ?? 2.6;
-    zoomOverride = Math.min(2.6, maxZoom);
+  if (minFocus >= 0.18) {
+    const maxZoom = selectedCaps.zoom?.max ?? 4;
+    zoomOverride = Math.min(4, maxZoom);
+  } else if (minFocus >= 0.14) {
+    const maxZoom = selectedCaps.zoom?.max ?? 3;
+    zoomOverride = Math.min(3, maxZoom);
+  } else if (minFocus >= 0.10) {
+    const maxZoom = selectedCaps.zoom?.max ?? 2.5;
+    zoomOverride = Math.min(2.5, maxZoom);
   }
-  // ≤0.10: wide-angle close-focus, default 2x is correct — no override
+  // <0.10: close-focus, default 2x is correct — no override
   console.log(
     `[Camera] minFocus=${minFocus} → zoom=${zoomOverride ?? 2}x`,
   );
