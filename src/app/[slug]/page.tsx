@@ -295,22 +295,18 @@ const QRScanner = () => {
       openCVInit();
       zxingWasmInit();
 
+      // Start camera immediately — location permission only blocks at send time,
+      // not at camera open time. Running them in parallel hides the GPS timeout
+      // (up to 5s on cold start) from the user entirely.
+      setupCamera();
+      location.prefetch(addLog);
+      if (canvasRef.current) canvasContext.current = canvasRef.current.getContext("2d");
+      if (overlayCanvasRef.current) overlayContextRef.current = overlayCanvasRef.current.getContext("2d");
+
+      // Parallel permission check — if location is denied, tear down the camera
+      // that just started; the denied overlay will render from state.
       ensureLocationPermission().then((hasLocation) => {
-        if (!hasLocation) {
-          console.error("Cannot proceed without location permission");
-          return;
-        }
-
-        setupCamera();
-        location.prefetch(addLog);
-
-        if (canvasRef.current) {
-          canvasContext.current = canvasRef.current.getContext("2d");
-        }
-
-        if (overlayCanvasRef.current) {
-          overlayContextRef.current = overlayCanvasRef.current.getContext("2d");
-        }
+        if (!hasLocation) cleanup();
       });
     } else {
       cleanup();
@@ -458,6 +454,9 @@ const QRScanner = () => {
   };
 
   const setupCamera = async () => {
+    const t0 = performance.now();
+    const ms = () => `+${Math.round(performance.now() - t0)}ms`;
+    addLog(`[INIT] setupCamera start`);
     setCameraInitialising(true);
     try {
       const initialConstraints = {
@@ -469,6 +468,7 @@ const QRScanner = () => {
       };
 
       const mediaStream = await navigator.mediaDevices.getUserMedia(initialConstraints);
+      addLog(`[INIT] getUserMedia ${ms()}`);
 
       const mediaDevices = await navigator.mediaDevices.enumerateDevices();
       const filteredDevices = mediaDevices.filter(
@@ -476,6 +476,7 @@ const QRScanner = () => {
           device.kind === "videoinput" &&
           device.label.toLowerCase().includes("back"),
       );
+      addLog(`[INIT] enumerate ${ms()} → ${filteredDevices.length} back cam(s)`);
 
       setBackCameraDevices(filteredDevices);
 
@@ -487,6 +488,7 @@ const QRScanner = () => {
           // Single back camera — reuse the initial stream directly instead of
           // closing it and opening a new one. Saves one full getUserMedia
           // round-trip (~300-800 ms on low-end Android).
+          addLog(`[INIT] single-cam fast path ${ms()}`);
           const initTrack = mediaStream.getVideoTracks()[0];
           // eslint-disable-next-line @typescript-eslint/no-explicit-any
           const initCaps = initTrack.getCapabilities() as any;
@@ -514,13 +516,16 @@ const QRScanner = () => {
           zoomToApply = zoomForFocusDistance(minFocus, initCaps.zoom?.max);
           deviceId = filteredDevices[0].deviceId;
           if (videoRef.current) videoRef.current.srcObject = mediaStream;
+          addLog(`[INIT] stream assigned ${ms()} minFocus=${minFocus} zoom=${zoomToApply}x`);
         } else {
           // Multiple back cameras — probe each to select the best one, then
           // open a new stream on the winner.
+          addLog(`[INIT] probing ${filteredDevices.length} cameras ${ms()}`);
           mediaStream.getTracks().forEach((track) => track.stop());
 
           try {
             const { deviceId: bestId, zoomOverride } = await selectBestCamera(filteredDevices);
+            addLog(`[INIT] selectBestCamera ${ms()} → ${bestId?.slice(0, 8)}`);
             if (!bestId) return;
             deviceId = bestId;
             if (zoomOverride !== null) {
@@ -538,6 +543,7 @@ const QRScanner = () => {
               height: { ideal: idealResolutionRef.current },
             },
           });
+          addLog(`[INIT] final stream open ${ms()} zoom=${zoomToApply}x`);
 
           if (videoRef.current) {
             videoRef.current.srcObject = newStream;
@@ -555,6 +561,7 @@ const QRScanner = () => {
       // Defer capability reads until the video is playing — on iOS/Safari,
       // getCapabilities() returns empty until the track is active.
       video.onloadedmetadata = async () => {
+        addLog(`[INIT] onloadedmetadata — camera live ${ms()}`);
         video.play().catch(() => {});
 
         const activeStream = video.srcObject as MediaStream;
