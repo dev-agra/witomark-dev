@@ -1473,12 +1473,12 @@ const QRScanner = () => {
       const allBinaryArrays: number[][] = [];
       const totalFrames = storedFramesRef.current.length;
       for (let i = 0; i < totalFrames; i++) {
-        await new Promise((r) => requestAnimationFrame(r));
         setPostScanStatus({
           stage: "Analysing Data Matrix...",
           progress: 50 + Math.round((i / totalFrames) * 25),
           isProcessing: true,
         });
+        await new Promise((r) => requestAnimationFrame(r));
 
         const stored = storedFramesRef.current[i];
         // Square the DM from the 4 detected corner points.
@@ -1489,12 +1489,15 @@ const QRScanner = () => {
         stored.canvas.remove();
         if (!correctedDM) continue;
 
-        // ECC-align to the reference (noise blanked) when available; else corner-only.
+        // ECC alignment is the heaviest step per frame — yield on either side so
+        // the spinner gets a paint tick instead of freezing through it.
+        await new Promise((r) => requestAnimationFrame(r));
         const dmWarp = isDebugRef.current ? dmWarpSizeRef.current : DM_WARP_SIZE;
         const alignedDM =
           USE_DM_REFERENCE && referenceQRRef.current
             ? eccAlignFullQR(referenceQRRef.current, correctedDM, dmWarp)
             : correctedDM;
+        await new Promise((r) => requestAnimationFrame(r));
 
         const noiseDM = extractNoiseDM(alignedDM, dmWarp);
         const noiseDMBin = binarizeCanvas(noiseDM, 17, 1); // DM uses adaptive block 17, C 1

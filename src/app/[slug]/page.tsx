@@ -1443,12 +1443,15 @@ const QRScanner = () => {
       const allBinaryArrays: number[][] = [];
       const totalFrames = storedFramesRef.current.length;
       for (let i = 0; i < totalFrames; i++) {
-        await new Promise((r) => requestAnimationFrame(r));
         setPostScanStatus({
           stage: "Analysing QR Fingerprint...",
           progress: 50 + Math.round((i / totalFrames) * 25),
           isProcessing: true,
         });
+        // Yield to the browser so the state update above actually paints
+        // (spinner tick, progress bar) before the heavy synchronous WASM
+        // work below blocks the main thread again.
+        await new Promise((r) => requestAnimationFrame(r));
 
         const stored = storedFramesRef.current[i];
         const frameLog = (msg: string) => addLog(`[WARN] frame[${i}] ${msg}`);
@@ -1461,7 +1464,14 @@ const QRScanner = () => {
         stored.canvas.remove();
         if (!croppedQR) { continue; }
 
+        // ECC alignment (cv.findTransformECC) is the single most expensive step
+        // per frame — an iterative gradient-descent optimisation that can take
+        // 100-300ms+ on low-end Android. Yield immediately before and after it
+        // so the spinner gets a paint tick on either side instead of freezing.
+        await new Promise((r) => requestAnimationFrame(r));
         const alignedQR = eccAlignFullQR(referenceQRRef.current!, croppedQR, undefined, frameLog);
+        await new Promise((r) => requestAnimationFrame(r));
+
         const noise324 = extractNoise324(alignedQR);
         const noise324Bin = binarizeCanvas(noise324);
 

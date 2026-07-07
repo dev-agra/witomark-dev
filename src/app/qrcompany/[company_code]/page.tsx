@@ -1369,12 +1369,12 @@ const QRScanner = () => {
       const allBinaryArrays: number[][] = [];
       const totalFrames = storedFramesRef.current.length;
       for (let i = 0; i < totalFrames; i++) {
-        await new Promise((r) => requestAnimationFrame(r));
         setPostScanStatus({
           stage: "Analysing QR Fingerprint...",
           progress: 50 + Math.round((i / totalFrames) * 25),
           isProcessing: true,
         });
+        await new Promise((r) => requestAnimationFrame(r));
 
         const stored = storedFramesRef.current[i];
         const croppedQR = applyPerspectiveCorrection(stored.canvas, {
@@ -1384,7 +1384,11 @@ const QRScanner = () => {
         stored.canvas.remove();
         if (!croppedQR) continue;
 
+        // ECC alignment is the heaviest step per frame — yield on either side so
+        // the spinner gets a paint tick instead of freezing through it.
+        await new Promise((r) => requestAnimationFrame(r));
         const alignedQR = eccAlignFullQR(referenceQRRef.current!, croppedQR);
+        await new Promise((r) => requestAnimationFrame(r));
         const noise324 = extractNoise324(alignedQR);
         const noise324Bin = binarizeCanvas(noise324);
 

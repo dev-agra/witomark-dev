@@ -1046,7 +1046,13 @@ const CMCompanyPage = ({ params }: { params: Promise<{ company_code: string; mar
       const perspectiveUrl = captureDebug ? corrected.toDataURL() : null;
       const oriented = correctOrientation(corrected, f.orientation);
       const orientedUrl = captureDebug ? oriented.toDataURL() : null;
+
+      // eccAlign is a pure-JS gradient-descent loop (up to 50 iterations) — the
+      // heaviest step per frame, and slower than WASM on low-end phones. Yield
+      // on either side so the spinner gets a paint tick instead of freezing.
+      await new Promise((r) => requestAnimationFrame(r));
       const aligned = eccAlign(oriented);
+      await new Promise((r) => requestAnimationFrame(r));
       const eccAlignedUrl = captureDebug ? aligned.toDataURL() : null;
 
       if (captureDebug && capturedUrl && perspectiveUrl && orientedUrl && eccAlignedUrl)
@@ -1054,8 +1060,6 @@ const CMCompanyPage = ({ params }: { params: Promise<{ company_code: string; mar
 
       const bits = binarizeAndExtract(aligned);
       if (bits) allBinaryArrays.push(bits);
-
-      if (i % 2 === 1) await new Promise(r => setTimeout(r, 0));
     }
 
     addLog(`[PROC] frames collected=${frames.length} passed=${allBinaryArrays.length} dropped=${frames.length - allBinaryArrays.length}`);
