@@ -158,7 +158,7 @@ const QRScanner = () => {
   const [deviceNotSupported, setDeviceNotSupported] = useState<boolean>(false);
   const [showRetryButton, setShowRetryButton] = useState<boolean>(false);
 
-  const { isDebug, setExtractionImages, qrSizeRangeRef, addLog, qaSettings } = useDebug();
+  const { isDebug, setExtractionImages, setBinaryFrames, qrSizeRangeRef, addLog, qaSettings } = useDebug();
 
   // ---- Company fetch ----
 
@@ -1416,6 +1416,7 @@ const QRScanner = () => {
         });
       }
       storedFramesRef.current = [];
+      if (isDebug) setBinaryFrames(allBinaryArrays);
 
       if (allBinaryArrays.length === 0) {
         setPostScanStatus({ stage: "", progress: 0, isProcessing: false });

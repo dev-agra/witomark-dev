@@ -151,7 +151,7 @@ const QRScanner = () => {
   const [deviceNotSupported, setDeviceNotSupported] = useState<boolean>(false);
   const [showRetryButton, setShowRetryButton] = useState<boolean>(false);
 
-  const { isDebug, setExtractionImages, qrSizeRangeRef, addLog, qaSettings } = useDebug();
+  const { isDebug, setExtractionImages, setBinaryFrames, qrSizeRangeRef, addLog, qaSettings } = useDebug();
 
   const params = useParams();
 
@@ -1501,6 +1501,7 @@ const QRScanner = () => {
       }
       storedFramesRef.current = [];
       addLog(`[PROC] frames collected=${totalFrames} passed=${allBinaryArrays.length} dropped=${totalFrames - allBinaryArrays.length}`);
+      if (isDebug) setBinaryFrames(allBinaryArrays);
 
       if (allBinaryArrays.length === 0) {
         addLog("[ERROR] no_binary_arrays: all frames failed processing");

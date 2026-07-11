@@ -37,6 +37,8 @@ interface DebugContextValue {
   addLog: (msg: string) => void;
   extractionImages: ExtractionImages;
   setExtractionImages: (imgs: ExtractionImages) => void;
+  binaryFrames: number[][];
+  setBinaryFrames: (frames: number[][]) => void;
   qrSizeRange: QRSizeRange;
   setQRSizeRange: (range: QRSizeRange) => void;
   qrSizeRangeRef: React.MutableRefObject<QRSizeRange>;
@@ -59,6 +61,7 @@ export function DebugProvider({ children }: { children: React.ReactNode }) {
   const [isDebug, setIsDebug] = useState(false);
   const [logs, setLogs] = useState<string[]>([]);
   const [extractionImages, setExtractionImagesState] = useState<ExtractionImages>({});
+  const [binaryFrames, setBinaryFramesState] = useState<number[][]>([]);
   const [qrSizeRange, setQRSizeRangeState] = useState<QRSizeRange>(defaultRange);
   const qrSizeRangeRef = useRef<QRSizeRange>(defaultRange);
   const [dmWarpSize, setDmWarpSizeState] = useState<number>(DM_WARP_SIZE);
@@ -81,6 +84,10 @@ export function DebugProvider({ children }: { children: React.ReactNode }) {
     setExtractionImagesState(imgs);
   }, []);
 
+  const setBinaryFrames = useCallback((frames: number[][]) => {
+    setBinaryFramesState(frames);
+  }, []);
+
   const setQRSizeRange = useCallback((range: QRSizeRange) => {
     qrSizeRangeRef.current = range;
     setQRSizeRangeState(range);
@@ -101,6 +108,8 @@ export function DebugProvider({ children }: { children: React.ReactNode }) {
         addLog,
         extractionImages,
         setExtractionImages,
+        binaryFrames,
+        setBinaryFrames,
         qrSizeRange,
         setQRSizeRange,
         qrSizeRangeRef,

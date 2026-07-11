@@ -1,5 +1,6 @@
 "use client";
 
+import { useState } from "react";
 import { useDebug } from "@/lib/debug-context";
 
 interface Props {
@@ -20,8 +21,26 @@ export default function DebugPanel({
   onDeviceChange,
   showDmWarp = false,
 }: Props) {
-  const { logs, extractionImages, qrSizeRange, setQRSizeRange, dmWarpSize, setDmWarpSize } =
-    useDebug();
+  const {
+    logs,
+    extractionImages,
+    binaryFrames,
+    qrSizeRange,
+    setQRSizeRange,
+    dmWarpSize,
+    setDmWarpSize,
+  } = useDebug();
+  const [copied, setCopied] = useState(false);
+
+  const binaryFramesText = binaryFrames
+    .map((frame, i) => `Frame ${i + 1}: ${frame.join("")}`)
+    .join("\n");
+
+  const copyBinaryFrames = async () => {
+    await navigator.clipboard.writeText(binaryFramesText);
+    setCopied(true);
+    setTimeout(() => setCopied(false), 2000);
+  };
 
   return (
     <div className="mt-4 p-4 bg-gray-900 text-white text-xs rounded-xl space-y-4">
@@ -121,6 +140,29 @@ export default function DebugPanel({
                 </div>
               ))}
           </div>
+        </div>
+      )}
+
+      {/* Binary frames (raw 0/1 arrays sent to backend) */}
+      {binaryFrames.length > 0 && (
+        <div>
+          <div className="flex items-center justify-between mb-1">
+            <label className="font-semibold text-gray-300">
+              Binary Frames ({binaryFrames.length})
+            </label>
+            <button
+              type="button"
+              onClick={copyBinaryFrames}
+              className="px-2 py-0.5 rounded bg-yellow-500 text-black font-semibold text-[10px]"
+            >
+              {copied ? "Copied!" : "Copy"}
+            </button>
+          </div>
+          <textarea
+            readOnly
+            value={binaryFramesText}
+            className="w-full h-32 bg-gray-800 text-green-400 p-2 rounded font-mono text-[9px] resize-none"
+          />
         </div>
       )}
 
