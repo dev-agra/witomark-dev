@@ -1,0 +1,1592 @@
+/* eslint-disable @typescript-eslint/no-unused-vars */
+/* eslint-disable @typescript-eslint/no-explicit-any */
+"use client";
+
+// TS FINGERPRINT — self-decoding marker family, distinct from CM/DM/QR. Built
+// directly from the proven cm/[fingerprintId]/[markerSizeLetter] page's camera bootstrap,
+// detectMarker, rAF loop, and ECC pipeline (copied verbatim, unchanged). The
+// marker-size letter isn't a route param here — it's read from the corner
+// data-cells (src/lib/cm-corner-code.ts) as a BATCH step after capture:
+//
+//   1. Capture 20 RAW frames (detect + crop only — no letter-reading interleaved).
+//   2. Warp all 20 to a fixed size and sample BOTH corner copies each → 40 reads.
+//   3. Discard any read that fails the parity check outright.
+//   4. Per-bit majority vote across the survivors → one consensus code → letter.
+//   5. Re-warp the SAME 20 raw frames at the real per-letter alignmentSize, ECC
+//      align (against a reference that now also renders the corner data-blocks,
+//      not just the plain frame — a more faithful template for ECC to lock onto),
+//      binarise, extract.
+//   6. POST the raw per-frame grids to /fingerprints/ts-authentication/ (see
+//      TS_FRONTEND_API.md + src/lib/ts-frame-api.ts). Per that spec, the client
+//      sends NEITHER fingerprint_id NOR the setting letter — TS is self-decoding,
+//      the backend recovers both from the frames and doesn't trust either from
+//      the client. The letter resolved in steps 2-4 is used ONLY locally, to
+//      know which grid size to binarise to before sending.
+//
+// Trusting a 40-sample majority instead of the first single successful read is far
+// more robust against any one frame being blurred/misaligned.
+
+
+import React, { useRef, useState, useEffect, useCallback } from "react";
+import { Loader } from "lucide-react";
+import { getUserLocation, Coordinates } from "@/utils/location";
+import { TS_BASE_URL } from "@/utils/constants";
+import { MARKER_SIZE_MAP as CM_MARKER_SIZE_MAP } from "@/constants/cm";
+import { sampleTwoCopies, lookupCode, passesParityGate, majorityVoteBinary, drawCornerBlocks, DEFAULT_GEOM, exactCornerCells, hasEvenParity } from "@/lib/cm-corner-code";
+import { buildTSRequestBody, sendTSRequestBody, computeTSFrameMetadata, type TSAuthResponse } from "@/lib/ts-frame-api";
+
+declare global {
+  interface Window { cv: any; }
+}
+
+type SizeConfig = (typeof CM_MARKER_SIZE_MAP)[string];
+
+// ─── ECC helpers (verbatim from the proven CM page) ──────────────────────────
+
+function eccCanvasToGray(canvas: HTMLCanvasElement, W: number, H: number): Float32Array {
+  const raw = canvas.getContext('2d', { willReadFrequently: true })!.getImageData(0, 0, W, H).data;
+  const out = new Float32Array(W * H);
+  for (let i = 0; i < W * H; i++)
+    out[i] = (0.2126 * raw[i * 4] + 0.7152 * raw[i * 4 + 1] + 0.0722 * raw[i * 4 + 2]) / 255;
+  return out;
+}
+
+function eccVecNorm(v: Float32Array): { u: Float32Array; norm: number } {
+  const n = v.length;
+  let mean = 0;
+  for (let i = 0; i < n; i++) mean += v[i];
+  mean /= n;
+  const u = new Float32Array(n);
+  let norm2 = 0;
+  for (let i = 0; i < n; i++) { u[i] = v[i] - mean; norm2 += u[i] * u[i]; }
+  const norm = Math.sqrt(norm2);
+  if (norm < 1e-12) return { u, norm: 0 };
+  const invNorm = 1 / norm;
+  for (let i = 0; i < n; i++) u[i] *= invNorm;
+  return { u, norm };
+}
+
+function eccDot(a: Float32Array, b: Float32Array): number {
+  let s = 0;
+  const n = a.length;
+  const n4 = n & ~3;
+  for (let i = 0; i < n4; i += 4)
+    s += a[i]*b[i] + a[i+1]*b[i+1] + a[i+2]*b[i+2] + a[i+3]*b[i+3];
+  for (let i = n4; i < n; i++) s += a[i] * b[i];
+  return s;
+}
+
+function eccWarpAffine(test: Float32Array, W: number, H: number, p: number[]): Float32Array {
+  const out = new Float32Array(W * H);
+  const p0=p[0],p1=p[1],p2=p[2],p3=p[3],p4=p[4],p5=p[5];
+  const Wm1 = W - 1, Hm1 = H - 1;
+  for (let y = 0; y < H; y++) {
+    const base = y * W;
+    const ry = p1*y + p2;
+    const sy_base = p4*y + p5;
+    for (let x = 0; x < W; x++) {
+      const sx = p0*x + ry;
+      const sy = p3*x + sy_base;
+      if (sx < 0 || sy < 0 || sx >= W || sy >= H) continue;
+      const x0 = sx | 0, y0 = sy | 0;
+      const x1 = x0 < Wm1 ? x0+1 : Wm1;
+      const y1 = y0 < Hm1 ? y0+1 : Hm1;
+      const fx = sx - x0, fy = sy - y0;
+      const ifx = 1 - fx, ify = 1 - fy;
+      out[base+x] = test[y0*W+x0]*ifx*ify + test[y0*W+x1]*fx*ify
+                  + test[y1*W+x0]*ifx*fy  + test[y1*W+x1]*fx*fy;
+    }
+  }
+  return out;
+}
+
+function eccGradient(f: Float32Array, W: number, H: number): { gx: Float32Array; gy: Float32Array } {
+  const gx = new Float32Array(W * H), gy = new Float32Array(W * H);
+  for (let y = 0; y < H; y++) {
+    const row = y * W;
+    const rowP = y < H-1 ? row+W : row;
+    const rowM = y > 0   ? row-W : row;
+    for (let x = 0; x < W; x++) {
+      const xp = x < W-1 ? x+1 : x, xm = x > 0 ? x-1 : x;
+      gx[row+x] = (f[row+xp] - f[row+xm]) * 0.5;
+      gy[row+x] = (f[rowP+x] - f[rowM+x]) * 0.5;
+    }
+  }
+  return { gx, gy };
+}
+
+function eccSolve(A: number[][], b: number[]): number[] | null {
+  const n = b.length;
+  const M = new Float64Array(n * (n + 1));
+  for (let r = 0; r < n; r++) {
+    for (let c = 0; c < n; c++) M[r*(n+1)+c] = A[r][c];
+    M[r*(n+1)+n] = b[r];
+  }
+  for (let col = 0; col < n; col++) {
+    let pivRow = col, pivVal = Math.abs(M[col*(n+1)+col]);
+    for (let row = col+1; row < n; row++) {
+      const v = Math.abs(M[row*(n+1)+col]);
+      if (v > pivVal) { pivVal = v; pivRow = row; }
+    }
+    if (pivRow !== col) {
+      for (let j = col; j <= n; j++) {
+        const tmp = M[col*(n+1)+j]; M[col*(n+1)+j] = M[pivRow*(n+1)+j]; M[pivRow*(n+1)+j] = tmp;
+      }
+    }
+    if (Math.abs(M[col*(n+1)+col]) < 1e-14) return null;
+    const inv = 1 / M[col*(n+1)+col];
+    for (let j = col; j <= n; j++) M[col*(n+1)+j] *= inv;
+    for (let row = 0; row < n; row++) {
+      if (row === col) continue;
+      const fac = M[row*(n+1)+col];
+      if (fac === 0) continue;
+      for (let j = col; j <= n; j++) M[row*(n+1)+j] -= fac * M[col*(n+1)+j];
+    }
+  }
+  const sol: number[] = [];
+  for (let r = 0; r < n; r++) sol.push(M[r*(n+1)+n]);
+  return sol;
+}
+
+function eccIterate(
+  T_n: Float32Array, test: Float32Array, W: number, H: number, p: number[]
+): { p: number[]; rho: number; delta: number } | null {
+  const n = W * H;
+  const Iw = eccWarpAffine(test, W, H, p);
+  const { u: I_n, norm: normI } = eccVecNorm(Iw);
+  if (normI < 1e-10) return null;
+
+  const { gx, gy } = eccGradient(Iw, W, H);
+  const invNormI = 1 / normI;
+  for (let i = 0; i < n; i++) { gx[i] *= invNormI; gy[i] *= invNormI; }
+
+  const J0=new Float32Array(n),J1=new Float32Array(n),J2=new Float32Array(n);
+  const J3=new Float32Array(n),J4=new Float32Array(n),J5=new Float32Array(n);
+  for (let y = 0; y < H; y++) {
+    const row = y * W;
+    for (let x = 0; x < W; x++) {
+      const i = row + x, gxi = gx[i], gyi = gy[i];
+      J0[i]=gxi*x; J1[i]=gxi*y; J2[i]=gxi;
+      J3[i]=gyi*x; J4[i]=gyi*y; J5[i]=gyi;
+    }
+  }
+  const J = [J0,J1,J2,J3,J4,J5];
+
+  const rho = eccDot(T_n, I_n);
+  const JtT = J.map(col => eccDot(col, T_n));
+  const JtI = J.map(col => eccDot(col, I_n));
+
+  const Hmat: number[][] = [];
+  for (let k = 0; k < 6; k++) {
+    const row: number[] = [];
+    for (let l = 0; l < 6; l++) {
+      row.push(eccDot(J[k], J[l]) - JtI[k] * JtI[l]);
+    }
+    Hmat.push(row);
+  }
+  const rhs = JtT.map((v, k) => v - rho * JtI[k]);
+  const dp = eccSolve(Hmat, rhs);
+  if (!dp) return null;
+
+  const newP = p.map((v, k) => v + dp[k]);
+  let d2 = 0; for (let k = 0; k < 6; k++) d2 += dp[k]*dp[k];
+  return { p: newP, rho, delta: Math.sqrt(d2) };
+}
+
+function eccGrayToCanvas(gray: Float32Array, W: number, H: number): HTMLCanvasElement {
+  const out = document.createElement('canvas');
+  out.width = W; out.height = H;
+  const ctx = out.getContext('2d')!;
+  const id = ctx.createImageData(W, H);
+  const d = id.data;
+  for (let i = 0; i < W * H; i++) {
+    const v = (Math.max(0, Math.min(1, gray[i])) * 255 + 0.5) | 0;
+    const p = i * 4;
+    d[p] = v; d[p+1] = v; d[p+2] = v; d[p+3] = 255;
+  }
+  ctx.putImageData(id, 0, 0);
+  return out;
+}
+
+const DEFAULT_MIN_PX    = 500;
+const DEFAULT_MAX_PX    = 700;
+const DEFAULT_TARGET_PX = 600;
+const GRID_FRAMES       = 20;
+// Longer side of the detection canvas the video is downscaled to before
+// OpenCV contour-finding. Aspect-ratio-preserving (see loop()/detectMarker) —
+// NOT a fixed 600x600 square, since real camera streams are essentially never
+// actually square even when a square "ideal" is requested.
+const DETECTION_MAX     = 600;
+// Only candidate quads whose bounding box fits within this window (native
+// video px, centered on the frame — roughly matching where the on-screen
+// guide box is drawn, plus margin for imperfect aiming) are considered at
+// all. Without this, ANY large rectangle in view — a monitor bezel, a
+// doorframe, a laptop lid — is just another plausible 4-corner quad and can
+// get mistaken for the marker's outer border, especially when testing against
+// a marker displayed on a screen instead of printed.
+const GUIDE_WINDOW_HALF_PX = DEFAULT_MAX_PX * 1.4;
+// Fixed warp size for reading the corner letter — independent of the (not yet
+// known) per-letter alignmentSize. Matches the geometry DEFAULT_GEOM was
+// calibrated against (70×70 normalised space, scaled ×8).
+const LETTER_OUT = 70 * 8;
+
+// ─────────────────────────────────────────────────────────────────────────────
+
+const TSScanPage = () => {
+  // Resolved once the batch letter-resolution step runs — replaces the
+  // route-param sizeConfig. Null until all 20 frames have been processed.
+  const cfgRef = useRef<SizeConfig | null>(null);
+
+  const videoRef    = useRef<HTMLVideoElement>(null);
+  const canvasRef   = useRef<HTMLCanvasElement>(null);
+  const overlayRef  = useRef<HTMLCanvasElement>(null);
+
+  const [status, setStatus] = useState<"init"|"capturing"|"processing"|"done"|"error">("init");
+  // Sub-label shown during "processing" — three stages now happen there:
+  // resolving the marker size, extracting the grid, then authenticating with
+  // the real TS backend.
+  const [processingStage, setProcessingStage] = useState<"resolving" | "extracting" | "authenticating">("resolving");
+  const [authResponse, setAuthResponse] = useState<TSAuthResponse | null>(null);
+  const [showScanner, setShowScanner] = useState(false);
+  const [cvLoaded, setCvLoaded] = useState(false);
+  const [captureCount, setCaptureCount] = useState(0);
+  const [videoDimensions, setVideoDimensions] = useState<{width:number;height:number}|null>(null);
+  const [zoomLevel, setZoomLevel]   = useState(1);
+  const [zoomRange, setZoomRange]   = useState({ min: 1, max: 8 });
+  const activeTrackRef = useRef<MediaStreamTrack | null>(null);
+
+  // Camera device selection — debug-only manual override of the auto-ranked
+  // camera choice (see rankCamera). Populated once startCamera enumerates.
+  const [availableCameras, setAvailableCameras] = useState<MediaDeviceInfo[]>([]);
+  const [selectedCameraId, setSelectedCameraId] = useState<string | null>(null);
+  const [bestCameraId, setBestCameraId] = useState<string | null>(null);
+
+  // Detection range — debug-only live override of the DEFAULT_MIN_PX /
+  // DEFAULT_TARGET_PX / DEFAULT_MAX_PX constants. Min/max feed minPxRef /
+  // maxPxRef directly (read every detection frame); ideal only affects the
+  // on-screen guide box's size.
+  const [minPxOverride, setMinPxOverride] = useState(DEFAULT_MIN_PX);
+  const [idealPxOverride, setIdealPxOverride] = useState(DEFAULT_TARGET_PX);
+  const [maxPxOverride, setMaxPxOverride] = useState(DEFAULT_MAX_PX);
+
+  // Classifies the current status==='error' card into one of the 3 branded
+  // error variants (Invalid Dense Code / Unstable Internet / Something went
+  // wrong) — set alongside each setErrorMsg call.
+  const [errorKind, setErrorKind] = useState<"invalid" | "network" | "generic">("generic");
+
+  // Shown as a sub-banner under the "Verifying…" card when stage 3
+  // (authenticating) is taking unusually long.
+  const [slowNetwork, setSlowNetwork] = useState(false);
+  const slowNetworkTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  // "READ MORE" toggle for the dummy product description card on a genuine result.
+  const [productExpanded, setProductExpanded] = useState(false);
+
+  const [letter, setLetter] = useState<string | null>(null);
+  const [setting, setSetting] = useState<number | null>(null);
+  const [gridInfo, setGridInfo] = useState<{ side: number; frames: number; agreement: number } | null>(null);
+  const gridPreviewRef = useRef<HTMLCanvasElement>(null);
+
+  // Letter-resolution diagnostics (stage 1 of processing) — how many of the
+  // 40 corner-copy reads passed parity, and what the majority-vote consensus
+  // code was. Surfaced so a genuinely unresolvable batch (e.g. a demo pattern
+  // that maps to no letter) is explained, not just "Scan Failed".
+  const [letterDiag, setLetterDiag] = useState<{ total: number; passedParity: number; consensus: string | null } | null>(null);
+
+  // Cross-check: independently decode the corner code from the EXACT per-frame
+  // grids we actually upload (using the exact per-letter formula, not stage 1's
+  // approximate DEFAULT_GEOM read) — added to chase a backend `corner_mismatch`
+  // result despite stage 1 resolving cleanly (40/40 parity). Tells us whether
+  // OUR OWN exact-geometry read of the uploaded data is self-consistent: if even
+  // this disagrees, the bug is in extraction/orientation, not a client/backend
+  // geometry convention mismatch (ruled out separately — exactCornerCells was
+  // verified bit-for-bit against the reference notebook's corner formula).
+  const [cornerCheck, setCornerCheck] = useState<{
+    frames: number; bothAgree: number; examples: string[]; bitStats: string[];
+  } | null>(null);
+  const [cornerDebugUrl, setCornerDebugUrl] = useState<string | null>(null);
+
+  // The EXACT JSON body sent to /fingerprints/ts-authentication/ on the last
+  // scan — captured for the debug panel so a real request can be exported and
+  // handed to the backend team for reproduction, instead of only describing
+  // its shape from memory.
+  const [lastRequestJson, setLastRequestJson] = useState<string | null>(null);
+
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const locationRef = useRef<Coordinates | null>(null);
+
+  // Running log console (this page has no useDebug() context, unlike QR/DM —
+  // it's a self-contained log array instead). Logging is ALWAYS on (not gated
+  // by showDebug) so a failure that happens before anyone thinks to open the
+  // panel still has its history available afterward; only the PANEL's
+  // visibility is gated by showDebug/double-tap.
+  const [logs, setLogs] = useState<string[]>([]);
+  const log = useCallback((msg: string) => {
+    const ts = new Date().toISOString().slice(11, 23);
+    console.log(`[TS corner-scan] ${msg}`);
+    setLogs((prev) => [...prev.slice(-299), `${ts} ${msg}`]);
+  }, []);
+
+  const [showDebug, setShowDebug] = useState(false);
+  const [referenceUrl, setReferenceUrl] = useState<string | null>(null);
+  const [debugPipeline, setDebugPipeline] = useState<{
+    capturedUrl: string; perspectiveUrl: string; orientedUrl: string; eccAlignedUrl: string;
+  } | null>(null);
+  const lastTapRef = useRef<number>(0);
+  const handleDoubleTap = useCallback(() => {
+    const now = Date.now();
+    if (now - lastTapRef.current < 350) setShowDebug(v => !v);
+    lastTapRef.current = now;
+  }, []);
+
+  const isRunning          = useRef(false);
+  const cvReady            = useRef(false);
+  const consecutiveRef     = useRef(0);
+  const animationFrameId   = useRef<number|null>(null);
+  const referenceCanvasRef = useRef<HTMLCanvasElement|null>(null);
+  const refGrayNormRef     = useRef<Float32Array|null>(null);
+  const zoomPendingRef     = useRef(false);
+  const zoomLatestRef      = useRef(1);
+  const minPxRef           = useRef(0);
+  const maxPxRef           = useRef(0);
+
+  const capturedFramesRef = useRef<Array<{
+    canvas: HTMLCanvasElement;
+    corners: any;
+    cropRect: any;
+    orientation: number;
+  }>>([]);
+
+  const detectionCanvasRef = useRef<HTMLCanvasElement|null>(null);
+  const detectionCtxRef    = useRef<CanvasRenderingContext2D|null>(null);
+
+  // ─── Reference canvas (marker template) — built once the letter resolves ──
+  // Same draw as the proven page's mount-time effect, PLUS the corner data
+  // blocks for the resolved letter — the real printed marker has those blocks,
+  // and a reference that omits them gives ECC's gradient descent less genuine
+  // structure to lock onto than the actual marker provides.
+  const buildReferenceForConfig = (cfg: SizeConfig, resolvedLetter: string) => {
+    const { alignmentSize, alignmentMultiple, borderWidth, whiteBorderWidth, smallBlackSquareSize } = cfg;
+    const bw  = borderWidth       * alignmentMultiple;
+    const wbw = whiteBorderWidth  * alignmentMultiple;
+    const sq  = smallBlackSquareSize * alignmentMultiple;
+    const c = document.createElement('canvas');
+    c.width = c.height = alignmentSize;
+    const ctx = c.getContext('2d')!;
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, alignmentSize, alignmentSize);
+    ctx.fillStyle = '#000000';
+    ctx.fillRect(0, 0, alignmentSize, bw);
+    ctx.fillRect(0, alignmentSize - bw, alignmentSize, bw);
+    ctx.fillRect(0, bw, bw, alignmentSize - 2 * bw);
+    ctx.fillRect(alignmentSize - bw, bw, bw, alignmentSize - 2 * bw);
+    ctx.fillRect(bw + wbw, bw + wbw, sq, sq);
+    drawCornerBlocks(ctx, resolvedLetter, cfg);
+    referenceCanvasRef.current = c;
+    refGrayNormRef.current = null;
+    setReferenceUrl(c.toDataURL());
+  };
+
+  useEffect(() => {
+    if (window.cv?.Mat) { cvReady.current = true; setCvLoaded(true); log('OpenCV already loaded'); return; }
+    log('loading OpenCV script…');
+    const script = document.createElement('script');
+    script.src = 'https://docs.opencv.org/4.8.0/opencv.js';
+    script.async = true;
+    script.onload = () => {
+      log('OpenCV script tag loaded — waiting for cv.Mat');
+      const check = setInterval(() => {
+        if (window.cv?.Mat) { cvReady.current = true; clearInterval(check); setCvLoaded(true); log('OpenCV ready'); }
+      }, 100);
+    };
+    script.onerror = () => { log('OpenCV script FAILED to load'); setErrorKind('network'); setErrorMsg("Failed to load OpenCV — check your connection and refresh."); };
+    document.body.appendChild(script);
+    return () => { if (animationFrameId.current) cancelAnimationFrame(animationFrameId.current); };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // Camera starts only after the user taps Scan (status → 'capturing') AND OpenCV
+  // is ready. cvLoaded is REAL STATE (not a ref) and a genuine dependency here —
+  // that's what makes this trigger correctly even though status was already
+  // 'capturing' from the click: React reruns an effect when ANY dependency
+  // changes, so cvLoaded flipping false→true fires this on its own.
+  useEffect(() => { if (status === 'capturing' && cvLoaded) startCamera(); }, [status, cvLoaded]);
+
+  const handleScanClick = () => {
+    log('Scan tapped');
+    setShowScanner(true);
+    setStatus('capturing');
+  };
+
+  // ─── Location ────────────────────────────────────────────────────────────
+
+  const initLocation = async () => {
+    log('requesting location…');
+    const loc = await getUserLocation();
+    if (loc) { locationRef.current = loc; log(`location acquired: ${loc.latitude.toFixed(4)}, ${loc.longitude.toFixed(4)}`); }
+    else log('location NOT acquired (denied or unavailable)');
+  };
+
+  // ─── Camera ──────────────────────────────────────────────────────────────
+
+  const rankCamera = async (deviceId: string, label: string): Promise<{deviceId:string;score:number}> => {
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ video: { deviceId:{exact:deviceId}, width:{ideal:4096}, height:{ideal:4096} } });
+      const track = stream.getVideoTracks()[0];
+      const caps = track.getCapabilities();
+      track.stop(); stream.getTracks().forEach(t => t.stop());
+      let score = ((caps.width?.max??0)*(caps.height?.max??0))/1_000_000;
+      const maxZoom = (caps as any).zoom?.max ?? 1;
+      if (maxZoom > 1) score += maxZoom * 10;
+      const focusModes: string[] = (caps as any).focusMode ?? [];
+      if (focusModes.includes('continuous') || focusModes.includes('auto')) score += 20;
+      const lower = label.toLowerCase();
+      if (lower.includes('ultra')||lower.includes('wide')) score -= 15;
+      else if (lower.includes('tele')) score -= 10;
+      else if (lower.includes('macro')) score += 20;
+      else if (lower.includes('main')||lower.includes('primary')) score += 10;
+      return { deviceId, score };
+    } catch { return { deviceId, score: 0 }; }
+  };
+
+  // Shared setup once a stream's video metadata is ready — used by both the
+  // initial startCamera() bootstrap and the debug-only manual switchCamera().
+  const onVideoReady = async (video: HTMLVideoElement, stream: MediaStream) => {
+    log(`video ready (${video.videoWidth}x${video.videoHeight}) — starting detection loop`);
+    video.play();
+    canvasRef.current!.width  = video.videoWidth;
+    canvasRef.current!.height = video.videoHeight;
+    overlayRef.current!.width  = video.videoWidth;
+    overlayRef.current!.height = video.videoHeight;
+    setVideoDimensions({ width: video.videoWidth, height: video.videoHeight });
+
+    minPxRef.current = minPxOverride;
+    maxPxRef.current = maxPxOverride;
+
+    // Sized per-frame in loop() to match the video's actual aspect ratio
+    // (see DETECTION_MAX note there) — not fixed here.
+    if (!detectionCanvasRef.current) {
+      const dc = document.createElement('canvas');
+      detectionCanvasRef.current = dc;
+      detectionCtxRef.current = dc.getContext('2d', { willReadFrequently: true })!;
+    }
+
+    const track = stream.getVideoTracks()[0];
+    activeTrackRef.current = track;
+    const caps = track.getCapabilities?.() as any;
+    if (caps?.zoom) {
+      const min = caps.zoom.min??1, max = caps.zoom.max??8;
+      setZoomRange({ min, max });
+      const init = Math.min(4.8, max);
+      setZoomLevel(init);
+      await track.applyConstraints({ advanced:[{zoom:init} as any] }).catch(()=>{});
+    }
+    if (caps?.focusMode) {
+      const modes: string[] = caps.focusMode;
+      const mode = modes.includes('continuous')?'continuous':modes.includes('auto')?'auto':null;
+      if (mode) await track.applyConstraints({ advanced:[{focusMode:mode} as any] }).catch(()=>{});
+    }
+    isRunning.current = true;
+    if (animationFrameId.current) cancelAnimationFrame(animationFrameId.current);
+    animationFrameId.current = requestAnimationFrame(loop);
+  };
+
+  const startCamera = async () => {
+    try {
+      log('requesting camera permission…');
+      const initial = await navigator.mediaDevices.getUserMedia({ video: { facingMode:'environment', width:{ideal:3000}, height:{ideal:3000} } });
+      log('initial stream granted — enumerating devices');
+      const allDevices = await navigator.mediaDevices.enumerateDevices();
+      const videoInputs = allDevices.filter(d => d.kind==='videoinput');
+      const backCameras = videoInputs.filter(d => d.label.toLowerCase().includes('back'));
+      const candidates = backCameras.length > 0 ? backCameras : videoInputs;
+      log(`${candidates.length} candidate camera(s) found`);
+      let chosenId: string|null = null;
+      if (candidates.length > 1) {
+        initial.getTracks().forEach(t => t.stop());
+        const rankings = await Promise.all(candidates.map(d => rankCamera(d.deviceId, d.label)));
+        rankings.sort((a,b) => b.score-a.score);
+        chosenId = rankings[0].deviceId;
+        log(`ranked cameras, chose ${chosenId?.slice(0,8)}…`);
+      }
+      setAvailableCameras(candidates);
+      const initialChoice = chosenId ?? candidates[0]?.deviceId ?? null;
+      setSelectedCameraId(initialChoice);
+      setBestCameraId(initialChoice);
+      const stream = chosenId
+        ? await navigator.mediaDevices.getUserMedia({ video: { deviceId:{exact:chosenId}, width:{ideal:3000}, height:{ideal:3000} } })
+        : initial;
+      log('camera stream attached — waiting for video metadata');
+      const video = videoRef.current!;
+      video.srcObject = stream;
+      video.onloadedmetadata = () => { onVideoReady(video, stream); setTimeout(() => initLocation(), 300); };
+    } catch(e) {
+      const msg = e instanceof Error ? `${e.name}: ${e.message}` : String(e);
+      log(`startCamera threw: ${msg}`);
+      console.error('Camera error:', e);
+      setErrorKind('generic');
+      setErrorMsg('Unable to start the camera. Make sure no other app is using it.');
+      setStatus('error');
+    }
+  };
+
+  // Debug-only manual override of the auto-ranked camera choice.
+  const switchCamera = async (deviceId: string) => {
+    log(`manual camera switch → ${deviceId.slice(0,8)}…`);
+    try {
+      isRunning.current = false;
+      if (animationFrameId.current) cancelAnimationFrame(animationFrameId.current);
+      activeTrackRef.current?.stop();
+      (videoRef.current?.srcObject as MediaStream | null)?.getTracks().forEach(t => t.stop());
+      const stream = await navigator.mediaDevices.getUserMedia({ video: { deviceId:{exact:deviceId}, width:{ideal:3000}, height:{ideal:3000} } });
+      setSelectedCameraId(deviceId);
+      const video = videoRef.current!;
+      video.srcObject = stream;
+      video.onloadedmetadata = () => onVideoReady(video, stream);
+    } catch (e) {
+      log(`switchCamera failed: ${e instanceof Error ? e.message : String(e)}`);
+    }
+  };
+
+  const handleZoomChange = (val: number) => {
+    setZoomLevel(val);
+    zoomLatestRef.current = val;
+    if (zoomPendingRef.current) return;
+    const applyZoom = (v: number) => {
+      const track = activeTrackRef.current;
+      if (!track) { zoomPendingRef.current = false; return; }
+      zoomPendingRef.current = true;
+      track.applyConstraints({ advanced:[{zoom:v} as any] }).catch(()=>{}).finally(() => {
+        zoomPendingRef.current = false;
+        if (zoomLatestRef.current !== v) applyZoom(zoomLatestRef.current);
+      });
+    };
+    applyZoom(val);
+  };
+
+  // ─── CV Pipeline (verbatim, T now an explicit param instead of a closed-over
+  //     route-derived constant — needed since sizeConfig isn't known until the
+  //     corner letter resolves; the letter-locating warp uses T=LETTER_OUT) ──
+
+  const applyPerspective = (
+    sourceCanvas: HTMLCanvasElement, corners: any, cropRect: any, T: number,
+  ): HTMLCanvasElement | null => {
+    if (!window.cv) return null;
+    const cv = window.cv;
+    let srcMat: any, srcPts: any, dstPts: any, M: any, dst: any;
+    try {
+      const imgData = sourceCanvas.getContext('2d')!.getImageData(0, 0, sourceCanvas.width, sourceCanvas.height);
+      srcMat = cv.matFromImageData(imgData);
+      const [tl,tr,br,bl] = corners;
+      srcPts = cv.matFromArray(4,1,cv.CV_32FC2, new Float32Array([tl.x,tl.y,tr.x,tr.y,br.x,br.y,bl.x,bl.y]));
+      dstPts = cv.matFromArray(4,1,cv.CV_32FC2, new Float32Array([0,0,T,0,T,T,0,T]));
+      M = cv.getPerspectiveTransform(srcPts, dstPts);
+      dst = new cv.Mat();
+      cv.warpPerspective(srcMat, dst, M, new cv.Size(T, T));
+      const out = document.createElement('canvas');
+      out.width = out.height = T;
+      cv.imshow(out, dst);
+      return out;
+    } catch(e) { console.error('[Persp]', e); return null; }
+    finally { [srcMat,srcPts,dstPts,M,dst].forEach(m => { try { m?.delete(); } catch(_){} }); }
+  };
+
+  const correctOrientation = (canvas: HTMLCanvasElement, orientation: number, T: number): HTMLCanvasElement => {
+    if (orientation === 0) return canvas;
+    const out = document.createElement('canvas');
+    out.width = out.height = T;
+    const ctx = out.getContext('2d')!;
+    ctx.translate(T/2, T/2);
+    if (orientation===1) ctx.rotate(-Math.PI/2);
+    else if (orientation===2) ctx.rotate(Math.PI);
+    else ctx.rotate(Math.PI/2);
+    ctx.drawImage(canvas, -T/2, -T/2);
+    return out;
+  };
+
+  const eccAlign = (oriented: HTMLCanvasElement): HTMLCanvasElement => {
+    const sizeConfig = cfgRef.current;
+    if (!referenceCanvasRef.current || !sizeConfig) return oriented;
+    const W      = sizeConfig.alignmentSize;
+    const ECC_S  = sizeConfig.markerSize;
+    const ECC_SCALE = sizeConfig.alignmentMultiple;
+
+    if (!refGrayNormRef.current) {
+      const refSmall = document.createElement('canvas');
+      refSmall.width = refSmall.height = ECC_S;
+      refSmall.getContext('2d', { willReadFrequently: true })!
+        .drawImage(referenceCanvasRef.current, 0, 0, ECC_S, ECC_S);
+      const refG = eccCanvasToGray(refSmall, ECC_S, ECC_S);
+      const { u, norm } = eccVecNorm(refG);
+      if (norm < 1e-10) return oriented;
+      refGrayNormRef.current = u;
+    }
+    const T_n = refGrayNormRef.current;
+
+    const testSmall = document.createElement('canvas');
+    testSmall.width = testSmall.height = ECC_S;
+    testSmall.getContext('2d', { willReadFrequently: true })!
+      .drawImage(oriented, 0, 0, ECC_S, ECC_S);
+    const testG = eccCanvasToGray(testSmall, ECC_S, ECC_S);
+
+    let p = [1, 0, 0, 0, 1, 0];
+    const MAX_ITER = 50, EPS = 1e-3;
+
+    for (let iter = 0; iter < MAX_ITER; iter++) {
+      const res = eccIterate(T_n, testG, ECC_S, ECC_S, p);
+      if (!res) { console.warn('[ECC-JS] solver singular at iter', iter); break; }
+      p = res.p;
+      if (res.delta < EPS && iter > 1) break;
+    }
+
+    const pFull = [...p];
+    pFull[2] *= ECC_SCALE;
+    pFull[5] *= ECC_SCALE;
+
+    const testFull = eccCanvasToGray(oriented, W, W);
+    const aligned  = eccWarpAffine(testFull, W, W, pFull);
+    return eccGrayToCanvas(aligned, W, W);
+  };
+
+  const binarizeAndExtract = (aligned: HTMLCanvasElement): number[] | null => {
+    const sizeConfig = cfgRef.current;
+    if (!sizeConfig) return null;
+    const cv = window.cv;
+    const A  = sizeConfig.alignmentSize;
+    const S  = sizeConfig.markerSize;
+    const BW = sizeConfig.borderWidth;
+    let mat: any, gray: any, small: any, bin: any;
+    try {
+      const imgData = aligned.getContext('2d', { willReadFrequently: true })!.getImageData(0, 0, A, A);
+      mat = cv.matFromImageData(imgData);
+      gray = new cv.Mat();
+      cv.cvtColor(mat, gray, cv.COLOR_RGBA2GRAY);
+      // Global Otsu threshold, NOT adaptiveThreshold. adaptiveThreshold with
+      // THRESH_BINARY + C>0 sets a pixel white whenever it exceeds its local
+      // neighborhood mean minus C — inside any large UNIFORM region (the
+      // alignment square, the 3x3 corner-code blocks), the local mean equals
+      // the pixel's own value, so the condition (value > value - C) is always
+      // true: solid black interiors get hollowed out to white, edges survive.
+      // Root-caused from the backend team's read of a real capture (hollow
+      // alignment square, single-bit flips in both corners, elevated overall
+      // white-ratio) — confirmed here by inspecting the actual call. The
+      // reference notebook uses a plain global cutoff (`grid >= 128`), no
+      // adaptive thresholding, which this now matches.
+      small = new cv.Mat();
+      cv.resize(gray, small, new cv.Size(S, S), 0, 0, cv.INTER_AREA);
+      bin = new cv.Mat();
+      cv.threshold(small, bin, 0, 255, cv.THRESH_BINARY | cv.THRESH_OTSU);
+      const result: number[] = [];
+      for (let row = BW; row < S - BW; row++)
+        for (let col = BW; col < S - BW; col++)
+          result.push(bin.ucharAt(row, col) > 128 ? 1 : 0);
+      return result;
+    } catch(e) { console.error('[Extract]', e); return null; }
+    finally { [mat,gray,small,bin].forEach(m => { try { m?.delete(); } catch(_){} }); }
+  };
+
+  // Independently decode a corner's 6-bit code from the EXACT grid array we're
+  // about to upload (`bits`, the inner-grid-only result of binarizeAndExtract —
+  // row-major, 0=black/1=white per TS_FRONTEND_API.md, same convention the
+  // corner code itself uses per ts_fingerprint_pipeline.ipynb's
+  // paint_corner_code/read_corner_code — no inversion needed, both are white=1).
+  // Uses exactCornerCells' native (row,col) — derived by inverting its
+  // alignment-space scaling back to inner-grid coordinates, which is exactly
+  // the coordinate space `bits` is indexed in (0..side-1), no further offset needed.
+  const decodeCornerFromGrid = (bits: number[], side: number, cfg: SizeConfig, corner: "bl" | "br"): { code: string; fracs: number[] } => {
+    const { markerSize: S, borderWidth: BW, alignmentMultiple: AM } = cfg;
+    const cells = exactCornerCells(S, BW, AM, corner);
+    const out = new Array(6).fill(0);
+    const fracs = new Array(6).fill(1);
+    for (const c of cells) {
+      const rowN = Math.round(c.y / AM - BW);
+      const colN = Math.round(c.x / AM - BW);
+      let sum = 0, n = 0;
+      for (let r = rowN; r < rowN + BW; r++) {
+        if (r < 0 || r >= side) continue;
+        for (let cc = colN; cc < colN + BW; cc++) {
+          if (cc < 0 || cc >= side) continue;
+          sum += bits[r * side + cc]; n++;
+        }
+      }
+      const whiteFrac = n ? sum / n : 1;
+      fracs[c.bit] = whiteFrac;
+      out[c.bit] = whiteFrac >= 0.5 ? 1 : 0;
+    }
+    return { code: out.join(""), fracs };
+  };
+
+  // Visual aid for the debug panel: draws both corners' exactCornerCells boxes
+  // (red outlines) on top of the actual ECC-aligned canvas fed to
+  // binarizeAndExtract, so a geometry/orientation mismatch is visible directly
+  // rather than only inferred from bit mismatches.
+  const drawCornerDebugOverlay = (aligned: HTMLCanvasElement, cfg: SizeConfig): string => {
+    const dbg = document.createElement("canvas");
+    dbg.width = aligned.width; dbg.height = aligned.height;
+    const ctx = dbg.getContext("2d")!;
+    ctx.drawImage(aligned, 0, 0);
+    ctx.strokeStyle = "#ff0000"; ctx.lineWidth = 2;
+    for (const corner of ["bl", "br"] as const) {
+      for (const cell of exactCornerCells(cfg.markerSize, cfg.borderWidth, cfg.alignmentMultiple, corner)) {
+        ctx.strokeRect(cell.x, cell.y, cell.w, cell.h);
+      }
+    }
+    return dbg.toDataURL();
+  };
+
+  // ─── Detection (verbatim) ─────────────────────────────────────────────────
+
+  const drawGuideMessage = (ctx: CanvasRenderingContext2D, message: string, width: number, height: number, bg: string) => {
+    const sf = Math.min(width, height) / 1600;
+    const fs = 60*sf, pad = 80*sf, bm = 100*sf, r = 30*sf, btnH = 100*sf;
+    ctx.font = `bold ${fs}px Arial, sans-serif`;
+    const tw = ctx.measureText(message).width;
+    const btnW = Math.min(Math.max(tw+pad, 200*sf), width-40);
+    const btnX = (width-btnW)/2, btnY = height-btnH-bm;
+    ctx.save();
+    ctx.shadowColor = 'rgba(0,0,0,0.2)'; ctx.shadowBlur = 8*sf; ctx.shadowOffsetY = 2*sf;
+    ctx.fillStyle = bg;
+    ctx.beginPath(); ctx.roundRect(btnX, btnY, btnW, btnH, r); ctx.fill();
+    ctx.shadowColor = 'transparent';
+    ctx.fillStyle = '#000000'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+    ctx.fillText(message, btnX+btnW/2, btnY+btnH/2);
+    ctx.restore();
+  };
+
+  const detectMarker = (cv: any, imageData: ImageData): any => {
+    let src: any, small: any, gray: any, edges: any, contours: any, hierarchy: any;
+    const matsToDelete: any[] = [];
+    try {
+      src = cv.matFromImageData(imageData);
+      gray = new cv.Mat();
+      cv.cvtColor(src, gray, cv.COLOR_RGBA2GRAY);
+      edges = new cv.Mat();
+      cv.Canny(gray, edges, 50, 150);
+      contours = new cv.MatVector(); hierarchy = new cv.Mat();
+      cv.findContours(edges, contours, hierarchy, cv.RETR_LIST, cv.CHAIN_APPROX_SIMPLE);
+
+      // Must match the SAME scale used to build the detection canvas in loop()
+      // below (aspect-ratio-preserving) — a naive Math.min(w,h)/600 here
+      // assumes a square capture, but real cameras are almost never square
+      // (typically 4:3 or 16:9 even when "ideal" 3000x3000 is requested), which
+      // silently distorted the reconstructed size and caused persistent false
+      // "Move back"/"Move closer" prompts. Matches the QR page's detScale
+      // pattern (src/app/[slug]/page.tsx) instead of the old CM-page approach.
+      const detScale = Math.min(DETECTION_MAX / videoRef.current!.videoWidth, DETECTION_MAX / videoRef.current!.videoHeight);
+      const scaleToFull = 1 / detScale;
+      // Guide window (see GUIDE_WINDOW_HALF_PX), converted into this same
+      // detection-canvas coordinate space so it can be checked cheaply per quad.
+      const guideHalfDet = GUIDE_WINDOW_HALF_PX * detScale;
+      const guideCXDet = imageData.width / 2, guideCYDet = imageData.height / 2;
+
+      const quads: any[] = [];
+      for (let i = 0; i < contours.size(); i++) {
+        const cnt = contours.get(i);
+        const area = cv.contourArea(cnt);
+        if (area < 100) continue;
+        const peri = cv.arcLength(cnt, true);
+        const approx = new cv.Mat();
+        cv.approxPolyDP(cnt, approx, 0.02*peri, true);
+        matsToDelete.push(approx);
+        if (approx.rows !== 4) continue;
+        const pts = Array.from({length:4}, (_,j) => ({
+          x: approx.data32S[j*2],
+          y: approx.data32S[j*2+1],
+        }));
+        const xs = pts.map((p:any)=>p.x), ys = pts.map((p:any)=>p.y);
+        const minX = Math.min(...xs), maxX = Math.max(...xs);
+        const minY = Math.min(...ys), maxY = Math.max(...ys);
+        // Blind outside the guide window — reject anything (a monitor bezel,
+        // a doorframe, ...) whose bounding box doesn't fit within it.
+        if (minX < guideCXDet - guideHalfDet || maxX > guideCXDet + guideHalfDet ||
+            minY < guideCYDet - guideHalfDet || maxY > guideCYDet + guideHalfDet) continue;
+        const w = maxX - minX, h = maxY - minY;
+        if (w/h < 0.6 || w/h > 1.7) continue;
+        const center = { x: pts.reduce((s:number,p:any)=>s+p.x,0)/4, y: pts.reduce((s:number,p:any)=>s+p.y,0)/4 };
+        quads.push({ pts, area, center });
+      }
+      quads.sort((a,b) => b.area-a.area);
+
+      for (let i = 0; i < Math.min(quads.length, 15); i++) {
+        const outer = quads[i];
+        const outerSide = Math.sqrt(outer.area);
+        const minPxScaled = minPxRef.current / scaleToFull;
+        const maxPxScaled = maxPxRef.current / scaleToFull;
+        if (outerSide < minPxScaled || outerSide > maxPxScaled * 3) continue;
+        const expInner = outerSide * (14/98);
+        for (let j = i+1; j < quads.length; j++) {
+          const inner = quads[j];
+          const innerSide = Math.sqrt(inner.area);
+          if (innerSide < expInner*0.5 || innerSide > expInner*1.5) continue;
+          const outerMinX = Math.min(...outer.pts.map((p:any)=>p.x));
+          const outerMaxX = Math.max(...outer.pts.map((p:any)=>p.x));
+          const outerMinY = Math.min(...outer.pts.map((p:any)=>p.y));
+          const outerMaxY = Math.max(...outer.pts.map((p:any)=>p.y));
+          if (inner.center.x<outerMinX||inner.center.x>outerMaxX||inner.center.y<outerMinY||inner.center.y>outerMaxY) continue;
+          const iCX = Math.round(inner.center.x), iCY = Math.round(inner.center.y);
+          if (iCX>0&&iCX<gray.cols&&iCY>0&&iCY<gray.rows) { if (gray.ucharAt(iCY, iCX) > 120) continue; }
+          const relX = (inner.center.x-outerMinX)/(outerMaxX-outerMinX);
+          const relY = (inner.center.y-outerMinY)/(outerMaxY-outerMinY);
+          let orientation = 0;
+          if (relX>0.5&&relY<0.5) orientation=1;
+          else if (relX>0.5&&relY>0.5) orientation=2;
+          else if (relX<0.5&&relY>0.5) orientation=3;
+          const sorted = [...outer.pts].sort((a:any,b:any)=>a.y-b.y);
+          const top = sorted.slice(0,2).sort((a:any,b:any)=>a.x-b.x);
+          const bottom = sorted.slice(2).sort((a:any,b:any)=>a.x-b.x);
+          const ordered = [top[0],top[1],bottom[1],bottom[0]].map((p:any) => ({
+            x: p.x * scaleToFull,
+            y: p.y * scaleToFull,
+          }));
+          const qrW = Math.hypot(ordered[1].x-ordered[0].x, ordered[1].y-ordered[0].y);
+          const qrH = Math.hypot(ordered[3].x-ordered[0].x, ordered[3].y-ordered[0].y);
+          return { corners: ordered, size: (qrW+qrH)/2, orientation };
+        }
+      }
+      return null;
+    } finally {
+      matsToDelete.forEach(m => { try { m.delete(); } catch(_){} });
+      [src,small,gray,edges,contours,hierarchy].forEach(m => { try { m?.delete(); } catch(_){} });
+    }
+  };
+
+  // ─── rAF loop ─────────────────────────────────────────────────────────────
+  // Same structure as the proven CM page's loop — detect → gate on size →
+  // require 2 consecutive in-range frames → crop → push to capturedFramesRef —
+  // EXCEPT the detection canvas is now aspect-ratio-preserving (matching the
+  // QR page's detScale pattern), not a fixed 600x600 square: forcing a real
+  // (near-never-square) camera stream into a square canvas silently distorts
+  // one axis, which was causing persistent false "Move back" prompts even with
+  // the marker correctly framed.
+  // No letter-reading here at all: capture is now a single, letter-agnostic
+  // batch step, and everything derived from the letter happens afterward in
+  // processAllFrames on these SAME 20 raw captures.
+
+  const loop = () => {
+    if (!isRunning.current) return;
+    const video = videoRef.current, canvas = canvasRef.current;
+    const ctx = canvas?.getContext('2d');
+    const overlayCtx = overlayRef.current?.getContext('2d');
+    if (!video||!canvas||!ctx||video.readyState<2) {
+      animationFrameId.current = requestAnimationFrame(loop); return;
+    }
+    ctx.drawImage(video, 0, 0);
+    if (!window.cv || !cvReady.current) {
+      animationFrameId.current = requestAnimationFrame(loop); return;
+    }
+
+    const dc = detectionCanvasRef.current, dctx = detectionCtxRef.current;
+    if (!dc || !dctx) { animationFrameId.current = requestAnimationFrame(loop); return; }
+    const detScale = Math.min(DETECTION_MAX / video.videoWidth, DETECTION_MAX / video.videoHeight);
+    const detW = Math.round(video.videoWidth * detScale), detH = Math.round(video.videoHeight * detScale);
+    if (dc.width !== detW || dc.height !== detH) { dc.width = detW; dc.height = detH; }
+    dctx.drawImage(video, 0, 0, detW, detH);
+    const imageData = dctx.getImageData(0, 0, detW, detH);
+
+    try {
+      const detection = detectMarker(window.cv, imageData);
+      if (overlayCtx) {
+        overlayCtx.clearRect(0, 0, overlayRef.current!.width, overlayRef.current!.height);
+        if (detection) {
+          if (detection.size < minPxRef.current)
+            drawGuideMessage(overlayCtx, 'Move closer', video.videoWidth, video.videoHeight, '#FF9500');
+          else if (detection.size > maxPxRef.current)
+            drawGuideMessage(overlayCtx, 'Move back', video.videoWidth, video.videoHeight, '#9747FF');
+        }
+      }
+      if (detection && detection.size >= minPxRef.current && detection.size <= maxPxRef.current) {
+        consecutiveRef.current++;
+        if (consecutiveRef.current >= 2) {
+          consecutiveRef.current = 0;
+
+          const pad = 40;
+          const xs = detection.corners.map((p:any)=>p.x), ys = detection.corners.map((p:any)=>p.y);
+          const cropX = Math.max(0, Math.min(...xs) - pad);
+          const cropY = Math.max(0, Math.min(...ys) - pad);
+          const cropW = Math.min(canvas.width,  Math.max(...xs) + pad) - cropX;
+          const cropH = Math.min(canvas.height, Math.max(...ys) + pad) - cropY;
+
+          const snap = document.createElement('canvas');
+          snap.width = cropW; snap.height = cropH;
+          snap.getContext('2d')!.drawImage(canvas, cropX, cropY, cropW, cropH, 0, 0, cropW, cropH);
+
+          const adjCorners = detection.corners.map((p:any) => ({ x: p.x - cropX, y: p.y - cropY }));
+
+          capturedFramesRef.current.push({
+            canvas: snap,
+            corners: adjCorners,
+            cropRect: { x: 0, y: 0, w: cropW, h: cropH },
+            orientation: detection.orientation,
+          });
+
+          const n = capturedFramesRef.current.length;
+          setCaptureCount(n);
+          if (n >= GRID_FRAMES) { isRunning.current = false; setStatus('processing'); return; }
+        }
+      } else {
+        consecutiveRef.current = 0;
+      }
+    } catch(e) { console.error('Loop error:', e); }
+    animationFrameId.current = requestAnimationFrame(loop);
+  };
+
+  // ─── Processing (two batch stages over the SAME 20 raw captures) ─────────
+  // Stage 1 — resolve the marker-size letter: warp every captured frame to the
+  // fixed LETTER_OUT size and sample BOTH corner copies → up to 40 reads.
+  // Discard any that fail the parity check outright, then take a per-bit
+  // majority vote across the survivors for one consensus code. A 40-sample
+  // majority is far more robust than trusting whichever single frame happened
+  // to read first.
+  //
+  // Stage 2 — now that the real alignmentSize/letter is known, re-warp the
+  // SAME frames at that size, ECC align (against a reference that now also
+  // renders the corner data-blocks — see buildReferenceForConfig), binarise,
+  // extract, aggregate. Fingerprint id is deferred, so this displays the
+  // extracted grid instead of calling /fingerprints/cm-authentication/ — that
+  // call is the natural next step exactly where setGridInfo/setStatus('done')
+  // are below.
+
+  const processAllFrames = async () => {
+    const frames = capturedFramesRef.current;
+    log(`processAllFrames: ${frames.length} raw frames captured`);
+    if (frames.length === 0) { setErrorKind('generic'); setErrorMsg('No frames captured — please rescan.'); setStatus('error'); return; }
+
+    // ── Stage 1: resolve the letter ──
+    setProcessingStage('resolving');
+    log('stage 1: resolving marker-size letter…');
+    const allCopies: string[] = [];
+    for (let i = 0; i < frames.length; i++) {
+      const f = frames[i];
+      const letterWarped = applyPerspective(f.canvas, f.corners, f.cropRect, LETTER_OUT);
+      if (letterWarped) {
+        const letterOriented = correctOrientation(letterWarped, f.orientation, LETTER_OUT);
+        const gray = eccCanvasToGray(letterOriented, LETTER_OUT, LETTER_OUT);
+        const read = sampleTwoCopies(gray, LETTER_OUT, LETTER_OUT, undefined, DEFAULT_GEOM);
+        allCopies.push(read.binaryA, read.binaryB);
+      }
+      if (i % 4 === 3) await new Promise(r => setTimeout(r, 0));
+    }
+
+    const validParity = allCopies.filter(passesParityGate);
+    log(`stage 1: ${validParity.length}/${allCopies.length} copies passed parity`);
+    if (validParity.length === 0) {
+      setLetterDiag({ total: allCopies.length, passedParity: 0, consensus: null });
+      setErrorKind('invalid');
+      setErrorMsg(`No corner-code copy passed the parity check across ${allCopies.length} reads — please rescan.`);
+      setStatus('error');
+      return;
+    }
+    const consensus = majorityVoteBinary(validParity);
+    const info = lookupCode(consensus);
+    setLetterDiag({ total: allCopies.length, passedParity: validParity.length, consensus });
+    if (!info) {
+      log(`stage 1: consensus "${consensus}" is not a registered letter — REJECTED`);
+      setErrorKind('invalid');
+      setErrorMsg(`Consensus code "${consensus}" (from ${validParity.length}/${allCopies.length} valid copies) isn't a registered letter — please rescan.`);
+      setStatus('error');
+      return;
+    }
+    log(`stage 1: resolved letter "${info.letter}" (consensus ${consensus})`);
+
+    const cfg = info.sizeConfig as SizeConfig;
+    cfgRef.current = cfg;
+    buildReferenceForConfig(cfg, info.letter);
+    setLetter(info.letter);
+    setSetting(info.setting);
+
+    // ── Stage 2: ECC align + binarise + extract, reusing the same captures ──
+    setProcessingStage('extracting');
+    log(`stage 2: extracting ${cfg.markerSize - 2*cfg.borderWidth}×${cfg.markerSize - 2*cfg.borderWidth} grid from ${frames.length} frames…`);
+    const allBinaryArrays: number[][] = [];
+    const side = cfg.markerSize - 2 * cfg.borderWidth;
+    let cornerAgreeCount = 0;
+    const cornerExamples: string[] = [];
+    // Per-bit-position stats (not just whole-code match) — pinpoints exactly
+    // which of the 12 cells (6 bits × 2 corners) is unstable across frames,
+    // rather than only knowing the two 6-bit codes disagreed overall.
+    const bitFracSum = { bl: new Array(6).fill(0), br: new Array(6).fill(0) };
+    let bitFracCount = 0;
+    for (let i = 0; i < frames.length; i++) {
+      const f = frames[i];
+      const captureDebug = showDebug && i === 0;
+      const capturedUrl = captureDebug ? f.canvas.toDataURL() : null;
+
+      const corrected = applyPerspective(f.canvas, f.corners, f.cropRect, cfg.alignmentSize);
+      try { f.canvas.width = 0; f.canvas.height = 0; } catch(_) {}
+      if (!corrected) continue;
+
+      const perspectiveUrl = captureDebug ? corrected.toDataURL() : null;
+      const oriented = correctOrientation(corrected, f.orientation, cfg.alignmentSize);
+      const orientedUrl = captureDebug ? oriented.toDataURL() : null;
+      const aligned = eccAlign(oriented);
+      const eccAlignedUrl = captureDebug ? aligned.toDataURL() : null;
+
+      if (captureDebug && capturedUrl && perspectiveUrl && orientedUrl && eccAlignedUrl)
+        setDebugPipeline({ capturedUrl, perspectiveUrl, orientedUrl, eccAlignedUrl });
+      if (captureDebug) setCornerDebugUrl(drawCornerDebugOverlay(aligned, cfg));
+
+      const bits = binarizeAndExtract(aligned);
+      if (bits) {
+        allBinaryArrays.push(bits);
+        // Cross-check: does OUR OWN exact-formula decode of this exact uploaded
+        // grid see the two corners agreeing? (chasing backend's corner_mismatch)
+        const left = decodeCornerFromGrid(bits, side, cfg, "bl");
+        const right = decodeCornerFromGrid(bits, side, cfg, "br");
+        const leftOk = hasEvenParity(left.code), rightOk = hasEvenParity(right.code);
+        const agree = left.code === right.code;
+        if (agree) cornerAgreeCount++;
+        for (let b = 0; b < 6; b++) { bitFracSum.bl[b] += left.fracs[b]; bitFracSum.br[b] += right.fracs[b]; }
+        bitFracCount++;
+        if (cornerExamples.length < 5)
+          cornerExamples.push(`frame ${i}: bl=${left.code}(parity ${leftOk ? "ok" : "FAIL"}) br=${right.code}(parity ${rightOk ? "ok" : "FAIL"}) ${agree ? "AGREE" : "MISMATCH"}`);
+      }
+
+      if (i % 2 === 1) await new Promise(r => setTimeout(r, 0));
+    }
+
+    if (allBinaryArrays.length === 0) {
+      setErrorKind('generic');
+      setErrorMsg('Processing failed — no frames could be analyzed');
+      setStatus('error');
+      return;
+    }
+
+    // Average white-fraction per bit per corner across all frames — reveals
+    // whether a mismatching bit is a clean flip (near 0 or 1, just the wrong
+    // way) or genuinely marginal/borderline (~0.5, print/threshold issue at
+    // that one physical cell) rather than random noise scattered everywhere.
+    const expected = info.binary.split("").map(Number);
+    const bitStats: string[] = [];
+    for (let b = 0; b < 6; b++) {
+      const blAvg = bitFracCount ? bitFracSum.bl[b] / bitFracCount : 0;
+      const brAvg = bitFracCount ? bitFracSum.br[b] / bitFracCount : 0;
+      bitStats.push(`bit${b} (expect ${expected[b]}): bl white-frac=${blAvg.toFixed(2)} · br white-frac=${brAvg.toFixed(2)}`);
+    }
+
+    setCornerCheck({ frames: allBinaryArrays.length, bothAgree: cornerAgreeCount, examples: cornerExamples, bitStats });
+    log(`stage 2: corner cross-check — ${cornerAgreeCount}/${allBinaryArrays.length} frames' bl/br decode AGREE (exact formula, on the actual uploaded grid)`);
+    for (const ex of cornerExamples) log(`  ${ex}`);
+    for (const bs of bitStats) log(`  ${bs}`);
+
+    const n = side * side;
+    const sum = new Float32Array(n);
+    for (const frame of allBinaryArrays) for (let i = 0; i < n; i++) sum[i] += frame[i];
+    const majority = new Uint8Array(n);
+    let agreeSum = 0;
+    for (let i = 0; i < n; i++) {
+      const frac = sum[i] / allBinaryArrays.length;
+      majority[i] = frac >= 0.5 ? 1 : 0;
+      agreeSum += Math.max(frac, 1 - frac);
+    }
+    const agreement = agreeSum / n;
+
+    const gp = gridPreviewRef.current;
+    if (gp) {
+      gp.width = side; gp.height = side;
+      const gctx = gp.getContext('2d')!;
+      const img = gctx.createImageData(side, side);
+      for (let i = 0; i < n; i++) { const v = majority[i] ? 0 : 255; const p = i*4; img.data[p]=img.data[p+1]=img.data[p+2]=v; img.data[p+3]=255; }
+      gctx.putImageData(img, 0, 0);
+    }
+
+    setGridInfo({ side, frames: allBinaryArrays.length, agreement });
+    log(`stage 2: extracted ${allBinaryArrays.length} usable frames, ${(agreement*100).toFixed(1)}% cell agreement`);
+
+    // ── Stage 3: authenticate with the real TS backend ──
+    // Per TS_FRONTEND_API.md — send raw frames only, NEVER fingerprint_id or
+    // setting_letter (self-decoding; the server doesn't trust either from the
+    // client). Minimum 6 frames; we captured GRID_FRAMES(20) raw but some may
+    // have failed to process, so re-check the floor here.
+    if (allBinaryArrays.length < 6) {
+      log(`stage 3: only ${allBinaryArrays.length} usable frames, need >=6 — aborting`);
+      setErrorKind('generic');
+      setErrorMsg(`Only ${allBinaryArrays.length} frame(s) processed successfully — need at least 6 to authenticate. Please rescan.`);
+      setStatus('error');
+      return;
+    }
+    if (!locationRef.current) {
+      log('stage 3: no location available — aborting');
+      setErrorKind('generic');
+      setErrorMsg('Location is required to authenticate — please enable location access and rescan.');
+      setStatus('error');
+      return;
+    }
+
+    setProcessingStage('authenticating');
+    log(`stage 3: POSTing to ${TS_BASE_URL}/fingerprints/ts-authentication/ — ${allBinaryArrays.length} frames × ${n} bits`);
+    // Shows the "Slow internet connection" sub-banner if this stage runs long.
+    setSlowNetwork(false);
+    slowNetworkTimerRef.current = setTimeout(() => setSlowNetwork(true), 4000);
+    try {
+      const deviceName = typeof navigator !== 'undefined' ? navigator.userAgent.slice(0, 200) : undefined;
+      const requestBody = buildTSRequestBody(allBinaryArrays, locationRef.current, {
+        deviceName,
+        frameMetadata: computeTSFrameMetadata(allBinaryArrays),
+      });
+      setLastRequestJson(JSON.stringify(requestBody, null, 2));
+      const response = await sendTSRequestBody(requestBody);
+      log(`stage 3: response OK — final_auth_result=${response.final_auth_result}, decode_status=${response.decode_status}, fingerprint_id=${response.fingerprint_id ?? 'null'}, setting_letter=${response.setting_letter ?? 'null'}`);
+      setAuthResponse(response);
+      setStatus('done');
+    } catch (e) {
+      // "Load failed" (Safari) / "Failed to fetch" (Chrome) is the browser's
+      // generic TypeError for a request that never got a response at all —
+      // CORS rejection, DNS failure, offline, mixed-content block, or the
+      // server being unreachable. It is NOT an HTTP error status (those throw
+      // a different, more specific message from sendTSBatch's !resp.ok branch).
+      const isNetworkLevelFailure = e instanceof TypeError;
+      const msg = e instanceof Error ? `${e.name}: ${e.message}` : String(e);
+      log(`stage 3: FAILED — ${msg}${isNetworkLevelFailure ? ' (network-level failure — request never completed; check CORS/DNS/reachability of ' + TS_BASE_URL + ', not an HTTP error status)' : ''}`);
+      console.error('[TS auth]', e);
+      setErrorKind(isNetworkLevelFailure ? 'network' : 'generic');
+      setErrorMsg(e instanceof Error ? e.message : 'Network error — check your connection and try again');
+      setStatus('error');
+    } finally {
+      if (slowNetworkTimerRef.current) { clearTimeout(slowNetworkTimerRef.current); slowNetworkTimerRef.current = null; }
+      setSlowNetwork(false);
+    }
+  };
+
+  useEffect(() => { if (status === 'processing') processAllFrames(); }, [status]);
+
+  const reset = () => {
+    capturedFramesRef.current.forEach(f => { try { f.canvas.width=0; f.canvas.height=0; } catch(_){} });
+    capturedFramesRef.current = [];
+    cfgRef.current = null;
+    referenceCanvasRef.current = null;
+    refGrayNormRef.current = null;
+    setCaptureCount(0);
+    setLetter(null); setSetting(null); setGridInfo(null);
+    setLetterDiag(null);
+    setAuthResponse(null);
+    setProcessingStage('resolving');
+    setErrorMsg(null);
+    setDebugPipeline(null);
+    setReferenceUrl(null);
+    setCornerCheck(null);
+    setCornerDebugUrl(null);
+    setLastRequestJson(null);
+    setErrorKind('generic');
+    setProductExpanded(false);
+    if (slowNetworkTimerRef.current) { clearTimeout(slowNetworkTimerRef.current); slowNetworkTimerRef.current = null; }
+    setSlowNetwork(false);
+    setStatus('capturing');
+    isRunning.current = true;
+    loop();
+  };
+
+  // ─── Render ──────────────────────────────────────────────────────────────
+
+  const guideDimen  = videoDimensions ? Math.min(videoDimensions.width, videoDimensions.height) : 3000;
+  const guideSizePx = (idealPxOverride / guideDimen) * 384;
+
+  return (
+    <div className="relative w-full min-h-screen overflow-hidden bg-white" onClick={handleDoubleTap}>
+      {/* Landing page — Alkay Pharma branding is dummy/placeholder; the real
+          per-company backend integration is out of scope here (UI only). */}
+      {!showScanner && (
+        <div className="h-screen bg-white flex flex-col text-black overflow-hidden">
+          <div className="flex items-center justify-center gap-2 px-4 py-3 border-b border-gray-100">
+            <span className="w-6 h-6 rounded-full bg-gradient-to-br from-pink-500 to-red-500 inline-block shrink-0" />
+            <span className="font-bold text-black">Alkay Pharma</span>
+          </div>
+
+          <div className="flex items-center gap-3 px-4 py-6">
+            <div className="shrink-0 w-14 h-14 rounded-xl bg-gray-100 flex items-center justify-center">
+              {/* eslint-disable-next-line @next/next/no-img-element */}
+              <img src="/Landing-Page-Mock-Fingerprint.png" alt="Dense Code" className="w-9 h-9 object-contain" />
+            </div>
+            <div>
+              <h2 className="text-lg font-bold text-black">Verify authenticity</h2>
+              <p className="text-sm text-black leading-snug">
+                Scan the Dense Code and verify product authenticity in seconds
+              </p>
+            </div>
+          </div>
+
+          <div className="flex justify-center px-4">
+            <button
+              onClick={handleScanClick}
+              className="py-3 px-8 bg-black text-white text-sm font-medium rounded-full flex items-center justify-center gap-2 min-w-[200px]"
+            >
+              {/* eslint-disable-next-line @next/next/no-img-element */}
+              <img src="/camera.png" alt="" width={18} height={18} />
+              Scan Witomark
+            </button>
+          </div>
+
+          <div className="fixed bottom-0 left-0 right-0 bg-[#02BC5F] py-3 text-center z-10">
+            <p className="text-white text-xs font-medium">Authentication powered by Witomark</p>
+          </div>
+        </div>
+      )}
+
+      {/* Scanner — shown after the user taps Scan */}
+      {showScanner && (
+      <div className="min-h-screen bg-gray-50">
+        <div className="max-w-md mx-auto p-4">
+          <div className="text-center mb-6">
+            <div className="flex items-center justify-center gap-2 mb-2">
+              <span className="w-5 h-5 rounded-full bg-gradient-to-br from-pink-500 to-red-500 inline-block shrink-0" />
+              <span className="font-bold text-black text-sm">Alkay Pharma</span>
+            </div>
+            <p className="text-[1rem] text-gray-600 mt-1">
+              {letter ? `Letter ${letter} · setting ${setting}` : 'Fit the Dense Code in the green square frame and keep it in focus'}
+            </p>
+          </div>
+
+          <div className="relative w-fit mx-auto z-50 rounded-2xl overflow-hidden bg-black shadow-lg">
+            <video ref={videoRef} className="w-96 h-96 object-cover" autoPlay playsInline muted />
+            <canvas ref={overlayRef} className="absolute top-0 left-0 w-full h-full pointer-events-none z-20" />
+            <canvas ref={canvasRef} className="hidden" />
+            {status !== 'done' && status !== 'error' && (
+              <div className="absolute top-1/2 left-1/2 pointer-events-none z-10"
+                style={{ width:`${guideSizePx}px`, height:`${guideSizePx}px`, transform:'translate(-50%,-50%)' }}>
+                {/* Green corner-bracket reticle */}
+                <div className="absolute top-0 left-0 w-6 h-6 border-t-4 border-l-4 border-[#1CE882] rounded-tl-md" />
+                <div className="absolute top-0 right-0 w-6 h-6 border-t-4 border-r-4 border-[#1CE882] rounded-tr-md" />
+                <div className="absolute bottom-0 left-0 w-6 h-6 border-b-4 border-l-4 border-[#1CE882] rounded-bl-md" />
+                <div className="absolute bottom-0 right-0 w-6 h-6 border-b-4 border-r-4 border-[#1CE882] rounded-br-md" />
+              </div>
+            )}
+          </div>
+
+          {zoomRange.max > zoomRange.min && (
+            <div className="mt-3 px-1">
+              <div className="flex items-center gap-3">
+                <span className="text-xs text-gray-500 w-10">Zoom</span>
+                <input type="range" min={zoomRange.min} max={zoomRange.max} step={0.1} value={zoomLevel}
+                  onChange={e => handleZoomChange(Number(e.target.value))} className="flex-1 accent-blue-600" />
+                <span className="text-xs font-mono text-gray-700 w-10 text-right">{zoomLevel.toFixed(1)}×</span>
+              </div>
+            </div>
+          )}
+
+          {status === 'capturing' && captureCount > 0 && (
+            <div className="bg-white mt-5 border border-gray-300 rounded-2xl p-4">
+              <div className="flex items-center justify-between mb-2">
+                <span className="text-sm font-semibold text-black">Capturing frames</span>
+                <span className="text-sm font-bold text-black">{captureCount}/{GRID_FRAMES}</span>
+              </div>
+              <div className="w-full h-2 rounded-full bg-gray-200 overflow-hidden">
+                <div className="h-full rounded-full transition-all duration-200"
+                  style={{ width:`${Math.round((captureCount/GRID_FRAMES)*100)}%`, backgroundColor:'#1CE882' }} />
+              </div>
+            </div>
+          )}
+
+          {status === 'processing' && (
+            <div className="bg-white mt-5 border border-gray-300 rounded-2xl p-6 flex flex-col items-center text-center gap-3">
+              <Loader className="w-8 h-8 animate-spin text-gray-400" />
+              <h4 className="text-black font-bold text-[1.1rem] leading-tight">
+                Verifying<br />Dense Code…
+              </h4>
+              {slowNetwork && (
+                <div className="bg-red-50 text-red-600 text-xs font-medium px-3 py-1.5 rounded-full">
+                  Slow internet connection
+                </div>
+              )}
+            </div>
+          )}
+
+          {status === 'done' && authResponse && (
+            <div className="bg-white mt-5 border border-gray-300 rounded-2xl p-4 flex flex-col">
+              {(() => {
+                const r = authResponse.final_auth_result;
+                const isTest = r === 'genuine_test' || r === 'counterfeit_test';
+                let icon = '/Result Error.png', heading = 'Something went wrong', subtext = 'Please scan again';
+                if (r === 'genuine' || r === 'genuine_test') { icon = '/Result Genuine.png'; heading = 'Genuine Product'; subtext = 'Product verification successful'; }
+                else if (r === 'counterfeit' || r === 'counterfeit_test') { icon = '/Result Counterfeit.png'; heading = 'Tampering detected'; subtext = 'This product might not be genuine'; }
+                else if (r === 'recorded') { icon = '/Result Recorded.png'; heading = 'Values Recorded'; subtext = 'Calibration values recorded'; }
+                else if (r === 'not_registered') { icon = '/Result Error.png'; heading = 'Invalid Dense Code'; subtext = 'Please scan a valid Dense Code'; }
+                else if (r === 'blurred') { icon = '/Result Blur.png'; heading = 'Blurry Scan Detected'; subtext = 'Hold still and scan again'; }
+                return (
+                  <div className="flex items-center gap-4">
+                    {/* eslint-disable-next-line @next/next/no-img-element */}
+                    <img src={icon} alt={heading} className="w-12 h-12 shrink-0" />
+                    <div>
+                      <div className="flex items-center gap-2 mb-0.5">
+                        <h4 className="text-black font-bold text-[1.2rem]">{heading}</h4>
+                        {isTest && <span className="text-[0.6rem] font-bold uppercase tracking-wide bg-orange-100 text-orange-600 px-1.5 py-0.5 rounded-full">Demo</span>}
+                      </div>
+                      <p className="text-black text-sm">{subtext}</p>
+                    </div>
+                  </div>
+                );
+              })()}
+
+              {/* Dummy product card — real per-company product data is out of
+                  scope here (UI only); a genuine result always shows this
+                  placeholder unless the backend actually returned one. */}
+              {(authResponse.final_auth_result === 'genuine' || authResponse.final_auth_result === 'genuine_test') && (
+                <div className="mt-3 pt-3 border-t border-gray-100">
+                  <div className="w-full rounded-lg overflow-hidden mb-2" style={{ aspectRatio: '4/3' }}>
+                    {/* eslint-disable-next-line @next/next/no-img-element */}
+                    <img
+                      src={authResponse.product_images?.[0] ?? '/medicine.jpg'}
+                      alt={authResponse.product_name ?? 'Prozoline D3'}
+                      className="w-full h-full object-cover"
+                    />
+                  </div>
+                  <h5 className="font-bold text-black text-sm mb-1">{authResponse.product_name ?? 'Prozoline D3'}</h5>
+                  <p className="text-xs text-gray-600 leading-snug">
+                    {(() => {
+                      const desc = "Indrayani rice is naturally aromatic golden-brown rice, grown in the rich soils of Andhra Pradesh, without chemicals or shortcuts. It's got that just-milled freshness in every grain.";
+                      const limit = 120;
+                      const isLong = desc.length > limit;
+                      const shown = productExpanded || !isLong ? desc : desc.slice(0, limit);
+                      return (
+                        <>
+                          {shown}
+                          {isLong && (
+                            <>
+                              {productExpanded ? ' ' : '... '}
+                              <button onClick={() => setProductExpanded(v => !v)} className="text-[#02BC5F] font-semibold">
+                                {productExpanded ? 'READ LESS' : 'READ MORE'}
+                              </button>
+                            </>
+                          )}
+                        </>
+                      );
+                    })()}
+                  </p>
+                </div>
+              )}
+
+              <p className="mt-3 pt-3 border-t border-gray-100 text-xs text-gray-500">
+                Ref ID: <span className="font-mono">{authResponse.reference_id}</span>
+              </p>
+            </div>
+          )}
+
+          {status === 'error' && (
+            <div className="bg-white mt-5 border border-gray-300 rounded-2xl p-4">
+              {(() => {
+                let heading = 'Something went wrong', subtext = 'Please scan again';
+                if (errorKind === 'invalid') { heading = 'Invalid Dense Code'; subtext = 'Please scan a valid Dense Code'; }
+                else if (errorKind === 'network') { heading = 'Unstable Internet'; subtext = 'Please scan with better connection'; }
+                return (
+                  <div className="flex items-center gap-4">
+                    {/* eslint-disable-next-line @next/next/no-img-element */}
+                    <img src="/Result Error.png" alt={heading} className="w-12 h-12 shrink-0" />
+                    <div>
+                      <h4 className="text-black font-bold text-[1.2rem]">{heading}</h4>
+                      <p className="text-black text-sm">{subtext}</p>
+                      <p className="text-gray-400 text-xs mt-1">Double-tap anywhere for detailed logs</p>
+                    </div>
+                  </div>
+                );
+              })()}
+            </div>
+          )}
+
+          {(status === 'done' || status === 'error') && (
+            <button onClick={reset}
+              className="mt-4 px-12 mx-auto py-4 flex justify-center items-center gap-2 text-[1rem] bg-[#02bc5f] text-white rounded-full hover:bg-green-600 transition-colors">
+              Scan Again
+            </button>
+          )}
+
+          {showDebug && (
+            <div className="mt-6 space-y-4 border-t-2 border-dashed border-gray-400 pt-4">
+              <p className="text-xs font-bold text-black uppercase tracking-widest text-center">
+                Debug panel · double-tap to hide
+              </p>
+
+              <div className="bg-white rounded-xl p-3 shadow-sm border border-gray-200 space-y-1">
+                <p className="text-xs font-medium text-black">Status: <span className="font-mono">{status}</span>{status === 'processing' && ` (${processingStage})`}</p>
+                <p className="text-xs font-medium text-black">Letter: <span className="font-mono">{letter ?? '(unresolved)'}</span>{setting != null && ` · setting ${setting}`}</p>
+                {letterDiag && (
+                  <p className="text-xs font-medium text-black">
+                    Corner-code copies: {letterDiag.passedParity}/{letterDiag.total} passed parity
+                    {letterDiag.consensus && <> · consensus <span className="font-mono">{letterDiag.consensus}</span></>}
+                  </p>
+                )}
+                {cfgRef.current && (
+                  <>
+                    <p className="text-xs font-medium text-black">
+                      Size: {cfgRef.current.markerSize}px, border={cfgRef.current.borderWidth}, align={cfgRef.current.alignmentSize}px (×{cfgRef.current.alignmentMultiple})
+                    </p>
+                    <p className="text-xs font-medium text-black">
+                      Grid: {cfgRef.current.markerSize - 2 * cfgRef.current.borderWidth}×{cfgRef.current.markerSize - 2 * cfgRef.current.borderWidth} = {(cfgRef.current.markerSize - 2 * cfgRef.current.borderWidth) ** 2} bits
+                    </p>
+                  </>
+                )}
+                <p className="text-xs font-medium text-black">
+                  Location: {locationRef.current ? `${locationRef.current.latitude.toFixed(4)}, ${locationRef.current.longitude.toFixed(4)}` : 'pending'}
+                </p>
+                <p className="text-xs font-medium text-black">
+                  TS API: <span className="font-mono">{TS_BASE_URL}/fingerprints/ts-authentication/</span>
+                </p>
+                {status === 'error' && errorMsg && (
+                  <p className="text-xs font-medium text-red-600">Error detail: {errorMsg}</p>
+                )}
+              </div>
+
+              {availableCameras.length > 0 && (
+                <div className="bg-white rounded-xl p-3 shadow-sm border border-gray-200">
+                  <label className="flex items-center gap-3">
+                    <span className="text-xs font-bold text-black w-14 shrink-0">Camera</span>
+                    <select
+                      value={selectedCameraId ?? ''}
+                      onChange={(e) => switchCamera(e.target.value)}
+                      className="flex-1 text-xs border border-gray-300 rounded px-2 py-1.5 text-black"
+                    >
+                      {availableCameras.map((d, i) => (
+                        <option key={d.deviceId} value={d.deviceId}>
+                          Cam {i + 1}{d.deviceId === bestCameraId ? ' (Best)' : ''}: {d.label || `camera ${i + 1}`}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                </div>
+              )}
+
+              <div className="bg-white rounded-xl p-3 shadow-sm border border-gray-200">
+                <p className="text-xs font-bold text-black mb-2">Detection range</p>
+                <div className="flex items-center gap-3">
+                  <label className="flex-1">
+                    <span className="text-[10px] text-gray-500 block mb-0.5">Min(px)</span>
+                    <input type="number" value={minPxOverride}
+                      onChange={(e) => { const v = Number(e.target.value) || 0; setMinPxOverride(v); minPxRef.current = v; }}
+                      className="w-full text-xs border border-gray-300 rounded px-2 py-1 text-black" />
+                  </label>
+                  <label className="flex-1">
+                    <span className="text-[10px] text-gray-500 block mb-0.5">Ideal(px)</span>
+                    <input type="number" value={idealPxOverride}
+                      onChange={(e) => setIdealPxOverride(Number(e.target.value) || 0)}
+                      className="w-full text-xs border border-gray-300 rounded px-2 py-1 text-black" />
+                  </label>
+                  <label className="flex-1">
+                    <span className="text-[10px] text-gray-500 block mb-0.5">Max(px)</span>
+                    <input type="number" value={maxPxOverride}
+                      onChange={(e) => { const v = Number(e.target.value) || 0; setMaxPxOverride(v); maxPxRef.current = v; }}
+                      className="w-full text-xs border border-gray-300 rounded px-2 py-1 text-black" />
+                  </label>
+                </div>
+              </div>
+
+              {authResponse && (
+                <div className="bg-white rounded-xl p-3 shadow-sm border border-gray-200 space-y-1">
+                  <p className="text-xs font-bold text-black mb-1">Last auth response</p>
+                  <p className="text-xs font-medium text-black">reference_id: <span className="font-mono">{authResponse.reference_id}</span></p>
+                  <p className="text-xs font-medium text-black">fingerprint_id (decoded by backend): <span className="font-mono">{authResponse.fingerprint_id ?? 'null'}</span></p>
+                  <p className="text-xs font-medium text-black">setting_letter (decoded by backend): <span className="font-mono">{authResponse.setting_letter ?? 'null'}</span> {letter && `(client resolved: ${letter})`}</p>
+                  {authResponse.best_ber_score != null && <p className="text-xs font-medium text-black">BER: {authResponse.best_ber_score.toFixed(2)}% (v2: {authResponse.best_ber_v2_score?.toFixed(2)}%)</p>}
+                  {authResponse.product_name && <p className="text-xs font-medium text-black">product: {authResponse.product_name}</p>}
+                </div>
+              )}
+
+              {(debugPipeline || referenceUrl) && (
+                <div className="bg-white rounded-xl p-3 shadow-sm border border-gray-200">
+                  <p className="text-xs font-bold text-black mb-2">QR extraction details (Last QR) · frame 1</p>
+                  <div className="grid grid-cols-2 gap-2">
+                    <div>
+                      <p className="text-[10px] text-gray-500 mb-1">Captured Code</p>
+                      {debugPipeline ? (
+                        /* eslint-disable-next-line @next/next/no-img-element */
+                        <img src={debugPipeline.capturedUrl} alt="Captured Code" className="w-full rounded border border-gray-100" style={{ imageRendering: 'pixelated' }} />
+                      ) : <div className="w-full aspect-square rounded bg-gray-100" />}
+                    </div>
+                    <div>
+                      <p className="text-[10px] text-gray-500 mb-1">Reference Code</p>
+                      {referenceUrl ? (
+                        /* eslint-disable-next-line @next/next/no-img-element */
+                        <img src={referenceUrl} alt="Reference Code" className="w-full rounded border border-gray-100" style={{ imageRendering: 'pixelated' }} />
+                      ) : <div className="w-full aspect-square rounded bg-gray-100" />}
+                    </div>
+                    <div>
+                      <p className="text-[10px] text-gray-500 mb-1">Aligned Code</p>
+                      {debugPipeline ? (
+                        /* eslint-disable-next-line @next/next/no-img-element */
+                        <img src={debugPipeline.eccAlignedUrl} alt="Aligned Code" className="w-full rounded border border-gray-100" style={{ imageRendering: 'pixelated' }} />
+                      ) : <div className="w-full aspect-square rounded bg-gray-100" />}
+                    </div>
+                    <div>
+                      <p className="text-[10px] text-gray-500 mb-1">Extracted</p>
+                      {debugPipeline ? (
+                        /* eslint-disable-next-line @next/next/no-img-element */
+                        <img src={debugPipeline.orientedUrl} alt="Extracted" className="w-full rounded border border-gray-100" style={{ imageRendering: 'pixelated' }} />
+                      ) : <div className="w-full aspect-square rounded bg-gray-100" />}
+                    </div>
+                    <div>
+                      <p className="text-[10px] text-gray-500 mb-1">Binarised</p>
+                      <canvas ref={gridPreviewRef} className="w-full rounded border border-gray-100" style={{ imageRendering: 'pixelated' }} />
+                    </div>
+                  </div>
+                  {gridInfo && (
+                    <p className="text-[11px] text-gray-400 mt-2">
+                      Grid: {gridInfo.side}×{gridInfo.side}, {gridInfo.frames} frames sent, {(gridInfo.agreement * 100).toFixed(1)}% cell agreement across frames.
+                    </p>
+                  )}
+                </div>
+              )}
+              {!debugPipeline && !referenceUrl && (status === 'done' || status === 'error') && (
+                <p className="text-xs text-gray-400 text-center">Enable debug before scanning to capture pipeline images</p>
+              )}
+
+              {cornerDebugUrl && (
+                <div className="bg-white rounded-xl p-3 shadow-sm border border-gray-200">
+                  <p className="text-xs font-bold text-black mb-2">Corner-code sample boxes (red) · frame 1, ECC-aligned</p>
+                  {/* eslint-disable-next-line @next/next/no-img-element */}
+                  <img src={cornerDebugUrl} alt="Corner boxes" className="w-full rounded border border-gray-100" style={{ imageRendering: 'pixelated' }} />
+                </div>
+              )}
+
+              {cornerCheck && (
+                <div className="bg-white rounded-xl p-3 shadow-sm border border-gray-200">
+                  <p className="text-xs font-bold text-black mb-1">Corner cross-check (exact formula, actual uploaded grids)</p>
+                  <p className="text-xs font-medium text-black mb-2">
+                    {cornerCheck.bothAgree}/{cornerCheck.frames} frames: bl/br decode AGREE
+                  </p>
+                  <div className="space-y-0.5">
+                    {cornerCheck.examples.map((ex, idx) => (
+                      <p key={idx} className="text-[10px] font-mono text-gray-600">{ex}</p>
+                    ))}
+                  </div>
+                  <p className="text-xs font-bold text-black mt-3 mb-1">Per-bit white-fraction (avg across all frames)</p>
+                  <div className="space-y-0.5">
+                    {cornerCheck.bitStats.map((bs, idx) => (
+                      <p key={idx} className="text-[10px] font-mono text-gray-600">{bs}</p>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {lastRequestJson && (
+                <div className="bg-gray-900 rounded-xl p-3 shadow-sm border border-gray-200">
+                  <div className="flex items-center justify-between mb-2">
+                    <p className="text-xs font-bold text-yellow-400">Last request body (POSTed to ts-authentication)</p>
+                    <button
+                      onClick={() => { navigator.clipboard?.writeText(lastRequestJson); log('copied last request body to clipboard'); }}
+                      className="text-[10px] font-bold text-black bg-yellow-400 px-2 py-1 rounded"
+                    >
+                      Copy
+                    </button>
+                  </div>
+                  <textarea
+                    readOnly
+                    value={lastRequestJson}
+                    className="w-full h-40 bg-gray-800 text-green-400 p-2 rounded font-mono text-[9px] resize-none"
+                  />
+                </div>
+              )}
+
+              <div className="bg-gray-900 rounded-xl p-3 shadow-sm border border-gray-200">
+                <p className="text-xs font-bold text-yellow-400 mb-2">Logs</p>
+                <textarea
+                  readOnly
+                  value={logs.join('\n')}
+                  className="w-full h-52 bg-gray-800 text-green-400 p-2 rounded font-mono text-[9px] resize-none"
+                />
+              </div>
+            </div>
+          )}
+        </div>
+      </div>
+      )}
+    </div>
+  );
+};
+
+export default TSScanPage;
