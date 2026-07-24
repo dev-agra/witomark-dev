@@ -28,6 +28,7 @@
 
 
 import React, { useRef, useState, useEffect, useCallback } from "react";
+import Image from "next/image";
 import { Loader } from "lucide-react";
 import { getUserLocation, Coordinates } from "@/utils/location";
 import { TS_BASE_URL } from "@/utils/constants";
@@ -251,7 +252,6 @@ const TSScanPage = () => {
   const [authResponse, setAuthResponse] = useState<TSAuthResponse | null>(null);
   const [showScanner, setShowScanner] = useState(false);
   const [cvLoaded, setCvLoaded] = useState(false);
-  const [captureCount, setCaptureCount] = useState(0);
   const [videoDimensions, setVideoDimensions] = useState<{width:number;height:number}|null>(null);
   const [zoomLevel, setZoomLevel]   = useState(1);
   const [zoomRange, setZoomRange]   = useState({ min: 1, max: 8 });
@@ -876,6 +876,14 @@ const TSScanPage = () => {
       const detection = detectMarker(window.cv, imageData);
       if (overlayCtx) {
         overlayCtx.clearRect(0, 0, overlayRef.current!.width, overlayRef.current!.height);
+        // Progress pill — same shared drawGuideMessage(..., progress) call QR
+        // uses for its "Scanning... X%" overlay, just keyed off frames captured
+        // so far instead of a decode-attempt counter.
+        const captured = capturedFramesRef.current.length;
+        if (captured > 0 && captured < GRID_FRAMES) {
+          const pct = Math.round((captured / GRID_FRAMES) * 100);
+          drawGuideMessage(overlayCtx, `Capturing... ${pct}%`, video.videoWidth, video.videoHeight, '#037a3f', pct);
+        }
         if (detection) {
           if (detection.size < minPxRef.current)
             drawGuideMessage(overlayCtx, 'Move closer', video.videoWidth, video.videoHeight, '#FF9500');
@@ -908,9 +916,7 @@ const TSScanPage = () => {
             orientation: detection.orientation,
           });
 
-          const n = capturedFramesRef.current.length;
-          setCaptureCount(n);
-          if (n >= GRID_FRAMES) { isRunning.current = false; setStatus('processing'); return; }
+          if (capturedFramesRef.current.length >= GRID_FRAMES) { isRunning.current = false; setStatus('processing'); return; }
         }
       } else {
         consecutiveRef.current = 0;
@@ -1138,7 +1144,6 @@ const TSScanPage = () => {
     cfgRef.current = null;
     referenceCanvasRef.current = null;
     refGrayNormRef.current = null;
-    setCaptureCount(0);
     setLetter(null); setSetting(null); setGridInfo(null);
     setLetterDiag(null);
     setAuthResponse(null);
@@ -1164,21 +1169,28 @@ const TSScanPage = () => {
 
   return (
     <div className="relative w-full min-h-screen overflow-hidden bg-white" onClick={handleDoubleTap}>
-      {/* Landing page — Alkay Pharma branding is dummy/placeholder; the real
-          per-company backend integration is out of scope here (UI only). */}
+      {/* Landing page — Witomark logo is a placeholder; the real per-company
+          backend integration is out of scope here (UI only). */}
       {!showScanner && (
         <div className="h-screen bg-white flex flex-col text-black overflow-hidden">
-          <div className="flex items-center justify-center gap-2 px-4 py-3 border-b border-gray-100">
-            <span className="w-6 h-6 rounded-full bg-gradient-to-br from-pink-500 to-red-500 inline-block shrink-0" />
-            <span className="font-bold text-black">Alkay Pharma</span>
+          {/* Brand header — matches QR's ActiveQRLandingPage exactly (h-7 logo,
+              border-b). Real per-company branding is out of scope here (UI
+              only); using the Witomark logo as the placeholder. */}
+          <div className="flex items-center justify-center px-4 py-3 border-b border-gray-100">
+            <Image
+              src="/witomark-logo.png"
+              alt="Witomark"
+              width={200}
+              height={48}
+              className="h-7 w-auto object-contain"
+            />
           </div>
 
-          <div className="flex items-center gap-3 px-4 py-6">
-            <div className="shrink-0 w-14 h-14 rounded-xl bg-gray-100 flex items-center justify-center">
-              {/* eslint-disable-next-line @next/next/no-img-element */}
-              <img src="/Landing-Page-Mock-Fingerprint.png" alt="Dense Code" className="w-9 h-9 object-contain" />
+          <div className="flex items-center gap-3 px-4 py-4">
+            <div className="shrink-0">
+              <Image src="/Landing-Page-Mock-Fingerprint.png" alt="Dense Code" width={56} height={56} />
             </div>
-            <div>
+            <div className="flex flex-col">
               <h2 className="text-h2 font-bold text-black">Verify authenticity</h2>
               <p className="text-body text-black leading-snug">
                 Scan the Dense Code and verify product authenticity in seconds
@@ -1189,10 +1201,10 @@ const TSScanPage = () => {
           <div className="flex justify-center px-4">
             <button
               onClick={handleScanClick}
-              className="py-3 px-8 bg-black text-white text-btn font-medium rounded-full flex items-center justify-center gap-2 min-w-[200px]"
+              className="py-3 px-8 bg-black text-white text-btn font-medium rounded-full flex items-center justify-center gap-2 min-w-[220px]"
             >
               {/* eslint-disable-next-line @next/next/no-img-element */}
-              <img src="/camera.png" alt="" width={18} height={18} />
+              <img src="/camera.png" alt="" width={20} height={20} />
               Scan Witomark
             </button>
           </div>
@@ -1208,9 +1220,8 @@ const TSScanPage = () => {
       <div className="min-h-screen bg-gray-50">
         <div className="max-w-md mx-auto p-4">
           <div className="text-center mb-6">
-            <div className="flex items-center justify-center gap-2 mb-2">
-              <span className="w-5 h-5 rounded-full bg-gradient-to-br from-pink-500 to-red-500 inline-block shrink-0" />
-              <span className="font-bold text-black text-sm">Alkay Pharma</span>
+            <div className="flex items-center justify-center mb-2">
+              <Image src="/witomark-logo.png" alt="Witomark" width={140} height={34} className="h-5 w-auto object-contain" />
             </div>
             <p className="text-body text-black mt-1">
               {letter ? `Letter ${letter} · setting ${setting}` : 'Fit the Dense Code in the green square frame and keep it in focus'}
@@ -1258,19 +1269,6 @@ const TSScanPage = () => {
                 <input type="range" min={zoomRange.min} max={zoomRange.max} step={0.1} value={zoomLevel}
                   onChange={e => handleZoomChange(Number(e.target.value))} className="flex-1 accent-blue-600" />
                 <span className="text-xs font-mono text-gray-700 w-10 text-right">{zoomLevel.toFixed(1)}×</span>
-              </div>
-            </div>
-          )}
-
-          {status === 'capturing' && captureCount > 0 && (
-            <div className="bg-white mt-5 border border-gray-300 rounded-2xl p-4">
-              <div className="flex items-center justify-between mb-2">
-                <span className="text-body font-semibold text-black">Capturing frames</span>
-                <span className="text-body font-bold text-black">{captureCount}/{GRID_FRAMES}</span>
-              </div>
-              <div className="w-full h-2 rounded-full bg-gray-200 overflow-hidden">
-                <div className="h-full rounded-full transition-all duration-200"
-                  style={{ width:`${Math.round((captureCount/GRID_FRAMES)*100)}%`, backgroundColor:'#1CE882' }} />
               </div>
             </div>
           )}
