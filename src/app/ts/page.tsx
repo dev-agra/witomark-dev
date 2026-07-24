@@ -796,11 +796,19 @@ const TSScanPage = () => {
       }
       quads.sort((a,b) => b.area-a.area);
 
+      // Outer/inner nested-quad match — same as the proven CM page
+      // (src/app/cm/[fingerprintId]/[markerSizeLetter]/page.tsx): the marker's
+      // outer black border is the OUTER quad; its small top-left alignment
+      // square is the INNER quad, expected at ~1/7 the outer's side (14/98,
+      // the marker's own geometry) ± 50%, nested inside the outer bbox, and
+      // dark at its center (confirms it's really a black square, not noise).
+      // The inner square's position within the outer bbox also gives
+      // orientation directly — no brute-forcing needed.
+      const minPxScaled = minPxRef.current / scaleToFull;
+      const maxPxScaled = maxPxRef.current / scaleToFull;
       for (let i = 0; i < Math.min(quads.length, 15); i++) {
         const outer = quads[i];
         const outerSide = Math.sqrt(outer.area);
-        const minPxScaled = minPxRef.current / scaleToFull;
-        const maxPxScaled = maxPxRef.current / scaleToFull;
         if (outerSide < minPxScaled || outerSide > maxPxScaled * 3) continue;
         const expInner = outerSide * (14/98);
         for (let j = i+1; j < quads.length; j++) {
@@ -1001,9 +1009,10 @@ const TSScanPage = () => {
     // rather than only knowing the two 6-bit codes disagreed overall.
     const bitFracSum = { bl: new Array(6).fill(0), br: new Array(6).fill(0) };
     let bitFracCount = 0;
+    let debugCaptured = false;
     for (let i = 0; i < frames.length; i++) {
       const f = frames[i];
-      const captureDebug = (showDebug || isDebug) && i === 0;
+      const captureDebug = (showDebug || isDebug) && !debugCaptured;
       const capturedUrl = captureDebug ? f.canvas.toDataURL() : null;
 
       const corrected = applyPerspective(f.canvas, f.corners, f.cropRect, cfg.alignmentSize);
@@ -1024,6 +1033,7 @@ const TSScanPage = () => {
           binarised: bitsToDataURL(bits, side),
         });
         setCornerDebugUrl(drawCornerDebugOverlay(aligned, cfg));
+        debugCaptured = true;
       }
 
       if (bits) {
@@ -1234,7 +1244,7 @@ const TSScanPage = () => {
           </div>
 
           <div className="text-center mb-6">
-            <p className="text-body text-black mt-1 px-4">
+            <p className="text-body text-black px-4">
               {letter ? `Letter ${letter} · setting ${setting}` : <>Fit the Dense Code in the green square frame<br />and keep it in focus</>}
             </p>
           </div>
