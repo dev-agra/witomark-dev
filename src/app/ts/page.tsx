@@ -1210,7 +1210,7 @@ const TSScanPage = () => {
           </div>
 
           <div className="fixed bottom-0 left-0 right-0 bg-[#02BC5F] py-3 text-center z-10">
-            <p className="text-white text-xs font-medium">Authentication powered by Witomark</p>
+            <p className="text-white text-ref font-medium">Authentication powered by Witomark</p>
           </div>
         </div>
       )}
