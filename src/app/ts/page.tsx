@@ -34,6 +34,8 @@ import { TS_BASE_URL } from "@/utils/constants";
 import { MARKER_SIZE_MAP as CM_MARKER_SIZE_MAP } from "@/constants/cm";
 import { sampleTwoCopies, lookupCode, passesParityGate, majorityVoteBinary, drawCornerBlocks, DEFAULT_GEOM, exactCornerCells, hasEvenParity } from "@/lib/cm-corner-code";
 import { buildTSRequestBody, sendTSRequestBody, computeTSFrameMetadata, type TSAuthResponse } from "@/lib/ts-frame-api";
+import { useDebug } from "@/lib/debug-context";
+import { drawGuideMessage } from "@/lib/scanner-ui";
 
 declare global {
   interface Window { cv: any; }
@@ -285,7 +287,6 @@ const TSScanPage = () => {
   const [letter, setLetter] = useState<string | null>(null);
   const [setting, setSetting] = useState<number | null>(null);
   const [gridInfo, setGridInfo] = useState<{ side: number; frames: number; agreement: number } | null>(null);
-  const gridPreviewRef = useRef<HTMLCanvasElement>(null);
 
   // Letter-resolution diagnostics (stage 1 of processing) — how many of the
   // 40 corner-copy reads passed parity, and what the majority-vote consensus
@@ -315,23 +316,13 @@ const TSScanPage = () => {
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const locationRef = useRef<Coordinates | null>(null);
 
-  // Running log console (this page has no useDebug() context, unlike QR/DM —
-  // it's a self-contained log array instead). Logging is ALWAYS on (not gated
-  // by showDebug) so a failure that happens before anyone thinks to open the
-  // panel still has its history available afterward; only the PANEL's
-  // visibility is gated by showDebug/double-tap.
-  const [logs, setLogs] = useState<string[]>([]);
-  const log = useCallback((msg: string) => {
-    const ts = new Date().toISOString().slice(11, 23);
-    console.log(`[TS corner-scan] ${msg}`);
-    setLogs((prev) => [...prev.slice(-299), `${ts} ${msg}`]);
-  }, []);
+  // Shared logging/debug plumbing (same context QR/DM/CM use) — logging is
+  // ALWAYS on (addLog, not gated by showDebug) so a failure that happens
+  // before anyone thinks to open the panel still has its history available
+  // afterward; only the PANEL's visibility is gated by (showDebug || isDebug).
+  const { isDebug, addLog: log, logs, extractionImages, setExtractionImages } = useDebug();
 
   const [showDebug, setShowDebug] = useState(false);
-  const [referenceUrl, setReferenceUrl] = useState<string | null>(null);
-  const [debugPipeline, setDebugPipeline] = useState<{
-    capturedUrl: string; perspectiveUrl: string; orientedUrl: string; eccAlignedUrl: string;
-  } | null>(null);
   const lastTapRef = useRef<number>(0);
   const handleDoubleTap = useCallback(() => {
     const now = Date.now();
@@ -384,7 +375,22 @@ const TSScanPage = () => {
     drawCornerBlocks(ctx, resolvedLetter, cfg);
     referenceCanvasRef.current = c;
     refGrayNormRef.current = null;
-    setReferenceUrl(c.toDataURL());
+  };
+
+  // Flat 0/1 grid → a black/white preview image (for the debug extraction grid).
+  const bitsToDataURL = (bits: number[], side: number): string => {
+    const c = document.createElement('canvas');
+    c.width = side; c.height = side;
+    const ctx = c.getContext('2d')!;
+    const img = ctx.createImageData(side, side);
+    for (let i = 0; i < bits.length; i++) {
+      const v = bits[i] ? 0 : 255;
+      const p = i * 4;
+      img.data[p] = img.data[p + 1] = img.data[p + 2] = v;
+      img.data[p + 3] = 255;
+    }
+    ctx.putImageData(img, 0, 0);
+    return c.toDataURL();
   };
 
   useEffect(() => {
@@ -736,23 +742,6 @@ const TSScanPage = () => {
 
   // ─── Detection (verbatim) ─────────────────────────────────────────────────
 
-  const drawGuideMessage = (ctx: CanvasRenderingContext2D, message: string, width: number, height: number, bg: string) => {
-    const sf = Math.min(width, height) / 1600;
-    const fs = 60*sf, pad = 80*sf, bm = 100*sf, r = 30*sf, btnH = 100*sf;
-    ctx.font = `bold ${fs}px Arial, sans-serif`;
-    const tw = ctx.measureText(message).width;
-    const btnW = Math.min(Math.max(tw+pad, 200*sf), width-40);
-    const btnX = (width-btnW)/2, btnY = height-btnH-bm;
-    ctx.save();
-    ctx.shadowColor = 'rgba(0,0,0,0.2)'; ctx.shadowBlur = 8*sf; ctx.shadowOffsetY = 2*sf;
-    ctx.fillStyle = bg;
-    ctx.beginPath(); ctx.roundRect(btnX, btnY, btnW, btnH, r); ctx.fill();
-    ctx.shadowColor = 'transparent';
-    ctx.fillStyle = '#000000'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
-    ctx.fillText(message, btnX+btnW/2, btnY+btnH/2);
-    ctx.restore();
-  };
-
   const detectMarker = (cv: any, imageData: ImageData): any => {
     let src: any, small: any, gray: any, edges: any, contours: any, hierarchy: any;
     const matsToDelete: any[] = [];
@@ -1008,24 +997,29 @@ const TSScanPage = () => {
     let bitFracCount = 0;
     for (let i = 0; i < frames.length; i++) {
       const f = frames[i];
-      const captureDebug = showDebug && i === 0;
+      const captureDebug = (showDebug || isDebug) && i === 0;
       const capturedUrl = captureDebug ? f.canvas.toDataURL() : null;
 
       const corrected = applyPerspective(f.canvas, f.corners, f.cropRect, cfg.alignmentSize);
       try { f.canvas.width = 0; f.canvas.height = 0; } catch(_) {}
       if (!corrected) continue;
 
-      const perspectiveUrl = captureDebug ? corrected.toDataURL() : null;
       const oriented = correctOrientation(corrected, f.orientation, cfg.alignmentSize);
-      const orientedUrl = captureDebug ? oriented.toDataURL() : null;
       const aligned = eccAlign(oriented);
-      const eccAlignedUrl = captureDebug ? aligned.toDataURL() : null;
-
-      if (captureDebug && capturedUrl && perspectiveUrl && orientedUrl && eccAlignedUrl)
-        setDebugPipeline({ capturedUrl, perspectiveUrl, orientedUrl, eccAlignedUrl });
-      if (captureDebug) setCornerDebugUrl(drawCornerDebugOverlay(aligned, cfg));
 
       const bits = binarizeAndExtract(aligned);
+
+      if (captureDebug && capturedUrl && bits) {
+        setExtractionImages({
+          captured: capturedUrl,
+          reference: referenceCanvasRef.current?.toDataURL() ?? undefined,
+          aligned: aligned.toDataURL(),
+          extracted: oriented.toDataURL(),
+          binarised: bitsToDataURL(bits, side),
+        });
+        setCornerDebugUrl(drawCornerDebugOverlay(aligned, cfg));
+      }
+
       if (bits) {
         allBinaryArrays.push(bits);
         // Cross-check: does OUR OWN exact-formula decode of this exact uploaded
@@ -1071,23 +1065,12 @@ const TSScanPage = () => {
     const n = side * side;
     const sum = new Float32Array(n);
     for (const frame of allBinaryArrays) for (let i = 0; i < n; i++) sum[i] += frame[i];
-    const majority = new Uint8Array(n);
     let agreeSum = 0;
     for (let i = 0; i < n; i++) {
       const frac = sum[i] / allBinaryArrays.length;
-      majority[i] = frac >= 0.5 ? 1 : 0;
       agreeSum += Math.max(frac, 1 - frac);
     }
     const agreement = agreeSum / n;
-
-    const gp = gridPreviewRef.current;
-    if (gp) {
-      gp.width = side; gp.height = side;
-      const gctx = gp.getContext('2d')!;
-      const img = gctx.createImageData(side, side);
-      for (let i = 0; i < n; i++) { const v = majority[i] ? 0 : 255; const p = i*4; img.data[p]=img.data[p+1]=img.data[p+2]=v; img.data[p+3]=255; }
-      gctx.putImageData(img, 0, 0);
-    }
 
     setGridInfo({ side, frames: allBinaryArrays.length, agreement });
     log(`stage 2: extracted ${allBinaryArrays.length} usable frames, ${(agreement*100).toFixed(1)}% cell agreement`);
@@ -1161,8 +1144,7 @@ const TSScanPage = () => {
     setAuthResponse(null);
     setProcessingStage('resolving');
     setErrorMsg(null);
-    setDebugPipeline(null);
-    setReferenceUrl(null);
+    setExtractionImages({});
     setCornerCheck(null);
     setCornerDebugUrl(null);
     setLastRequestJson(null);
@@ -1197,8 +1179,8 @@ const TSScanPage = () => {
               <img src="/Landing-Page-Mock-Fingerprint.png" alt="Dense Code" className="w-9 h-9 object-contain" />
             </div>
             <div>
-              <h2 className="text-lg font-bold text-black">Verify authenticity</h2>
-              <p className="text-sm text-black leading-snug">
+              <h2 className="text-h2 font-bold text-black">Verify authenticity</h2>
+              <p className="text-body text-black leading-snug">
                 Scan the Dense Code and verify product authenticity in seconds
               </p>
             </div>
@@ -1207,7 +1189,7 @@ const TSScanPage = () => {
           <div className="flex justify-center px-4">
             <button
               onClick={handleScanClick}
-              className="py-3 px-8 bg-black text-white text-sm font-medium rounded-full flex items-center justify-center gap-2 min-w-[200px]"
+              className="py-3 px-8 bg-black text-white text-btn font-medium rounded-full flex items-center justify-center gap-2 min-w-[200px]"
             >
               {/* eslint-disable-next-line @next/next/no-img-element */}
               <img src="/camera.png" alt="" width={18} height={18} />
@@ -1230,28 +1212,46 @@ const TSScanPage = () => {
               <span className="w-5 h-5 rounded-full bg-gradient-to-br from-pink-500 to-red-500 inline-block shrink-0" />
               <span className="font-bold text-black text-sm">Alkay Pharma</span>
             </div>
-            <p className="text-[1rem] text-gray-600 mt-1">
+            <p className="text-body text-black mt-1">
               {letter ? `Letter ${letter} · setting ${setting}` : 'Fit the Dense Code in the green square frame and keep it in focus'}
             </p>
           </div>
 
-          <div className="relative w-fit mx-auto z-50 rounded-2xl overflow-hidden bg-black shadow-lg">
-            <video ref={videoRef} className="w-96 h-96 object-cover" autoPlay playsInline muted />
-            <canvas ref={overlayRef} className="absolute top-0 left-0 w-full h-full pointer-events-none z-20" />
-            <canvas ref={canvasRef} className="hidden" />
-            {status !== 'done' && status !== 'error' && (
-              <div className="absolute top-1/2 left-1/2 pointer-events-none z-10"
-                style={{ width:`${guideSizePx}px`, height:`${guideSizePx}px`, transform:'translate(-50%,-50%)' }}>
-                {/* Green corner-bracket reticle */}
-                <div className="absolute top-0 left-0 w-6 h-6 border-t-4 border-l-4 border-[#1CE882] rounded-tl-md" />
-                <div className="absolute top-0 right-0 w-6 h-6 border-t-4 border-r-4 border-[#1CE882] rounded-tr-md" />
-                <div className="absolute bottom-0 left-0 w-6 h-6 border-b-4 border-l-4 border-[#1CE882] rounded-bl-md" />
-                <div className="absolute bottom-0 right-0 w-6 h-6 border-b-4 border-r-4 border-[#1CE882] rounded-br-md" />
-              </div>
-            )}
-          </div>
+          {/* Camera box — only exists while capturing/processing; once the scan
+              lands on a result (done/error) it disappears entirely and the
+              result/error card below renders on its own, matching the mockup. */}
+          {(status === 'capturing' || status === 'processing') && (
+            <div className="relative w-fit mx-auto z-50 rounded-2xl overflow-hidden bg-black shadow-lg">
+              <video ref={videoRef} className="w-96 h-96 object-cover" autoPlay playsInline muted />
+              <canvas ref={overlayRef} className="absolute top-0 left-0 w-full h-full pointer-events-none z-20" />
+              <canvas ref={canvasRef} className="hidden" />
+              {status === 'capturing' && (
+                <div className="absolute top-1/2 left-1/2 pointer-events-none z-10"
+                  style={{ width:`${guideSizePx}px`, height:`${guideSizePx}px`, transform:'translate(-50%,-50%)' }}>
+                  {/* Green corner-bracket reticle */}
+                  <div className="absolute top-0 left-0 w-6 h-6 border-t-4 border-l-4 border-[#1CE882] rounded-tl-md" />
+                  <div className="absolute top-0 right-0 w-6 h-6 border-t-4 border-r-4 border-[#1CE882] rounded-tr-md" />
+                  <div className="absolute bottom-0 left-0 w-6 h-6 border-b-4 border-l-4 border-[#1CE882] rounded-bl-md" />
+                  <div className="absolute bottom-0 right-0 w-6 h-6 border-b-4 border-r-4 border-[#1CE882] rounded-br-md" />
+                </div>
+              )}
+              {status === 'processing' && (
+                <div className="absolute inset-0 z-30 flex flex-col items-center justify-center bg-[#f2f2f2] gap-3 p-4">
+                  <Loader className="w-10 h-10 animate-spin text-gray-400" />
+                  <p className="text-body font-bold text-black text-center leading-tight">
+                    Verifying<br />Dense Code…
+                  </p>
+                  {slowNetwork && (
+                    <span className="px-4 py-1.5 rounded-full bg-red-50 text-red-600 text-ref font-medium">
+                      Slow internet connection
+                    </span>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
 
-          {zoomRange.max > zoomRange.min && (
+          {zoomRange.max > zoomRange.min && status !== 'done' && status !== 'error' && (
             <div className="mt-3 px-1">
               <div className="flex items-center gap-3">
                 <span className="text-xs text-gray-500 w-10">Zoom</span>
@@ -1265,27 +1265,13 @@ const TSScanPage = () => {
           {status === 'capturing' && captureCount > 0 && (
             <div className="bg-white mt-5 border border-gray-300 rounded-2xl p-4">
               <div className="flex items-center justify-between mb-2">
-                <span className="text-sm font-semibold text-black">Capturing frames</span>
-                <span className="text-sm font-bold text-black">{captureCount}/{GRID_FRAMES}</span>
+                <span className="text-body font-semibold text-black">Capturing frames</span>
+                <span className="text-body font-bold text-black">{captureCount}/{GRID_FRAMES}</span>
               </div>
               <div className="w-full h-2 rounded-full bg-gray-200 overflow-hidden">
                 <div className="h-full rounded-full transition-all duration-200"
                   style={{ width:`${Math.round((captureCount/GRID_FRAMES)*100)}%`, backgroundColor:'#1CE882' }} />
               </div>
-            </div>
-          )}
-
-          {status === 'processing' && (
-            <div className="bg-white mt-5 border border-gray-300 rounded-2xl p-6 flex flex-col items-center text-center gap-3">
-              <Loader className="w-8 h-8 animate-spin text-gray-400" />
-              <h4 className="text-black font-bold text-[1.1rem] leading-tight">
-                Verifying<br />Dense Code…
-              </h4>
-              {slowNetwork && (
-                <div className="bg-red-50 text-red-600 text-xs font-medium px-3 py-1.5 rounded-full">
-                  Slow internet connection
-                </div>
-              )}
             </div>
           )}
 
@@ -1306,10 +1292,10 @@ const TSScanPage = () => {
                     <img src={icon} alt={heading} className="w-12 h-12 shrink-0" />
                     <div>
                       <div className="flex items-center gap-2 mb-0.5">
-                        <h4 className="text-black font-bold text-[1.2rem]">{heading}</h4>
+                        <h4 className="text-h2 font-bold text-black">{heading}</h4>
                         {isTest && <span className="text-[0.6rem] font-bold uppercase tracking-wide bg-orange-100 text-orange-600 px-1.5 py-0.5 rounded-full">Demo</span>}
                       </div>
-                      <p className="text-black text-sm">{subtext}</p>
+                      <p className="text-body text-black">{subtext}</p>
                     </div>
                   </div>
                 );
@@ -1328,8 +1314,8 @@ const TSScanPage = () => {
                       className="w-full h-full object-cover"
                     />
                   </div>
-                  <h5 className="font-bold text-black text-sm mb-1">{authResponse.product_name ?? 'Prozoline D3'}</h5>
-                  <p className="text-xs text-gray-600 leading-snug">
+                  <h5 className="font-bold text-black text-body mb-1">{authResponse.product_name ?? 'Prozoline D3'}</h5>
+                  <p className="text-ref text-gray-600 leading-snug">
                     {(() => {
                       const desc = "Indrayani rice is naturally aromatic golden-brown rice, grown in the rich soils of Andhra Pradesh, without chemicals or shortcuts. It's got that just-milled freshness in every grain.";
                       const limit = 120;
@@ -1353,7 +1339,7 @@ const TSScanPage = () => {
                 </div>
               )}
 
-              <p className="mt-3 pt-3 border-t border-gray-100 text-xs text-gray-500">
+              <p className="mt-3 pt-3 border-t border-gray-100 text-ref text-gray-500">
                 Ref ID: <span className="font-mono">{authResponse.reference_id}</span>
               </p>
             </div>
@@ -1370,9 +1356,9 @@ const TSScanPage = () => {
                     {/* eslint-disable-next-line @next/next/no-img-element */}
                     <img src="/Result Error.png" alt={heading} className="w-12 h-12 shrink-0" />
                     <div>
-                      <h4 className="text-black font-bold text-[1.2rem]">{heading}</h4>
-                      <p className="text-black text-sm">{subtext}</p>
-                      <p className="text-gray-400 text-xs mt-1">Double-tap anywhere for detailed logs</p>
+                      <h4 className="text-h2 font-bold text-black">{heading}</h4>
+                      <p className="text-body text-black">{subtext}</p>
+                      <p className="text-ref text-gray-400 mt-1">Double-tap anywhere for detailed logs</p>
                     </div>
                   </div>
                 );
@@ -1382,12 +1368,12 @@ const TSScanPage = () => {
 
           {(status === 'done' || status === 'error') && (
             <button onClick={reset}
-              className="mt-4 px-12 mx-auto py-4 flex justify-center items-center gap-2 text-[1rem] bg-[#02bc5f] text-white rounded-full hover:bg-green-600 transition-colors">
+              className="mt-4 px-12 mx-auto py-4 flex justify-center items-center gap-2 text-btn font-medium bg-[#02bc5f] text-white rounded-full hover:bg-green-600 transition-colors">
               Scan Again
             </button>
           )}
 
-          {showDebug && (
+          {(showDebug || isDebug) && (
             <div className="mt-6 space-y-4 border-t-2 border-dashed border-gray-400 pt-4">
               <p className="text-xs font-bold text-black uppercase tracking-widest text-center">
                 Debug panel · double-tap to hide
@@ -1477,42 +1463,27 @@ const TSScanPage = () => {
                 </div>
               )}
 
-              {(debugPipeline || referenceUrl) && (
+              {Object.values(extractionImages).some(Boolean) && (
                 <div className="bg-white rounded-xl p-3 shadow-sm border border-gray-200">
-                  <p className="text-xs font-bold text-black mb-2">QR extraction details (Last QR) · frame 1</p>
+                  <p className="text-xs font-bold text-black mb-2">TS extraction details (last frame)</p>
                   <div className="grid grid-cols-2 gap-2">
-                    <div>
-                      <p className="text-[10px] text-gray-500 mb-1">Captured Code</p>
-                      {debugPipeline ? (
-                        /* eslint-disable-next-line @next/next/no-img-element */
-                        <img src={debugPipeline.capturedUrl} alt="Captured Code" className="w-full rounded border border-gray-100" style={{ imageRendering: 'pixelated' }} />
-                      ) : <div className="w-full aspect-square rounded bg-gray-100" />}
-                    </div>
-                    <div>
-                      <p className="text-[10px] text-gray-500 mb-1">Reference Code</p>
-                      {referenceUrl ? (
-                        /* eslint-disable-next-line @next/next/no-img-element */
-                        <img src={referenceUrl} alt="Reference Code" className="w-full rounded border border-gray-100" style={{ imageRendering: 'pixelated' }} />
-                      ) : <div className="w-full aspect-square rounded bg-gray-100" />}
-                    </div>
-                    <div>
-                      <p className="text-[10px] text-gray-500 mb-1">Aligned Code</p>
-                      {debugPipeline ? (
-                        /* eslint-disable-next-line @next/next/no-img-element */
-                        <img src={debugPipeline.eccAlignedUrl} alt="Aligned Code" className="w-full rounded border border-gray-100" style={{ imageRendering: 'pixelated' }} />
-                      ) : <div className="w-full aspect-square rounded bg-gray-100" />}
-                    </div>
-                    <div>
-                      <p className="text-[10px] text-gray-500 mb-1">Extracted</p>
-                      {debugPipeline ? (
-                        /* eslint-disable-next-line @next/next/no-img-element */
-                        <img src={debugPipeline.orientedUrl} alt="Extracted" className="w-full rounded border border-gray-100" style={{ imageRendering: 'pixelated' }} />
-                      ) : <div className="w-full aspect-square rounded bg-gray-100" />}
-                    </div>
-                    <div>
-                      <p className="text-[10px] text-gray-500 mb-1">Binarised</p>
-                      <canvas ref={gridPreviewRef} className="w-full rounded border border-gray-100" style={{ imageRendering: 'pixelated' }} />
-                    </div>
+                    {(
+                      [
+                        ["Captured", extractionImages.captured],
+                        ["Reference", extractionImages.reference],
+                        ["Aligned", extractionImages.aligned],
+                        ["Extracted", extractionImages.extracted],
+                        ["Binarised", extractionImages.binarised],
+                      ] as [string, string | undefined][]
+                    ).map(([label, src]) => (
+                      <div key={label}>
+                        <p className="text-[10px] text-gray-500 mb-1">{label}</p>
+                        {src ? (
+                          /* eslint-disable-next-line @next/next/no-img-element */
+                          <img src={src} alt={label} className="w-full rounded border border-gray-100" style={{ imageRendering: 'pixelated' }} />
+                        ) : <div className="w-full aspect-square rounded bg-gray-100" />}
+                      </div>
+                    ))}
                   </div>
                   {gridInfo && (
                     <p className="text-[11px] text-gray-400 mt-2">
@@ -1521,7 +1492,7 @@ const TSScanPage = () => {
                   )}
                 </div>
               )}
-              {!debugPipeline && !referenceUrl && (status === 'done' || status === 'error') && (
+              {!Object.values(extractionImages).some(Boolean) && (status === 'done' || status === 'error') && (
                 <p className="text-xs text-gray-400 text-center">Enable debug before scanning to capture pipeline images</p>
               )}
 
