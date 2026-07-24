@@ -1220,8 +1220,10 @@ const TSScanPage = () => {
       <div className="min-h-screen bg-gray-50">
         <div className="max-w-md mx-auto p-4">
           {/* Brand header — same logo size + bottom border as the landing page
-              (and QR's ActiveQRLandingPage), not a smaller in-scanner variant. */}
-          <div className="flex items-center justify-center px-4 py-3 border-b border-gray-100 mb-6 -mx-4">
+              (and QR's ActiveQRLandingPage), not a smaller in-scanner variant.
+              -mt-4/-mx-4 cancel the parent p-4 so the header sits flush at the
+              top and its border spans edge-to-edge, like the landing page. */}
+          <div className="flex items-center justify-center px-4 py-3 border-b border-gray-100 mb-6 -mx-4 -mt-4">
             <Image
               src="/witomark-logo.png"
               alt="Witomark"
