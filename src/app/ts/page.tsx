@@ -1219,12 +1219,21 @@ const TSScanPage = () => {
       {showScanner && (
       <div className="min-h-screen bg-gray-50">
         <div className="max-w-md mx-auto p-4">
+          {/* Brand header — same logo size + bottom border as the landing page
+              (and QR's ActiveQRLandingPage), not a smaller in-scanner variant. */}
+          <div className="flex items-center justify-center px-4 py-3 border-b border-gray-100 mb-6 -mx-4">
+            <Image
+              src="/witomark-logo.png"
+              alt="Witomark"
+              width={200}
+              height={48}
+              className="h-7 w-auto object-contain"
+            />
+          </div>
+
           <div className="text-center mb-6">
-            <div className="flex items-center justify-center mb-2">
-              <Image src="/witomark-logo.png" alt="Witomark" width={140} height={34} className="h-5 w-auto object-contain" />
-            </div>
-            <p className="text-body text-black mt-1">
-              {letter ? `Letter ${letter} · setting ${setting}` : 'Fit the Dense Code in the green square frame and keep it in focus'}
+            <p className="text-body text-black mt-1 px-4">
+              {letter ? `Letter ${letter} · setting ${setting}` : <>Fit the Dense Code in the green square frame<br />and keep it in focus</>}
             </p>
           </div>
 
@@ -1249,7 +1258,7 @@ const TSScanPage = () => {
               {status === 'processing' && (
                 <div className="absolute inset-0 z-30 flex flex-col items-center justify-center bg-[#f2f2f2] gap-3 p-4">
                   <Loader className="w-10 h-10 animate-spin text-gray-400" />
-                  <p className="text-body font-bold text-black text-center leading-tight">
+                  <p className="text-body font-medium text-black text-center leading-tight">
                     Verifying<br />Dense Code…
                   </p>
                   {slowNetwork && (
