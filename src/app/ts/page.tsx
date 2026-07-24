@@ -1233,7 +1233,7 @@ const TSScanPage = () => {
               (and QR's ActiveQRLandingPage), not a smaller in-scanner variant.
               -mt-4/-mx-4 cancel the parent p-4 so the header sits flush at the
               top and its border spans edge-to-edge, like the landing page. */}
-          <div className="flex items-center justify-center px-4 py-3 border-b border-gray-100 mb-6 -mx-4 -mt-4">
+          <div className="flex items-center justify-center px-4 py-3 border-b border-gray-100 -mx-4 -mt-4">
             <Image
               src="/witomark-logo.png"
               alt="Witomark"
@@ -1243,11 +1243,15 @@ const TSScanPage = () => {
             />
           </div>
 
-          <div className="text-center mb-6">
-            <p className="text-body text-black px-4">
-              {letter ? `Letter ${letter} · setting ${setting}` : <>Fit the Dense Code in the green square frame<br />and keep it in focus</>}
-            </p>
-          </div>
+          {/* Subtitle only shown while actively scanning — hidden once a result
+              lands (done/error), matching the mockup's boxless result cards. */}
+          {(status === 'capturing' || status === 'processing') && (
+            <div className="text-center mb-6 mt-4">
+              <p className="text-body text-black px-4">
+                Fit the Dense Code in the green square frame<br />and keep it in focus
+              </p>
+            </div>
+          )}
 
           {/* Camera box — only exists while capturing/processing; once the scan
               lands on a result (done/error) it disappears entirely and the
@@ -1358,9 +1362,6 @@ const TSScanPage = () => {
                 </div>
               )}
 
-              <p className="mt-3 pt-3 border-t border-gray-100 text-ref text-gray-500">
-                Ref ID: <span className="font-mono">{authResponse.reference_id}</span>
-              </p>
             </div>
           )}
 
@@ -1387,9 +1388,19 @@ const TSScanPage = () => {
 
           {(status === 'done' || status === 'error') && (
             <button onClick={reset}
-              className="mt-4 px-12 mx-auto py-4 flex justify-center items-center gap-2 text-btn font-medium bg-[#02bc5f] text-white rounded-full hover:bg-green-600 transition-colors">
+              className="mt-4 px-12 mx-auto py-4 flex justify-center items-center gap-2 text-btn font-medium bg-black text-white rounded-full hover:bg-gray-900 transition-colors">
               Scan Again
             </button>
+          )}
+
+          {/* Ref ID — below the Scan Again button, outside the card, matching
+              the mockup. Only present for a real backend result (done); the
+              client-side/network error states have no reference_id to show. */}
+          {status === 'done' && authResponse && (
+            <div className="mt-4 text-ref text-gray-500 flex items-center justify-center gap-2">
+              <span className="tracking-wide">Ref ID:</span>
+              <span className="font-mono select-all">{authResponse.reference_id}</span>
+            </div>
           )}
 
           {(showDebug || isDebug) && (
