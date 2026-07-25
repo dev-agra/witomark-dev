@@ -2,8 +2,14 @@
 /* eslint-disable @typescript-eslint/no-explicit-any */
 "use client";
 
-// TS FINGERPRINT — self-decoding marker family, distinct from CM/DM/QR. Built
-// directly from the proven cm/[fingerprintId]/[markerSizeLetter] page's camera bootstrap,
+// TS FINGERPRINT — /ts/all — the generic, cross-company scan flow (Witomark
+// branding, no `company_id` sent to ts-authentication; any registered marker
+// from any company can be scanned here). For the company-scoped equivalent,
+// see src/app/ts/[companyId]/page.tsx — same pipeline, but branded to one
+// company and constrained to that company's markers via `company_id`.
+//
+// Self-decoding marker family, distinct from CM/DM/QR. Built directly from the
+// proven cm/[fingerprintId]/[markerSizeLetter] page's camera bootstrap,
 // detectMarker, rAF loop, and ECC pipeline (copied verbatim, unchanged). The
 // marker-size letter isn't a route param here — it's read from the corner
 // data-cells (src/lib/cm-corner-code.ts) as a BATCH step after capture:
