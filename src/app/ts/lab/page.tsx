@@ -38,6 +38,7 @@ declare global {
 }
 
 const DEFAULT_MIN_PX = 500;
+const DEFAULT_TARGET_PX = 600;
 const DEFAULT_MAX_PX = 700;
 const DETECTION_MAX = 600;
 const GUIDE_WINDOW_HALF_PX = DEFAULT_MAX_PX * 1.4;
@@ -197,8 +198,16 @@ function detectVanilla(
     // Reject a component that has merged with a large dark background object:
     // its bbox must not swallow most of the frame.
     if (bw > w * 0.95 || bh > h * 0.95) continue;
-    const side = (bw + bh) / 2;
-    if (side < minSideDet * 0.4 || side > maxSideDet * 2) continue;
+    // Gate on the SIDE MEASURED FROM THE CORNERS, not the bounding box — a
+    // rotated square's bbox is up to √2× its true side, so bbox-gating would
+    // silently apply a different size window than the OpenCV path (which gates
+    // on sqrt(contourArea) ≈ true side). Keeping these comparable matters: the
+    // A/B hit rates are only meaningful if both detectors accept the same
+    // range of marker sizes.
+    const sW = Math.hypot(c.tr.x - c.tl.x, c.tr.y - c.tl.y);
+    const sH = Math.hypot(c.bl.x - c.tl.x, c.bl.y - c.tl.y);
+    const side = (sW + sH) / 2;
+    if (side < minSideDet || side > maxSideDet * 3) continue;
     ring = c;
     break;
   }
@@ -349,7 +358,17 @@ type Stats = {
   frames: number;
   cvMedian: number; cvP95: number; cvHits: number;
   vjMedian: number; vjP95: number; vjHits: number;
-  agreeCount: number; agreeMeanPx: number;
+  // Agreement between the two detectors on WHERE the marker is. Reported as
+  // median/p95 rather than mean: a handful of frames where one detector locks
+  // onto something else entirely drags a mean into the hundreds of px and hides
+  // the fact that the other 90% agreed to within a few px.
+  agreeCount: number; agreeMedianPx: number; agreeP95Px: number; agreeWithin20Pct: number;
+  // Outcome breakdown — which detector found the marker on each frame.
+  bothHit: number; onlyCv: number; onlyVj: number; neither: number;
+  // Median detected marker size (native px) per detector. If this sits outside
+  // the configured min/max range, the range is mis-set for the test distance
+  // and the hit rates say more about the gate than about the detectors.
+  cvSizeMedian: number; vjSizeMedian: number;
   lastQuads: number; lastComponents: number; lastThreshold: number;
   detW: number; detH: number;
 };
@@ -371,15 +390,35 @@ const TSDetectionLab = () => {
   // Which detector's result drives nothing here — both are measured. This only
   // controls which one's quad is drawn on top when both hit.
   const [minPx, setMinPx] = useState(DEFAULT_MIN_PX);
+  const [idealPx, setIdealPx] = useState(DEFAULT_TARGET_PX);
   const [maxPx, setMaxPx] = useState(DEFAULT_MAX_PX);
   const minPxRef = useRef(DEFAULT_MIN_PX);
   const maxPxRef = useRef(DEFAULT_MAX_PX);
   useEffect(() => { minPxRef.current = minPx; }, [minPx]);
   useEffect(() => { maxPxRef.current = maxPx; }, [maxPx]);
 
-  const samplesRef = useRef<{ cv: number[]; vj: number[]; cvHits: number; vjHits: number; frames: number; agree: number[]; lastQuads: number; lastComps: number; lastThr: number; detW: number; detH: number }>({
-    cv: [], vj: [], cvHits: 0, vjHits: 0, frames: 0, agree: [], lastQuads: 0, lastComps: 0, lastThr: 0, detW: 0, detH: 0,
+  // Needed to size the guide box exactly like ts/all does — the marker is
+  // physically 7mm, so at a real scanning distance it occupies a SMALL patch
+  // of the frame; without a guide box there's no way to tell "too close" from
+  // "correctly framed", which is almost certainly why the first run showed the
+  // marker filling ~75% of a 3000×3000 stream (way past DEFAULT_MAX_PX=700).
+  const [videoDimensions, setVideoDimensions] = useState<{ width: number; height: number } | null>(null);
+
+  type Samples = {
+    cv: number[]; vj: number[];
+    cvHits: number; vjHits: number; frames: number;
+    agree: number[];
+    bothHit: number; onlyCv: number; onlyVj: number; neither: number;
+    cvSizes: number[]; vjSizes: number[];
+    lastQuads: number; lastComps: number; lastThr: number; detW: number; detH: number;
+  };
+  const emptySamples = (): Samples => ({
+    cv: [], vj: [], cvHits: 0, vjHits: 0, frames: 0, agree: [],
+    bothHit: 0, onlyCv: 0, onlyVj: 0, neither: 0,
+    cvSizes: [], vjSizes: [],
+    lastQuads: 0, lastComps: 0, lastThr: 0, detW: 0, detH: 0,
   });
+  const samplesRef = useRef<Samples>(emptySamples());
   const [stats, setStats] = useState<Stats | null>(null);
 
   const [logs, setLogs] = useState<string[]>([]);
@@ -388,7 +427,7 @@ const TSDetectionLab = () => {
   }, []);
 
   const resetStats = () => {
-    samplesRef.current = { cv: [], vj: [], cvHits: 0, vjHits: 0, frames: 0, agree: [], lastQuads: 0, lastComps: 0, lastThr: 0, detW: 0, detH: 0 };
+    samplesRef.current = emptySamples();
     setStats(null);
   };
 
@@ -416,12 +455,20 @@ const TSDetectionLab = () => {
       if (s.frames === 0) return;
       const cvSorted = [...s.cv].sort((a, b) => a - b);
       const vjSorted = [...s.vj].sort((a, b) => a - b);
-      const agreeMean = s.agree.length ? s.agree.reduce((a, b) => a + b, 0) / s.agree.length : 0;
+      const agreeSorted = [...s.agree].sort((a, b) => a - b);
+      const cvSizeSorted = [...s.cvSizes].sort((a, b) => a - b);
+      const vjSizeSorted = [...s.vjSizes].sort((a, b) => a - b);
+      const within20 = s.agree.filter((d) => d < 20).length;
       setStats({
         frames: s.frames,
         cvMedian: percentile(cvSorted, 50), cvP95: percentile(cvSorted, 95), cvHits: s.cvHits,
         vjMedian: percentile(vjSorted, 50), vjP95: percentile(vjSorted, 95), vjHits: s.vjHits,
-        agreeCount: s.agree.length, agreeMeanPx: agreeMean,
+        agreeCount: s.agree.length,
+        agreeMedianPx: percentile(agreeSorted, 50),
+        agreeP95Px: percentile(agreeSorted, 95),
+        agreeWithin20Pct: s.agree.length ? (within20 / s.agree.length) * 100 : 0,
+        bothHit: s.bothHit, onlyCv: s.onlyCv, onlyVj: s.onlyVj, neither: s.neither,
+        cvSizeMedian: percentile(cvSizeSorted, 50), vjSizeMedian: percentile(vjSizeSorted, 50),
         lastQuads: s.lastQuads, lastComponents: s.lastComps, lastThreshold: s.lastThr,
         detW: s.detW, detH: s.detH,
       });
@@ -484,8 +531,16 @@ const TSDetectionLab = () => {
     if (s.vj.length > 600) s.vj.shift();
 
     s.frames++;
-    if (cvDet) s.cvHits++;
-    if (vjDet) s.vjHits++;
+    if (cvDet) { s.cvHits++; s.cvSizes.push(cvDet.size); if (s.cvSizes.length > 600) s.cvSizes.shift(); }
+    if (vjDet) { s.vjHits++; s.vjSizes.push(vjDet.size); if (s.vjSizes.length > 600) s.vjSizes.shift(); }
+
+    // Outcome breakdown — turns two independent hit rates into the actually
+    // useful question: when one detector fails, does the other succeed?
+    if (cvDet && vjDet) s.bothHit++;
+    else if (cvDet) s.onlyCv++;
+    else if (vjDet) s.onlyVj++;
+    else s.neither++;
+
     if (cvDet && vjDet) {
       // Mean corner distance between the two detections (native px) — tells us
       // whether "both hit" also means "both agree on where the marker is".
@@ -557,6 +612,7 @@ const TSDetectionLab = () => {
           const mode = modes.includes("continuous") ? "continuous" : modes.includes("auto") ? "auto" : null;
           if (mode) await track.applyConstraints({ advanced: [{ focusMode: mode } as any] }).catch(() => {});
         }
+        setVideoDimensions({ width: video.videoWidth, height: video.videoHeight });
         log(`camera ready ${video.videoWidth}×${video.videoHeight}`);
         setStatus(`running (${video.videoWidth}×${video.videoHeight})`);
         isRunning.current = true;
@@ -587,6 +643,15 @@ const TSDetectionLab = () => {
   const ms = (v: number) => (v ? v.toFixed(1) : "—");
   const speedup = stats && stats.vjMedian > 0 ? (stats.cvMedian / stats.vjMedian) : null;
 
+  // Guide box — SAME formula as ts/all/page.tsx: guideDimen is the shorter
+  // native-px side of the stream, guideSizePx maps idealPx into the 384px
+  // on-screen video box (w-96 h-96 below). This is what actually shows how
+  // small a 7mm marker is at a real scanning distance — without it there's no
+  // visual reference and it's easy to end up holding the marker too close
+  // (which is what filled ~75% of the frame in the first run).
+  const guideDimen = videoDimensions ? Math.min(videoDimensions.width, videoDimensions.height) : 3000;
+  const guideSizePx = (idealPx / guideDimen) * 384;
+
   return (
     <div className="min-h-screen bg-gray-50">
       <div className="max-w-md mx-auto p-4">
@@ -601,6 +666,15 @@ const TSDetectionLab = () => {
         <div className="relative w-fit mx-auto rounded-2xl overflow-hidden bg-black shadow-lg">
           <video ref={videoRef} className="w-96 h-96 object-cover" autoPlay playsInline muted />
           <canvas ref={overlayRef} className="absolute top-0 left-0 w-full h-full pointer-events-none" />
+          {running && (
+            <div className="absolute top-1/2 left-1/2 pointer-events-none z-10"
+              style={{ width: `${guideSizePx}px`, height: `${guideSizePx}px`, transform: "translate(-50%,-50%)" }}>
+              <div className="absolute top-0 left-0 w-6 h-6 border-t-4 border-l-4 border-[#1CE882] rounded-tl-md" />
+              <div className="absolute top-0 right-0 w-6 h-6 border-t-4 border-r-4 border-[#1CE882] rounded-tr-md" />
+              <div className="absolute bottom-0 left-0 w-6 h-6 border-b-4 border-l-4 border-[#1CE882] rounded-bl-md" />
+              <div className="absolute bottom-0 right-0 w-6 h-6 border-b-4 border-r-4 border-[#1CE882] rounded-br-md" />
+            </div>
+          )}
         </div>
 
         <div className="flex gap-2 justify-center mt-4">
@@ -658,15 +732,56 @@ const TSDetectionLab = () => {
                 </p>
               )}
 
+              {/* Agreement — the number that actually decides rollout. */}
+              <div className="mt-3 pt-3 border-t border-gray-100">
+                <p className="text-ref font-bold text-black mb-1">Agreement (of {stats.agreeCount} both-hit frames)</p>
+                <div className="text-ref text-gray-600 font-mono space-y-0.5">
+                  <p>median delta: {stats.agreeMedianPx.toFixed(1)}px · p95: {stats.agreeP95Px.toFixed(1)}px</p>
+                  <p className={stats.agreeWithin20Pct >= 90 ? "text-green-700 font-bold" : "text-orange-600 font-bold"}>
+                    within 20px: {stats.agreeWithin20Pct.toFixed(1)}%
+                  </p>
+                </div>
+              </div>
+
+              {/* Detected size — if this sits outside the min/max above, the
+                  range is wrong for the test distance and the hit rates are
+                  measuring the gate, not the detectors. */}
+              <div className="mt-3 pt-3 border-t border-gray-100">
+                <p className="text-ref font-bold text-black mb-1">Median detected size (native px)</p>
+                <div className="text-ref text-gray-600 font-mono space-y-0.5">
+                  <p>
+                    opencv: {stats.cvSizeMedian ? stats.cvSizeMedian.toFixed(0) : "—"} ·
+                    vanilla: {stats.vjSizeMedian ? stats.vjSizeMedian.toFixed(0) : "—"}
+                  </p>
+                  <p className={
+                    stats.vjSizeMedian && (stats.vjSizeMedian < minPx || stats.vjSizeMedian > maxPx)
+                      ? "text-orange-600 font-bold" : "text-gray-600"
+                  }>
+                    configured range: {minPx}–{maxPx}
+                    {stats.vjSizeMedian && (stats.vjSizeMedian < minPx || stats.vjSizeMedian > maxPx)
+                      ? " ← OUT OF RANGE, move closer/further or fix the range" : " ✓"}
+                  </p>
+                </div>
+              </div>
+
+              {/* Outcome breakdown */}
+              <div className="mt-3 pt-3 border-t border-gray-100">
+                <p className="text-ref font-bold text-black mb-1">Per-frame outcome</p>
+                <div className="text-ref text-gray-600 font-mono space-y-0.5">
+                  <p>both hit: {stats.bothHit} · neither: {stats.neither}</p>
+                  <p>only opencv: {stats.onlyCv} · only vanilla: {stats.onlyVj}</p>
+                </div>
+              </div>
+
               <div className="mt-3 pt-3 border-t border-gray-100 space-y-0.5 text-ref text-gray-600 font-mono">
                 <p>frames sampled: {stats.frames}</p>
                 <p>detection canvas: {stats.detW}×{stats.detH}</p>
-                <p>both-hit frames: {stats.agreeCount} · mean corner delta: {stats.agreeMeanPx.toFixed(1)}px</p>
                 <p>last frame — opencv quads: {stats.lastQuads} · vanilla components: {stats.lastComponents} · otsu: {stats.lastThreshold}</p>
               </div>
               <p className="text-ref text-gray-500 mt-2">
-                Corner delta near 0 means both detectors found the same marker in the same place. A large
-                delta with both hitting means one of them locked onto something else.
+                &ldquo;within 20px&rdquo; is the rollout gate: it should be ≥90%. Median/p95 are used instead of a
+                mean because a few frames where one detector locks onto something else would otherwise hide
+                the fact that the rest agreed closely.
               </p>
             </>
           )}
@@ -682,11 +797,21 @@ const TSDetectionLab = () => {
                 className="w-full text-ref border border-gray-300 rounded px-2 py-1 text-black" />
             </label>
             <label className="flex-1">
+              <span className="text-ref text-gray-500 block mb-0.5">Ideal (guide box)</span>
+              <input type="number" value={idealPx} onChange={(e) => setIdealPx(Number(e.target.value) || 0)}
+                className="w-full text-ref border border-gray-300 rounded px-2 py-1 text-black" />
+            </label>
+            <label className="flex-1">
               <span className="text-ref text-gray-500 block mb-0.5">Max</span>
               <input type="number" value={maxPx} onChange={(e) => setMaxPx(Number(e.target.value) || 0)}
                 className="w-full text-ref border border-gray-300 rounded px-2 py-1 text-black" />
             </label>
           </div>
+          <p className="text-ref text-gray-500 mt-2">
+            The green guide box on the video is sized from &ldquo;Ideal&rdquo; — same formula ts/all uses. The
+            marker is physically 7mm; at a real scanning distance it should look about that size in the box, not
+            fill the frame.
+          </p>
           <p className="text-ref text-gray-500 mt-2">
             Marker geometry source: {Object.keys(CM_MARKER_SIZE_MAP).length} letters (a–t) from constants/cm.
           </p>
