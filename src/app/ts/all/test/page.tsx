@@ -454,6 +454,11 @@ const TSVanillaDetectionTestPage = () => {
   // Reused across frames for the vanilla detector (see detectMarker below) —
   // allocating fresh Uint8Arrays every rAF tick would dominate at 30fps.
   const vanillaBuffersRef  = useRef<VanillaBuffers|null>(null);
+  // Periodic detection-cost logging (every 30 ticks, ~1x/sec) — so if scan
+  // speed regresses again there's real per-frame timing + component-count
+  // data in the debug log instead of having to guess at the cause again.
+  const detectTickRef = useRef(0);
+  const lastComponentCountRef = useRef(0);
 
   // ─── Reference canvas (marker template) — built once the letter resolves ──
   // Same draw as the proven page's mount-time effect, PLUS the corner data
@@ -927,6 +932,7 @@ const TSVanillaDetectionTestPage = () => {
         comps.push({ size, minX, maxX, minY, maxY, tl, tr, br, bl });
       }
     }
+    lastComponentCountRef.current = comps.length;
 
     // 4+5. Ring + MANDATORY nested inner-square match, one combined search —
     //      same shape as the OpenCV path's outer/inner double loop. A dark
@@ -940,7 +946,20 @@ const TSVanillaDetectionTestPage = () => {
     let ring: VanillaComponent | null = null;
     let inner: VanillaComponent | null = null;
 
-    for (const outer of comps) {
+    // Cap the OUTER candidate search to the 15 largest components — same bound
+    // the OpenCV version always had (Math.min(quads.length, 15)), which this
+    // vanilla version was missing. Without it, a visually busy frame (e.g. a
+    // monitor showing a page of text — MIN_COMPONENT_PX=40 is easily cleared by
+    // a single bold character) can produce hundreds of qualifying dark blobs,
+    // and the inner match search below reruns fully for every one of them that
+    // passes the cheap outer gates: effectively O(comps²) with no cap. That's
+    // "detection cost scales with how busy the shot is", not a leak — capping
+    // the outer side bounds it to O(15 × comps) regardless of scene complexity,
+    // and doesn't risk missing genuine small inner-square candidates since the
+    // inner search itself still scans every component, just fewer times.
+    const outerCandidates = comps.slice(0, 15);
+
+    for (const outer of outerCandidates) {
       const bw = outer.maxX - outer.minX, bh = outer.maxY - outer.minY;
       if (bw <= 0 || bh <= 0) continue;
       const ar = bw / bh;
@@ -1032,7 +1051,13 @@ const TSVanillaDetectionTestPage = () => {
     const imageData = dctx.getImageData(0, 0, detW, detH);
 
     try {
+      const detectT0 = performance.now();
       const detection = detectMarker(imageData);
+      const detectMs = performance.now() - detectT0;
+      detectTickRef.current++;
+      if (detectTickRef.current % 30 === 0) {
+        log(`detect: ${detectMs.toFixed(1)}ms · components=${lastComponentCountRef.current} · detW×H=${dc.width}×${dc.height}`);
+      }
       if (overlayCtx) {
         overlayCtx.clearRect(0, 0, overlayRef.current!.width, overlayRef.current!.height);
         // Progress pill — same shared drawGuideMessage(..., progress) call QR
