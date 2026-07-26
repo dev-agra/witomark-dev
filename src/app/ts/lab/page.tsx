@@ -178,8 +178,17 @@ function detectVanilla(
     }
   }
 
-  // 4. Ring candidate: largest component that is roughly square, sits inside the
-  //    guide window, and whose side is in the expected marker-size range.
+  // 4+5. Ring + mandatory nested inner-square match — ONE combined search, same
+  //      shape as the OpenCV path's outer/inner double loop. A dark blob is only
+  //      ever accepted as "the marker" if it ALSO has a nested component at the
+  //      expected ~1/7 ratio (14/98 — the marker's own geometry). This is the
+  //      whole reason the marker has that inner square: a plain dark square
+  //      (phone case, picture frame, monitor bezel) should NOT be confused for
+  //      it, and accepting size/shape/position alone — as an earlier version of
+  //      this function did — throws that away. If a candidate has no valid
+  //      inner match, it's REJECTED and the next-largest candidate is tried,
+  //      rather than giving up — so a false-positive dark blob that's larger
+  //      than the real marker doesn't block detection of the real one.
   const guideHalfDet = GUIDE_WINDOW_HALF_PX / scaleToFull;
   const guideCX = w / 2, guideCY = h / 2;
   const minSideDet = minPx / scaleToFull;
@@ -188,13 +197,15 @@ function detectVanilla(
   comps.sort((a, b) => b.size - a.size);
 
   let ring: Component | null = null;
-  for (const c of comps) {
-    const bw = c.maxX - c.minX, bh = c.maxY - c.minY;
+  let inner: Component | null = null;
+
+  for (const outer of comps) {
+    const bw = outer.maxX - outer.minX, bh = outer.maxY - outer.minY;
     if (bw <= 0 || bh <= 0) continue;
     const ar = bw / bh;
     if (ar < 0.6 || ar > 1.7) continue;
-    if (c.minX < guideCX - guideHalfDet || c.maxX > guideCX + guideHalfDet ||
-        c.minY < guideCY - guideHalfDet || c.maxY > guideCY + guideHalfDet) continue;
+    if (outer.minX < guideCX - guideHalfDet || outer.maxX > guideCX + guideHalfDet ||
+        outer.minY < guideCY - guideHalfDet || outer.maxY > guideCY + guideHalfDet) continue;
     // Reject a component that has merged with a large dark background object:
     // its bbox must not swallow most of the frame.
     if (bw > w * 0.95 || bh > h * 0.95) continue;
@@ -204,43 +215,40 @@ function detectVanilla(
     // on sqrt(contourArea) ≈ true side). Keeping these comparable matters: the
     // A/B hit rates are only meaningful if both detectors accept the same
     // range of marker sizes.
-    const sW = Math.hypot(c.tr.x - c.tl.x, c.tr.y - c.tl.y);
-    const sH = Math.hypot(c.bl.x - c.tl.x, c.bl.y - c.tl.y);
-    const side = (sW + sH) / 2;
-    if (side < minSideDet || side > maxSideDet * 3) continue;
-    ring = c;
-    break;
+    const sW = Math.hypot(outer.tr.x - outer.tl.x, outer.tr.y - outer.tl.y);
+    const sH = Math.hypot(outer.bl.x - outer.tl.x, outer.bl.y - outer.tl.y);
+    const outerSide = (sW + sH) / 2;
+    if (outerSide < minSideDet || outerSide > maxSideDet * 3) continue;
+
+    // Nested inner-square search — REQUIRED, not optional.
+    const expInner = outerSide * (14 / 98);
+    let bestErr = Infinity;
+    let candidate: Component | null = null;
+    for (const c of comps) {
+      if (c === outer) continue;
+      const cw = c.maxX - c.minX, ch = c.maxY - c.minY;
+      const iSide = (cw + ch) / 2;
+      if (iSide < expInner * 0.5 || iSide > expInner * 1.5) continue;
+      const icx = (c.minX + c.maxX) / 2, icy = (c.minY + c.maxY) / 2;
+      if (icx < outer.minX || icx > outer.maxX || icy < outer.minY || icy > outer.maxY) continue;
+      const err = Math.abs(iSide - expInner);
+      if (err < bestErr) { bestErr = err; candidate = c; }
+    }
+
+    if (candidate) { ring = outer; inner = candidate; break; }
+    // else: this dark blob has no matching inner square — not our marker,
+    // keep looking at the next-largest candidate.
   }
 
-  if (!ring) return { detection: null, components: comps.length, threshold };
+  if (!ring || !inner) return { detection: null, components: comps.length, threshold };
 
-  // 5. Orientation from the inner alignment square: a SEPARATE small component
-  //    whose bbox centre falls inside the ring, with a side ≈ 1/7 of the ring's
-  //    (14/98 — the marker's own geometry, same ratio the OpenCV path uses).
-  const ringSide = ((ring.maxX - ring.minX) + (ring.maxY - ring.minY)) / 2;
-  const expInner = ringSide * (14 / 98);
-  let inner: Component | null = null;
-  let bestErr = Infinity;
-  for (const c of comps) {
-    if (c === ring) continue;
-    const cw = c.maxX - c.minX, ch = c.maxY - c.minY;
-    const iSide = (cw + ch) / 2;
-    if (iSide < expInner * 0.5 || iSide > expInner * 1.5) continue;
-    const icx = (c.minX + c.maxX) / 2, icy = (c.minY + c.maxY) / 2;
-    if (icx < ring.minX || icx > ring.maxX || icy < ring.minY || icy > ring.maxY) continue;
-    const err = Math.abs(iSide - expInner);
-    if (err < bestErr) { bestErr = err; inner = c; }
-  }
-
+  const icx = (inner.minX + inner.maxX) / 2, icy = (inner.minY + inner.maxY) / 2;
+  const relX = (icx - ring.minX) / (ring.maxX - ring.minX);
+  const relY = (icy - ring.minY) / (ring.maxY - ring.minY);
   let orientation = 0;
-  if (inner) {
-    const icx = (inner.minX + inner.maxX) / 2, icy = (inner.minY + inner.maxY) / 2;
-    const relX = (icx - ring.minX) / (ring.maxX - ring.minX);
-    const relY = (icy - ring.minY) / (ring.maxY - ring.minY);
-    if (relX > 0.5 && relY < 0.5) orientation = 1;
-    else if (relX > 0.5 && relY > 0.5) orientation = 2;
-    else if (relX < 0.5 && relY > 0.5) orientation = 3;
-  }
+  if (relX > 0.5 && relY < 0.5) orientation = 1;
+  else if (relX > 0.5 && relY > 0.5) orientation = 2;
+  else if (relX < 0.5 && relY > 0.5) orientation = 3;
 
   const ordered = [ring.tl, ring.tr, ring.br, ring.bl].map((p) => ({
     x: p.x * scaleToFull,
