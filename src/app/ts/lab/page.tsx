@@ -749,18 +749,29 @@ const TSDetectionLab = () => {
               <div className="mt-3 pt-3 border-t border-gray-100">
                 <p className="text-ref font-bold text-black mb-1">Median detected size (native px)</p>
                 <div className="text-ref text-gray-600 font-mono space-y-0.5">
-                  <p>
-                    opencv: {stats.cvSizeMedian ? stats.cvSizeMedian.toFixed(0) : "—"} ·
-                    vanilla: {stats.vjSizeMedian ? stats.vjSizeMedian.toFixed(0) : "—"}
-                  </p>
-                  <p className={
-                    stats.vjSizeMedian && (stats.vjSizeMedian < minPx || stats.vjSizeMedian > maxPx)
-                      ? "text-orange-600 font-bold" : "text-gray-600"
-                  }>
-                    configured range: {minPx}–{maxPx}
-                    {stats.vjSizeMedian && (stats.vjSizeMedian < minPx || stats.vjSizeMedian > maxPx)
-                      ? " ← OUT OF RANGE, move closer/further or fix the range" : " ✓"}
-                  </p>
+                  {(() => {
+                    const cvOut = stats.cvSizeMedian > 0 && (stats.cvSizeMedian < minPx || stats.cvSizeMedian > maxPx);
+                    const vjOut = stats.vjSizeMedian > 0 && (stats.vjSizeMedian < minPx || stats.vjSizeMedian > maxPx);
+                    return (
+                      <>
+                        <p>
+                          <span className={cvOut ? "text-orange-600 font-bold" : ""}>opencv: {stats.cvSizeMedian ? stats.cvSizeMedian.toFixed(0) : "—"}{cvOut ? " ← out of range" : ""}</span>
+                          {" · "}
+                          <span className={vjOut ? "text-orange-600 font-bold" : ""}>vanilla: {stats.vjSizeMedian ? stats.vjSizeMedian.toFixed(0) : "—"}{vjOut ? " ← out of range" : ""}</span>
+                        </p>
+                        <p className="text-gray-600">
+                          configured range: {minPx}–{maxPx}
+                          {!cvOut && !vjOut && stats.cvSizeMedian > 0 && stats.vjSizeMedian > 0 ? " ✓ both in range" : ""}
+                        </p>
+                        {cvOut && !vjOut && (
+                          <p className="text-orange-600">
+                            opencv is sizing something larger than the marker — likely locking onto a different
+                            object (a card edge, background boundary) rather than the marker&apos;s own border.
+                          </p>
+                        )}
+                      </>
+                    );
+                  })()}
                 </div>
               </div>
 
