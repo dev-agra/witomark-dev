@@ -324,6 +324,7 @@ function otsuFromHistogram(hist: Int32Array, total: number): number {
 // smallest supported marker size, while interior noise specks are far below.
 const MIN_COMPONENT_PX = 40;
 
+
 type VanillaComponent = {
   size: number;
   minX: number; maxX: number; minY: number; maxY: number;
@@ -412,7 +413,7 @@ const TSVanillaDetectionTestPage = () => {
   // just spot-check one frame. Populated only while debug is on (same gate as
   // the single-frame extractionImages above) since toDataURL() on 20 canvases
   // isn't free.
-  const [allFramesDebug, setAllFramesDebug] = useState<Array<{ captured: string; aligned: string }>>([]);
+  const [allFramesDebug, setAllFramesDebug] = useState<Array<{ captured: string; aligned: string; orientation: number }>>([]);
 
   // The EXACT JSON body sent to /fingerprints/ts-authentication/ on the last
   // scan — captured for the debug panel so a real request can be exported and
@@ -988,29 +989,21 @@ const TSVanillaDetectionTestPage = () => {
       const outerSide = (sW + sH) / 2;
       if (outerSide < minPxScaled || outerSide > maxPxScaled * 3) continue;
 
-      // Ring-COMPLETENESS check — nothing above verifies this component is
-      // actually a closed ring shape, only that its bounding box is roughly
-      // square and correctly sized/positioned. A PARTIALLY BROKEN ring (one
-      // side washed out by glare/uneven lighting breaks flood-fill
-      // connectivity there, leaving only 2-3 sides connected) would still
-      // pass every check above, but its extreme-point "corners" come from an
-      // incomplete shape, not the true marker boundary — that silently
-      // corrupts every downstream frame the SAME way for as long as the same
-      // lighting holds (i.e. the whole scan), which is exactly "consistent
-      // real content on one side, flat padding on the other, across all 20
-      // frames" rather than a random per-frame glitch.
-      // borderWidth/markerSize is ~8.4-8.6% for EVERY size letter (see
-      // constants/cm.ts) — nearly constant regardless of which letter this
-      // turns out to be — so a genuinely complete ring should fill a fairly
-      // predictable ~31% of its own bounding box (1 - (1-2×0.085)²). Generous
-      // ±tolerance catches a ring that's badly incomplete (far less dense)
-      // without rejecting real captures for ordinary anti-aliasing/noise.
-      const fillRatio = outer.size / (outerSide * outerSide);
-      if (fillRatio < 0.18 || fillRatio > 0.5) continue;
-      lastFillRatioRef.current = fillRatio;
+      // Diagnostic only — NOT a gate. A complete ring fills ~31% of its own
+      // bounding box (borderWidth/markerSize is ~8.4-8.6% for every letter),
+      // so a much lower value hints the ring flood-filled incomplete (a side
+      // washed out by glare) and a much higher one hints it merged with
+      // interior noise. Logged, not enforced, so it can't cause misses.
+      lastFillRatioRef.current = outer.size / (outerSide * outerSide);
 
+      // INNER alignment square — largest component matching the ~1/7 ratio
+      // (14/98, the marker's own geometry) that's nested inside the outer.
+      // `comps` is sorted by size descending, so the FIRST match is the
+      // largest — the same selection rule as the OpenCV path (which iterated
+      // area-sorted quads and took the first fit). Note the OpenCV version's
+      // extra "inner centre pixel must be dark" check is satisfied here by
+      // construction: every component IS dark (bin[i]=1 means gray < Otsu).
       const expInner = outerSide * (14 / 98);
-      let bestErr = Infinity;
       let candidate: VanillaComponent | null = null;
       for (const c of comps) {
         if (c === outer) continue;
@@ -1019,8 +1012,8 @@ const TSVanillaDetectionTestPage = () => {
         if (iSide < expInner * 0.5 || iSide > expInner * 1.5) continue;
         const icx = (c.minX + c.maxX) / 2, icy = (c.minY + c.maxY) / 2;
         if (icx < outer.minX || icx > outer.maxX || icy < outer.minY || icy > outer.maxY) continue;
-        const err = Math.abs(iSide - expInner);
-        if (err < bestErr) { bestErr = err; candidate = c; }
+        candidate = c;
+        break;
       }
 
       if (candidate) { ring = outer; inner = candidate; break; }
@@ -1030,6 +1023,16 @@ const TSVanillaDetectionTestPage = () => {
 
     if (!ring || !inner) return null;
 
+    // ─── Everything below is the ORIGINAL logic from ts/all + the proven CM
+    //     page, UNCHANGED. Only how `ring`/`inner` are FOUND above differs
+    //     (connected components instead of Canny contours) — the orientation
+    //     rule and the corner ordering are deliberately identical, and both
+    //     read the same screen-space frame (the ring's axis-aligned bounding
+    //     box), so they cannot disagree with each other. An earlier revision
+    //     replaced the ordering with an angular sort while leaving orientation
+    //     on the bbox frame; those two frames only agree for an axis-aligned
+    //     marker, so a tilted one got rotated by the wrong amount and ECC then
+    //     diverged into large translations. Keep these two in the same frame.
     const icx = (inner.minX + inner.maxX) / 2, icy = (inner.minY + inner.maxY) / 2;
     const relX = (icx - ring.minX) / (ring.maxX - ring.minX);
     const relY = (icy - ring.minY) / (ring.maxY - ring.minY);
@@ -1038,36 +1041,11 @@ const TSVanillaDetectionTestPage = () => {
     else if (relX > 0.5 && relY > 0.5) orientation = 2;
     else if (relX < 0.5 && relY > 0.5) orientation = 3;
 
-    // Re-sequence the 4 extreme points by ANGLE AROUND THE CENTROID, not by
-    // trusting their tl/tr/br/bl labels directly. Those labels ((x+y)/(x-y)
-    // extremes) give the right 4 corner POSITIONS for any rotation, but the
-    // LABELS themselves degenerate right around 45°/135°/225°/315° tilt: at
-    // ~45° two points tie for min/max-sum and two tie for min/max-diff, and
-    // which one "wins" each tie depends on arbitrary flood-fill visit order —
-    // this can silently swap two adjacent corners. A perspective transform fed
-    // a wrongly-ordered quad doesn't warp slightly wrong, it FOLDS (a self-
-    // intersecting mapping) — exactly the triangular-split pattern seen in
-    // real captures at a noticeable tilt. Angular sort around the centroid
-    // can't tie like this for a real (non-degenerate) quad, so it can't fold.
-    const corners4 = [ring.tl, ring.tr, ring.br, ring.bl];
-    const cx = (ring.minX + ring.maxX) / 2, cy = (ring.minY + ring.maxY) / 2;
-    const byAngle = [...corners4].sort(
-      (a, b) => Math.atan2(a.y - cy, a.x - cx) - Math.atan2(b.y - cy, b.x - cx)
-    );
-    // Rotate the angle-sorted list to start near "up-left" (min x+y) — this
-    // doesn't need to be exact, a 90°-off start is exactly what `orientation`/
-    // correctOrientation above already corrects for downstream. What angular
-    // sorting fixes (and the old direct labels didn't) is that the WINDING is
-    // now always correct — a sloppy start point is fine, a twisted sequence
-    // isn't recoverable later.
-    let startIdx = 0, bestSum = Infinity;
-    for (let i = 0; i < 4; i++) {
-      const s = byAngle[i].x + byAngle[i].y;
-      if (s < bestSum) { bestSum = s; startIdx = i; }
-    }
-    const seq = [0, 1, 2, 3].map((i) => byAngle[(startIdx + i) % 4]);
-
-    const ordered = seq.map((p) => ({
+    const pts = [ring.tl, ring.tr, ring.br, ring.bl];
+    const sorted = [...pts].sort((a, b) => a.y - b.y);
+    const top = sorted.slice(0, 2).sort((a, b) => a.x - b.x);
+    const bottom = sorted.slice(2).sort((a, b) => a.x - b.x);
+    const ordered = [top[0], top[1], bottom[1], bottom[0]].map((p) => ({
       x: p.x * scaleToFull,
       y: p.y * scaleToFull,
     }));
@@ -1259,7 +1237,7 @@ const TSVanillaDetectionTestPage = () => {
     let bitFracCount = 0;
     let debugCaptured = false;
     const debugAll = showDebug || isDebug;
-    const allFrames: Array<{ captured: string; aligned: string }> = [];
+    const allFrames: Array<{ captured: string; aligned: string; orientation: number }> = [];
     for (let i = 0; i < frames.length; i++) {
       const f = frames[i];
       const captureDebug = debugAll && !debugCaptured;
@@ -1275,7 +1253,7 @@ const TSVanillaDetectionTestPage = () => {
       const bits = binarizeAndExtract(aligned);
 
       if (debugAll && capturedUrl) {
-        allFrames.push({ captured: capturedUrl, aligned: aligned.toDataURL() });
+        allFrames.push({ captured: capturedUrl, aligned: aligned.toDataURL(), orientation: f.orientation });
       }
 
       if (captureDebug && capturedUrl && bits) {
@@ -1794,7 +1772,7 @@ const TSVanillaDetectionTestPage = () => {
                   <div className="grid grid-cols-4 gap-1.5">
                     {allFramesDebug.map((f, i) => (
                       <div key={i} className="space-y-1">
-                        <p className="text-[9px] text-gray-500 text-center">#{i + 1}</p>
+                        <p className="text-[9px] text-gray-500 text-center">#{i + 1} · rot{f.orientation}</p>
                         {/* eslint-disable-next-line @next/next/no-img-element */}
                         <img src={f.captured} alt={`Frame ${i + 1} captured`} className="w-full rounded border border-gray-100" style={{ imageRendering: 'pixelated' }} />
                         {/* eslint-disable-next-line @next/next/no-img-element */}
@@ -1803,9 +1781,11 @@ const TSVanillaDetectionTestPage = () => {
                     ))}
                   </div>
                   <p className="text-[10px] text-gray-400 mt-2">
-                    A twisted/folded &ldquo;Aligned&rdquo; thumbnail (content compressed into one triangular
-                    half) means that frame&apos;s detected corners were ordered wrong before the perspective
-                    warp — check whether it&apos;s isolated to a few tilted frames or affects all of them.
+                    <b>rot</b> is the rotation applied (0/1/2/3 = 0°/90°/180°/270°). Every frame of one scan
+                    shows the same physical marker, so <b>rot should be identical across all 20</b> — if it
+                    varies, orientation detection is unstable and the ECC align will fight itself. A twisted
+                    or heavily shifted &ldquo;Aligned&rdquo; thumbnail means that frame&apos;s corners were
+                    ordered or rotated wrong before the perspective warp.
                   </p>
                 </div>
               )}
