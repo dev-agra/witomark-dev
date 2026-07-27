@@ -407,6 +407,12 @@ const TSVanillaDetectionTestPage = () => {
     frames: number; bothAgree: number; examples: string[]; bitStats: string[];
   } | null>(null);
   const [cornerDebugUrl, setCornerDebugUrl] = useState<string | null>(null);
+  // ALL 20 frames' captured+aligned thumbnails (not just frame 1) — added
+  // specifically to check extraction consistency across the whole batch, not
+  // just spot-check one frame. Populated only while debug is on (same gate as
+  // the single-frame extractionImages above) since toDataURL() on 20 canvases
+  // isn't free.
+  const [allFramesDebug, setAllFramesDebug] = useState<Array<{ captured: string; aligned: string }>>([]);
 
   // The EXACT JSON body sent to /fingerprints/ts-authentication/ on the last
   // scan — captured for the debug panel so a real request can be exported and
@@ -1005,7 +1011,36 @@ const TSVanillaDetectionTestPage = () => {
     else if (relX > 0.5 && relY > 0.5) orientation = 2;
     else if (relX < 0.5 && relY > 0.5) orientation = 3;
 
-    const ordered = [ring.tl, ring.tr, ring.br, ring.bl].map((p) => ({
+    // Re-sequence the 4 extreme points by ANGLE AROUND THE CENTROID, not by
+    // trusting their tl/tr/br/bl labels directly. Those labels ((x+y)/(x-y)
+    // extremes) give the right 4 corner POSITIONS for any rotation, but the
+    // LABELS themselves degenerate right around 45°/135°/225°/315° tilt: at
+    // ~45° two points tie for min/max-sum and two tie for min/max-diff, and
+    // which one "wins" each tie depends on arbitrary flood-fill visit order —
+    // this can silently swap two adjacent corners. A perspective transform fed
+    // a wrongly-ordered quad doesn't warp slightly wrong, it FOLDS (a self-
+    // intersecting mapping) — exactly the triangular-split pattern seen in
+    // real captures at a noticeable tilt. Angular sort around the centroid
+    // can't tie like this for a real (non-degenerate) quad, so it can't fold.
+    const corners4 = [ring.tl, ring.tr, ring.br, ring.bl];
+    const cx = (ring.minX + ring.maxX) / 2, cy = (ring.minY + ring.maxY) / 2;
+    const byAngle = [...corners4].sort(
+      (a, b) => Math.atan2(a.y - cy, a.x - cx) - Math.atan2(b.y - cy, b.x - cx)
+    );
+    // Rotate the angle-sorted list to start near "up-left" (min x+y) — this
+    // doesn't need to be exact, a 90°-off start is exactly what `orientation`/
+    // correctOrientation above already corrects for downstream. What angular
+    // sorting fixes (and the old direct labels didn't) is that the WINDING is
+    // now always correct — a sloppy start point is fine, a twisted sequence
+    // isn't recoverable later.
+    let startIdx = 0, bestSum = Infinity;
+    for (let i = 0; i < 4; i++) {
+      const s = byAngle[i].x + byAngle[i].y;
+      if (s < bestSum) { bestSum = s; startIdx = i; }
+    }
+    const seq = [0, 1, 2, 3].map((i) => byAngle[(startIdx + i) % 4]);
+
+    const ordered = seq.map((p) => ({
       x: p.x * scaleToFull,
       y: p.y * scaleToFull,
     }));
@@ -1195,10 +1230,12 @@ const TSVanillaDetectionTestPage = () => {
     const bitFracSum = { bl: new Array(6).fill(0), br: new Array(6).fill(0) };
     let bitFracCount = 0;
     let debugCaptured = false;
+    const debugAll = showDebug || isDebug;
+    const allFrames: Array<{ captured: string; aligned: string }> = [];
     for (let i = 0; i < frames.length; i++) {
       const f = frames[i];
-      const captureDebug = (showDebug || isDebug) && !debugCaptured;
-      const capturedUrl = captureDebug ? f.canvas.toDataURL() : null;
+      const captureDebug = debugAll && !debugCaptured;
+      const capturedUrl = captureDebug || debugAll ? f.canvas.toDataURL() : null;
 
       const corrected = applyPerspective(f.canvas, f.corners, f.cropRect, cfg.alignmentSize);
       try { f.canvas.width = 0; f.canvas.height = 0; } catch(_) {}
@@ -1208,6 +1245,10 @@ const TSVanillaDetectionTestPage = () => {
       const aligned = eccAlign(oriented);
 
       const bits = binarizeAndExtract(aligned);
+
+      if (debugAll && capturedUrl) {
+        allFrames.push({ captured: capturedUrl, aligned: aligned.toDataURL() });
+      }
 
       if (captureDebug && capturedUrl && bits) {
         setExtractionImages({
@@ -1238,6 +1279,7 @@ const TSVanillaDetectionTestPage = () => {
 
       if (i % 2 === 1) await new Promise(r => setTimeout(r, 0));
     }
+    if (debugAll) setAllFramesDebug(allFrames);
 
     if (allBinaryArrays.length === 0) {
       setErrorKind('generic');
@@ -1345,6 +1387,7 @@ const TSVanillaDetectionTestPage = () => {
     setProcessingStage('resolving');
     setErrorMsg(null);
     setExtractionImages({});
+    setAllFramesDebug([]);
     setCornerCheck(null);
     setCornerDebugUrl(null);
     setLastRequestJson(null);
@@ -1709,6 +1752,34 @@ const TSVanillaDetectionTestPage = () => {
               )}
               {!Object.values(extractionImages).some(Boolean) && (status === 'done' || status === 'error') && (
                 <p className="text-xs text-gray-400 text-center">Enable debug before scanning to capture pipeline images</p>
+              )}
+
+              {/* ALL 20 frames — not just frame 1 — so a fold/twist/alignment
+                  problem can be checked for consistency across the whole
+                  batch (is every frame broken the same way, or just some?)
+                  rather than judged off a single spot-checked frame. */}
+              {allFramesDebug.length > 0 && (
+                <div className="bg-white rounded-xl p-3 shadow-sm border border-gray-200">
+                  <p className="text-xs font-bold text-black mb-2">
+                    All {allFramesDebug.length} captured frames — Captured (raw crop) / Aligned (post-ECC)
+                  </p>
+                  <div className="grid grid-cols-4 gap-1.5">
+                    {allFramesDebug.map((f, i) => (
+                      <div key={i} className="space-y-1">
+                        <p className="text-[9px] text-gray-500 text-center">#{i + 1}</p>
+                        {/* eslint-disable-next-line @next/next/no-img-element */}
+                        <img src={f.captured} alt={`Frame ${i + 1} captured`} className="w-full rounded border border-gray-100" style={{ imageRendering: 'pixelated' }} />
+                        {/* eslint-disable-next-line @next/next/no-img-element */}
+                        <img src={f.aligned} alt={`Frame ${i + 1} aligned`} className="w-full rounded border border-gray-100" style={{ imageRendering: 'pixelated' }} />
+                      </div>
+                    ))}
+                  </div>
+                  <p className="text-[10px] text-gray-400 mt-2">
+                    A twisted/folded &ldquo;Aligned&rdquo; thumbnail (content compressed into one triangular
+                    half) means that frame&apos;s detected corners were ordered wrong before the perspective
+                    warp — check whether it&apos;s isolated to a few tilted frames or affects all of them.
+                  </p>
+                </div>
               )}
 
               {cornerDebugUrl && (
