@@ -1034,7 +1034,12 @@ const TSVanillaDetectionTestPage = () => {
     if (!video||!canvas||!ctx||video.readyState<2) {
       animationFrameId.current = requestAnimationFrame(loop); return;
     }
-    ctx.drawImage(video, 0, 0);
+    // `canvas` (full native resolution, e.g. 3000×3000) is ONLY ever read at
+    // the moment of an actual capture, as the crop source a few lines below —
+    // it's `hidden`, never shown, and detection reads from the separate
+    // downscaled `dc`/`dctx` instead. Drawing it here unconditionally, every
+    // tick, was full-res GPU work thrown away on ~29 of every 30 frames; it's
+    // now drawn just-in-time, only on the tick a capture actually fires.
     // NOTE: unlike the OpenCV version this replaced, detection has NO cv
     // dependency, so there's no "wait for cvReady" gate here — the vanilla
     // detector can run the instant the camera stream is live. OpenCV is still
@@ -1079,6 +1084,10 @@ const TSVanillaDetectionTestPage = () => {
         consecutiveRef.current++;
         if (consecutiveRef.current >= 2) {
           consecutiveRef.current = 0;
+
+          // Draw the full-res frame NOW — this is the one tick that actually
+          // needs it (see the comment at the top of loop()).
+          ctx.drawImage(video, 0, 0);
 
           const pad = 40;
           const xs = detection.corners.map((p:any)=>p.x), ys = detection.corners.map((p:any)=>p.y);
