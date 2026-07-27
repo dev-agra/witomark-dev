@@ -465,6 +465,12 @@ const TSVanillaDetectionTestPage = () => {
   // data in the debug log instead of having to guess at the cause again.
   const detectTickRef = useRef(0);
   const lastComponentCountRef = useRef(0);
+  // Fill ratio of whatever ring got accepted, if any — direct confirmation of
+  // the ring-completeness theory: a genuinely complete ring should log ~0.2-0.4
+  // consistently; if a scan keeps producing bad extractions with this value
+  // near the 0.18 floor, that's real evidence of partial/broken rings, not
+  // just a plausible story.
+  const lastFillRatioRef = useRef<number | null>(null);
 
   // ─── Reference canvas (marker template) — built once the letter resolves ──
   // Same draw as the proven page's mount-time effect, PLUS the corner data
@@ -982,6 +988,27 @@ const TSVanillaDetectionTestPage = () => {
       const outerSide = (sW + sH) / 2;
       if (outerSide < minPxScaled || outerSide > maxPxScaled * 3) continue;
 
+      // Ring-COMPLETENESS check — nothing above verifies this component is
+      // actually a closed ring shape, only that its bounding box is roughly
+      // square and correctly sized/positioned. A PARTIALLY BROKEN ring (one
+      // side washed out by glare/uneven lighting breaks flood-fill
+      // connectivity there, leaving only 2-3 sides connected) would still
+      // pass every check above, but its extreme-point "corners" come from an
+      // incomplete shape, not the true marker boundary — that silently
+      // corrupts every downstream frame the SAME way for as long as the same
+      // lighting holds (i.e. the whole scan), which is exactly "consistent
+      // real content on one side, flat padding on the other, across all 20
+      // frames" rather than a random per-frame glitch.
+      // borderWidth/markerSize is ~8.4-8.6% for EVERY size letter (see
+      // constants/cm.ts) — nearly constant regardless of which letter this
+      // turns out to be — so a genuinely complete ring should fill a fairly
+      // predictable ~31% of its own bounding box (1 - (1-2×0.085)²). Generous
+      // ±tolerance catches a ring that's badly incomplete (far less dense)
+      // without rejecting real captures for ordinary anti-aliasing/noise.
+      const fillRatio = outer.size / (outerSide * outerSide);
+      if (fillRatio < 0.18 || fillRatio > 0.5) continue;
+      lastFillRatioRef.current = fillRatio;
+
       const expInner = outerSide * (14 / 98);
       let bestErr = Infinity;
       let candidate: VanillaComponent | null = null;
@@ -1096,7 +1123,8 @@ const TSVanillaDetectionTestPage = () => {
       const detectMs = performance.now() - detectT0;
       detectTickRef.current++;
       if (detectTickRef.current % 30 === 0) {
-        log(`detect: ${detectMs.toFixed(1)}ms · components=${lastComponentCountRef.current} · detW×H=${dc.width}×${dc.height}`);
+        const fr = lastFillRatioRef.current;
+        log(`detect: ${detectMs.toFixed(1)}ms · components=${lastComponentCountRef.current} · fillRatio=${fr !== null ? fr.toFixed(2) : '—'} · detW×H=${dc.width}×${dc.height}`);
       }
       if (overlayCtx) {
         overlayCtx.clearRect(0, 0, overlayRef.current!.width, overlayRef.current!.height);
