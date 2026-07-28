@@ -844,32 +844,42 @@ const TSVanillaDetectionTestPage = () => {
     const A  = sizeConfig.alignmentSize;
     const S  = sizeConfig.markerSize;
     const BW = sizeConfig.borderWidth;
-    let mat: any, gray: any, binFull: any, small: any, bin: any;
+    let mat: any, gray: any, small: any, bin: any;
     try {
       const imgData = aligned.getContext('2d', { willReadFrequently: true })!.getImageData(0, 0, A, A);
       mat = cv.matFromImageData(imgData);
       gray = new cv.Mat();
       cv.cvtColor(mat, gray, cv.COLOR_RGBA2GRAY);
-      // Byte-for-byte the PROVEN CM pipeline
-      // (src/app/cm/[fingerprintId]/[markerSizeLetter]/page.tsx): adaptive
-      // threshold at FULL alignmentSize resolution → INTER_AREA downsample to
-      // markerSize → fixed 128 re-threshold. The ORDER is the important part
-      // and is easy to get wrong: adaptive runs on the full-res gray, and it's
-      // the ADAPTIVE OUTPUT (binFull) that gets downsampled, not the gray.
+      // FIXED global cutoff at 128 — exactly the reference notebook's
+      // `grid >= 128`, which is the convention the backend decodes against.
       //
-      // On the hollowing concern that made ts/all switch to Otsu: adaptive with
-      // THRESH_BINARY + C>0 marks a pixel white whenever it exceeds its local
-      // neighbourhood mean minus C, so inside a large UNIFORM region the local
-      // mean equals the pixel's own value and solid black interiors can get
-      // punched through. What makes CM's arrangement safe is that C is only 1
-      // (very mild) and it runs at FULL resolution, so any hollowed pixels are
-      // isolated specks that the INTER_AREA downsample averages back out before
-      // the final 128 cut. Adaptive applied to the already-downsampled image
-      // would NOT be safe — there's no averaging left to rescue it.
-      binFull = new cv.Mat();
-      cv.adaptiveThreshold(gray, binFull, 255, cv.ADAPTIVE_THRESH_GAUSSIAN_C, cv.THRESH_BINARY, 17, 1);
+      // adaptiveThreshold (what CM uses) was tried here and FAILS VISIBLY on
+      // this marker — confirmed on a real capture, not theory. With
+      // THRESH_BINARY + C>0 a pixel goes white whenever it exceeds its local
+      // neighbourhood mean minus C. Inside a large UNIFORM region every pixel
+      // deeper than ~blockSize/2 sees an entirely uniform neighbourhood, so
+      // mean == pixel and (pixel > mean - 1) is ALWAYS true: the whole interior
+      // flips white and only a thin rim near the edges survives. The alignment
+      // square is ~smallBlackSquareSize × alignmentMultiple (≈80px at full res)
+      // and the corner-code blocks ≈40px, both far wider than blockSize=17, so
+      // both hollow out. Downsampling does NOT rescue this — the inverted area
+      // is a whole region, not isolated specks, so INTER_AREA just averages
+      // white with white. Symptoms match the backend team's original report
+      // exactly: hollow alignment square, single-bit flips in both corners,
+      // elevated overall white-ratio.
+      //
+      // Why CM gets away with it and TS cannot: TS reads the corner codes back
+      // OUT of this grid to resolve the size letter (see decodeCornerFromGrid),
+      // so those blocks surviving binarisation is load-bearing here. CM takes
+      // its letter from the URL and never depends on them.
+      //
+      // Not Otsu either (the previous default): Otsu derives its cutoff from
+      // each frame's own histogram, and the aligned canvas includes the marker's
+      // thick black border whose frame-share varies per frame — so the same
+      // physical cell can binarise differently between frames. A fixed 128 is
+      // reproducible frame to frame.
       small = new cv.Mat();
-      cv.resize(binFull, small, new cv.Size(S, S), 0, 0, cv.INTER_AREA);
+      cv.resize(gray, small, new cv.Size(S, S), 0, 0, cv.INTER_AREA);
       bin = new cv.Mat();
       cv.threshold(small, bin, 128, 255, cv.THRESH_BINARY);
       const result: number[] = [];
@@ -878,7 +888,7 @@ const TSVanillaDetectionTestPage = () => {
           result.push(bin.ucharAt(row, col) > 128 ? 1 : 0);
       return result;
     } catch(e) { console.error('[Extract]', e); return null; }
-    finally { [mat,gray,binFull,small,bin].forEach(m => { try { m?.delete(); } catch(_){} }); }
+    finally { [mat,gray,small,bin].forEach(m => { try { m?.delete(); } catch(_){} }); }
   };
 
   // Independently decode a corner's 6-bit code from the EXACT grid array we're
