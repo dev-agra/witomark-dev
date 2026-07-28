@@ -518,7 +518,12 @@ const TSVanillaDetectionTestPage = () => {
     const ctx = c.getContext('2d')!;
     const img = ctx.createImageData(side, side);
     for (let i = 0; i < bits.length; i++) {
-      const v = bits[i] ? 0 : 255;
+      // bits are 1 = WHITE, 0 = BLACK (TS_FRONTEND_API.md, and what
+      // binarizeAndExtract produces: THRESH_BINARY maps bright→255→1).
+      // The previous rendering was `bits[i] ? 0 : 255`, which drew a 1 as
+      // black — i.e. the preview showed the grid inverted while the uploaded
+      // data was correct all along.
+      const v = bits[i] ? 255 : 0;
       const p = i * 4;
       img.data[p] = img.data[p + 1] = img.data[p + 2] = v;
       img.data[p + 3] = 255;
@@ -813,21 +818,29 @@ const TSVanillaDetectionTestPage = () => {
       mat = cv.matFromImageData(imgData);
       gray = new cv.Mat();
       cv.cvtColor(mat, gray, cv.COLOR_RGBA2GRAY);
-      // Global Otsu threshold, NOT adaptiveThreshold. adaptiveThreshold with
-      // THRESH_BINARY + C>0 sets a pixel white whenever it exceeds its local
-      // neighborhood mean minus C — inside any large UNIFORM region (the
-      // alignment square, the 3x3 corner-code blocks), the local mean equals
-      // the pixel's own value, so the condition (value > value - C) is always
-      // true: solid black interiors get hollowed out to white, edges survive.
-      // Root-caused from the backend team's read of a real capture (hollow
-      // alignment square, single-bit flips in both corners, elevated overall
-      // white-ratio) — confirmed here by inspecting the actual call. The
-      // reference notebook uses a plain global cutoff (`grid >= 128`), no
-      // adaptive thresholding, which this now matches.
+      // FIXED global cutoff at 128 — exactly what the reference notebook does
+      // (`grid >= 128`), which is the backend's source of truth for how these
+      // bits are meant to be derived.
+      //
+      // NOT adaptiveThreshold (which CM uses): with THRESH_BINARY + C>0 it
+      // marks a pixel white whenever it exceeds its local neighbourhood mean
+      // minus C, so inside any large UNIFORM region (the alignment square, the
+      // 3x3 corner-code blocks) the local mean equals the pixel's own value and
+      // the test is always true — solid black interiors get hollowed out to
+      // white while only edges survive. That was root-caused with the backend
+      // team from a real capture (hollow alignment square, single-bit flips in
+      // both corners, elevated white-ratio); don't reintroduce it.
+      //
+      // NOT Otsu either (what this used before): Otsu derives its cutoff from
+      // the histogram of THIS image, and the aligned canvas includes the
+      // marker's thick black border. How much of the frame that border occupies
+      // varies per frame, dragging the chosen cutoff around with it — so the
+      // same physical cell could binarise differently between frames. A fixed
+      // 128 is immune to that and is frame-to-frame reproducible.
       small = new cv.Mat();
       cv.resize(gray, small, new cv.Size(S, S), 0, 0, cv.INTER_AREA);
       bin = new cv.Mat();
-      cv.threshold(small, bin, 0, 255, cv.THRESH_BINARY | cv.THRESH_OTSU);
+      cv.threshold(small, bin, 128, 255, cv.THRESH_BINARY);
       const result: number[] = [];
       for (let row = BW; row < S - BW; row++)
         for (let col = BW; col < S - BW; col++)
