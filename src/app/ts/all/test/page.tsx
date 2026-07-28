@@ -230,6 +230,15 @@ const DEFAULT_MIN_PX    = 500;
 const DEFAULT_MAX_PX    = 700;
 const DEFAULT_TARGET_PX = 600;
 const GRID_FRAMES       = 20;
+// Ignore captures for this long after the detection loop starts. The camera's
+// autofocus/auto-exposure are still physically settling at that point:
+// applyConstraints() resolves when the constraint is ACCEPTED, not when the
+// lens has actually finished adjusting, so the first captures land soft or
+// mis-exposed. That showed up as frame #1 consistently being the worst of the
+// 20 (and the one frame whose bl/br corner decode disagreed with the rest).
+// Only applies to a fresh camera start — a re-scan reuses the already-settled
+// stream, so `loopStartRef` is deliberately NOT reset there.
+const WARMUP_MS = 600;
 // Longer side of the detection canvas the video is downscaled to before
 // OpenCV contour-finding. Aspect-ratio-preserving (see loop()/detectMarker) —
 // NOT a fixed 600x600 square, since real camera streams are essentially never
@@ -466,6 +475,9 @@ const TSVanillaDetectionTestPage = () => {
   // data in the debug log instead of having to guess at the cause again.
   const detectTickRef = useRef(0);
   const lastComponentCountRef = useRef(0);
+  // When the current camera stream's detection loop started — drives the
+  // AF/AE warm-up gate (see WARMUP_MS).
+  const loopStartRef = useRef(0);
   // Fill ratio of whatever ring got accepted, if any — direct confirmation of
   // the ring-completeness theory: a genuinely complete ring should log ~0.2-0.4
   // consistently; if a scan keeps producing bad extractions with this value
@@ -623,6 +635,10 @@ const TSVanillaDetectionTestPage = () => {
       if (mode) await track.applyConstraints({ advanced:[{focusMode:mode} as any] }).catch(()=>{});
     }
     isRunning.current = true;
+    // Start the AF/AE warm-up clock (see WARMUP_MS). Set here, on a fresh
+    // camera start, so a re-scan — which reuses the already-settled stream —
+    // sees a long-elapsed value and captures immediately with no extra delay.
+    loopStartRef.current = performance.now();
     if (animationFrameId.current) cancelAnimationFrame(animationFrameId.current);
     animationFrameId.current = requestAnimationFrame(loop);
   };
@@ -1123,7 +1139,7 @@ const TSVanillaDetectionTestPage = () => {
       }
       if (detection && detection.size >= minPxRef.current && detection.size <= maxPxRef.current) {
         consecutiveRef.current++;
-        if (consecutiveRef.current >= 2) {
+        if (consecutiveRef.current >= 2 && performance.now() - loopStartRef.current >= WARMUP_MS) {
           consecutiveRef.current = 0;
 
           // Draw the full-res frame NOW — this is the one tick that actually
@@ -1729,7 +1745,13 @@ const TSVanillaDetectionTestPage = () => {
 
               {Object.values(extractionImages).some(Boolean) && (
                 <div className="bg-white rounded-xl p-3 shadow-sm border border-gray-200">
-                  <p className="text-xs font-bold text-black mb-2">TS extraction details (last frame)</p>
+                  <p className="text-xs font-bold text-black mb-2">
+                    TS extraction details — frame 1 only
+                    <span className="block font-normal text-gray-500">
+                      One frame, not a summary: all {GRID_FRAMES} are extracted and majority-voted before
+                      upload, so a single weak frame here is outvoted rather than decisive.
+                    </span>
+                  </p>
                   <div className="grid grid-cols-2 gap-2">
                     {(
                       [
