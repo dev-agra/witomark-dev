@@ -266,6 +266,15 @@ const BORDER_EDGE_DARK_MIN = 0.8;
 // still separates them cleanly.
 const BORDER_EDGES_REQUIRED = 3;
 const BORDER_SAMPLES_PER_EDGE = 12;
+
+// Binarisation methods available in the debug panel — see binarizeAndExtract.
+type BinMode = 'cm' | 'adaptive-wide' | 'fixed128' | 'otsu';
+const BIN_MODES: Array<{ id: BinMode; label: string }> = [
+  { id: 'cm',            label: 'CM (adaptive 17)' },
+  { id: 'adaptive-wide', label: 'Adaptive (wide block)' },
+  { id: 'fixed128',      label: 'Fixed 128' },
+  { id: 'otsu',          label: 'Otsu' },
+];
 // Longer side of the detection canvas the video is downscaled to before
 // OpenCV contour-finding. Aspect-ratio-preserving (see loop()/detectMarker) —
 // NOT a fixed 600x600 square, since real camera streams are essentially never
@@ -510,6 +519,13 @@ const TSVanillaDetectionTestPage = () => {
   // field data instead of guessed — watch for a genuine marker that keeps
   // failing one specific edge (glare) vs a QR failing all four.
   const lastBorderRef = useRef<{ fracs: number[]; passed: number } | null>(null);
+
+  // Binarisation method — switchable so it can be A/B'd against real backend
+  // BER in one session instead of guessed at. See binarizeAndExtract for what
+  // each mode does and how each one fails. Default 'cm' = CM's exact pipeline.
+  const [binMode, setBinMode] = useState<BinMode>('cm');
+  const binModeRef = useRef<BinMode>('cm');
+  useEffect(() => { binModeRef.current = binMode; }, [binMode]);
   // Fill ratio of whatever ring got accepted, if any — direct confirmation of
   // the ring-completeness theory: a genuinely complete ring should log ~0.2-0.4
   // consistently; if a scan keeps producing bad extractions with this value
@@ -844,51 +860,74 @@ const TSVanillaDetectionTestPage = () => {
     const A  = sizeConfig.alignmentSize;
     const S  = sizeConfig.markerSize;
     const BW = sizeConfig.borderWidth;
-    let mat: any, gray: any, small: any, bin: any;
+    let mat: any, gray: any, binFull: any, small: any, bin: any;
     try {
       const imgData = aligned.getContext('2d', { willReadFrequently: true })!.getImageData(0, 0, A, A);
       mat = cv.matFromImageData(imgData);
       gray = new cv.Mat();
       cv.cvtColor(mat, gray, cv.COLOR_RGBA2GRAY);
-      // FIXED global cutoff at 128 — exactly the reference notebook's
-      // `grid >= 128`, which is the convention the backend decodes against.
+      // Binarisation is SWITCHABLE here (debug panel) because three plausible
+      // methods each fail differently on this marker and picking one blind has
+      // already cost several test cycles. Notes per mode:
       //
-      // adaptiveThreshold (what CM uses) was tried here and FAILS VISIBLY on
-      // this marker — confirmed on a real capture, not theory. With
-      // THRESH_BINARY + C>0 a pixel goes white whenever it exceeds its local
-      // neighbourhood mean minus C. Inside a large UNIFORM region every pixel
-      // deeper than ~blockSize/2 sees an entirely uniform neighbourhood, so
-      // mean == pixel and (pixel > mean - 1) is ALWAYS true: the whole interior
-      // flips white and only a thin rim near the edges survives. The alignment
-      // square is ~smallBlackSquareSize × alignmentMultiple (≈80px at full res)
-      // and the corner-code blocks ≈40px, both far wider than blockSize=17, so
-      // both hollow out. Downsampling does NOT rescue this — the inverted area
-      // is a whole region, not isolated specks, so INTER_AREA just averages
-      // white with white. Symptoms match the backend team's original report
-      // exactly: hollow alignment square, single-bit flips in both corners,
-      // elevated overall white-ratio.
+      // 'cm'      — CM's exact pipeline: adaptiveThreshold(block 17, C=1) on the
+      //             FULL-res gray, then INTER_AREA downsample of the BINARY
+      //             image, then a 128 re-threshold. The downsample-of-binary
+      //             step is the clever part: it makes the final cut a per-cell
+      //             MAJORITY VOTE of locally-decided pixels, which is far more
+      //             robust to uneven illumination than thresholding a blurred
+      //             gray. Its weakness is large UNIFORM regions: any pixel more
+      //             than ~blockSize/2 inside one sees a uniform neighbourhood,
+      //             so mean == pixel, (pixel > mean - 1) is always true, and the
+      //             region's interior flips white leaving only a rim. The
+      //             alignment square (smallBlackSquareSize × alignmentMultiple
+      //             ≈ 80px) and corner blocks (≈40px) both exceed 17 and hollow.
+      // 'adaptive-wide' — same as 'cm' but blockSize scaled ABOVE the largest
+      //             uniform feature, so no pixel ever sees a fully-uniform
+      //             neighbourhood and the hollowing cannot occur, while keeping
+      //             the local-decision + majority-vote behaviour. Costs some
+      //             adaptivity (bigger window = closer to global).
+      // 'fixed128'— reference notebook's plain `grid >= 128` on the downsampled
+      //             gray. Reproducible frame-to-frame, but has no defence
+      //             against a DC brightness shift: if the post-ECC noise field
+      //             sits mostly above 128 the whole grid reads white.
+      // 'otsu'    — per-frame Otsu on the downsampled gray. Adapts to overall
+      //             brightness, but derives its cutoff from THIS frame's
+      //             histogram — and the aligned canvas includes the marker's
+      //             thick black border, whose frame-share varies — so the same
+      //             physical cell can binarise differently between frames.
       //
-      // Why CM gets away with it and TS cannot: TS reads the corner codes back
-      // OUT of this grid to resolve the size letter (see decodeCornerFromGrid),
-      // so those blocks surviving binarisation is load-bearing here. CM takes
-      // its letter from the URL and never depends on them.
-      //
-      // Not Otsu either (the previous default): Otsu derives its cutoff from
-      // each frame's own histogram, and the aligned canvas includes the marker's
-      // thick black border whose frame-share varies per frame — so the same
-      // physical cell can binarise differently between frames. A fixed 128 is
-      // reproducible frame to frame.
+      // NOTE: none of this affects which LETTER is resolved. That happens in
+      // Stage 1 via sampleTwoCopies() on the perspective-warped image with its
+      // own threshold; decodeCornerFromGrid() reads these bits only for the
+      // diagnostic cross-check.
+      const mode = binModeRef.current;
       small = new cv.Mat();
-      cv.resize(gray, small, new cv.Size(S, S), 0, 0, cv.INTER_AREA);
       bin = new cv.Mat();
-      cv.threshold(small, bin, 128, 255, cv.THRESH_BINARY);
+      if (mode === 'cm' || mode === 'adaptive-wide') {
+        let blockSize = 17;
+        if (mode === 'adaptive-wide') {
+          // Must exceed the largest solid feature (the alignment square) so it
+          // can never fill the window. OpenCV requires an odd blockSize.
+          const sq = sizeConfig.smallBlackSquareSize * sizeConfig.alignmentMultiple;
+          blockSize = Math.max(3, Math.round(sq * 1.5) | 1);
+        }
+        binFull = new cv.Mat();
+        cv.adaptiveThreshold(gray, binFull, 255, cv.ADAPTIVE_THRESH_GAUSSIAN_C, cv.THRESH_BINARY, blockSize, 1);
+        cv.resize(binFull, small, new cv.Size(S, S), 0, 0, cv.INTER_AREA);
+        cv.threshold(small, bin, 128, 255, cv.THRESH_BINARY);
+      } else {
+        cv.resize(gray, small, new cv.Size(S, S), 0, 0, cv.INTER_AREA);
+        if (mode === 'otsu') cv.threshold(small, bin, 0, 255, cv.THRESH_BINARY | cv.THRESH_OTSU);
+        else cv.threshold(small, bin, 128, 255, cv.THRESH_BINARY);
+      }
       const result: number[] = [];
       for (let row = BW; row < S - BW; row++)
         for (let col = BW; col < S - BW; col++)
           result.push(bin.ucharAt(row, col) > 128 ? 1 : 0);
       return result;
     } catch(e) { console.error('[Extract]', e); return null; }
-    finally { [mat,gray,small,bin].forEach(m => { try { m?.delete(); } catch(_){} }); }
+    finally { [mat,gray,binFull,small,bin].forEach(m => { try { m?.delete(); } catch(_){} }); }
   };
 
   // Independently decode a corner's 6-bit code from the EXACT grid array we're
@@ -1330,7 +1369,7 @@ const TSVanillaDetectionTestPage = () => {
 
     // ── Stage 2: ECC align + binarise + extract, reusing the same captures ──
     setProcessingStage('extracting');
-    log(`stage 2: extracting ${cfg.markerSize - 2*cfg.borderWidth}×${cfg.markerSize - 2*cfg.borderWidth} grid from ${frames.length} frames…`);
+    log(`stage 2: extracting ${cfg.markerSize - 2*cfg.borderWidth}×${cfg.markerSize - 2*cfg.borderWidth} grid from ${frames.length} frames… binarisation=${binModeRef.current}`);
     const allBinaryArrays: number[][] = [];
     const side = cfg.markerSize - 2 * cfg.borderWidth;
     let cornerAgreeCount = 0;
@@ -1796,6 +1835,33 @@ const TSVanillaDetectionTestPage = () => {
                   </label>
                 </div>
               )}
+
+              {/* Binarisation A/B — change, then Scan Again, and compare the
+                  Binarised thumbnail + the BER in the auth response above.
+                  Each mode fails differently on this marker; see
+                  binarizeAndExtract for the per-mode reasoning. */}
+              <div className="bg-white rounded-xl p-3 shadow-sm border border-gray-200">
+                <p className="text-xs font-bold text-black mb-2">Binarisation method</p>
+                <div className="grid grid-cols-2 gap-1.5">
+                  {BIN_MODES.map((m) => (
+                    <button
+                      key={m.id}
+                      onClick={() => setBinMode(m.id)}
+                      className={`text-[11px] py-1.5 px-2 rounded border ${
+                        binMode === m.id
+                          ? 'bg-black text-white border-black font-bold'
+                          : 'bg-white text-black border-gray-300'
+                      }`}
+                    >
+                      {m.label}
+                    </button>
+                  ))}
+                </div>
+                <p className="text-[10px] text-gray-500 mt-2">
+                  Applies on the next scan. Compare the Binarised image and BER between modes —
+                  lower BER wins. Does not affect letter resolution (that uses its own threshold).
+                </p>
+              </div>
 
               <div className="bg-white rounded-xl p-3 shadow-sm border border-gray-200">
                 <p className="text-xs font-bold text-black mb-2">Detection range</p>
