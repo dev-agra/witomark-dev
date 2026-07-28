@@ -239,6 +239,33 @@ const GRID_FRAMES       = 20;
 // Only applies to a fresh camera start — a re-scan reuses the already-settled
 // stream, so `loopStartRef` is deliberately NOT reset there.
 const WARMUP_MS = 600;
+
+// ─── Border-ring probe (uniqueness gate) ─────────────────────────────────────
+// The nested 1:7 inner-square check ALONE cannot tell our marker apart from a
+// QR code, and that's structural rather than bad luck: a QR of version V is
+// (17 + 4V) modules across with 7-module finder patterns, so V=8 gives
+// 7/49 = EXACTLY 1/7 — a dead-on match for our expected ratio, with roughly
+// V6–V14 landing inside the ±50% tolerance. A QR's dark modules also
+// flood-fill into one large ~square blob, so every other gate passes too, and
+// its finder pattern is a genuine nested darker square. Hence: false positives
+// on QR codes.
+//
+// What actually distinguishes our marker is that its border is a CONTINUOUS
+// SOLID ring. A QR's perimeter is alternating light/dark modules, so sampling
+// along it comes back ~half light. Probing the border is cheap (a few dozen
+// pixel reads, no extra passes) and needs no per-letter knowledge, since
+// borderWidth/markerSize is ~8.4-8.6% for every size letter a–t.
+//
+// Inset to the border's mid-thickness (~half of 8.6%).
+const BORDER_PROBE_INSET = 0.043;
+// Fraction of samples along ONE edge that must read dark for that edge to pass.
+const BORDER_EDGE_DARK_MIN = 0.8;
+// How many of the 4 edges must pass. Deliberately 3, not 4: glare or motion
+// blur can wash out a single edge of a genuine marker, and demanding all four
+// would turn that into a false NEGATIVE. A QR fails on all four, so 3-of-4
+// still separates them cleanly.
+const BORDER_EDGES_REQUIRED = 3;
+const BORDER_SAMPLES_PER_EDGE = 12;
 // Longer side of the detection canvas the video is downscaled to before
 // OpenCV contour-finding. Aspect-ratio-preserving (see loop()/detectMarker) —
 // NOT a fixed 600x600 square, since real camera streams are essentially never
@@ -478,6 +505,11 @@ const TSVanillaDetectionTestPage = () => {
   // When the current camera stream's detection loop started — drives the
   // AF/AE warm-up gate (see WARMUP_MS).
   const loopStartRef = useRef(0);
+  // Per-edge dark fractions from the last border-ring probe. Logged rather
+  // than only gated on, so the 3-of-4 threshold can be tuned against real
+  // field data instead of guessed — watch for a genuine marker that keeps
+  // failing one specific edge (glare) vs a QR failing all four.
+  const lastBorderRef = useRef<{ fracs: number[]; passed: number } | null>(null);
   // Fill ratio of whatever ring got accepted, if any — direct confirmation of
   // the ring-completeness theory: a genuinely complete ring should log ~0.2-0.4
   // consistently; if a scan keeps producing bad extractions with this value
@@ -812,33 +844,32 @@ const TSVanillaDetectionTestPage = () => {
     const A  = sizeConfig.alignmentSize;
     const S  = sizeConfig.markerSize;
     const BW = sizeConfig.borderWidth;
-    let mat: any, gray: any, small: any, bin: any;
+    let mat: any, gray: any, binFull: any, small: any, bin: any;
     try {
       const imgData = aligned.getContext('2d', { willReadFrequently: true })!.getImageData(0, 0, A, A);
       mat = cv.matFromImageData(imgData);
       gray = new cv.Mat();
       cv.cvtColor(mat, gray, cv.COLOR_RGBA2GRAY);
-      // FIXED global cutoff at 128 — exactly what the reference notebook does
-      // (`grid >= 128`), which is the backend's source of truth for how these
-      // bits are meant to be derived.
+      // Byte-for-byte the PROVEN CM pipeline
+      // (src/app/cm/[fingerprintId]/[markerSizeLetter]/page.tsx): adaptive
+      // threshold at FULL alignmentSize resolution → INTER_AREA downsample to
+      // markerSize → fixed 128 re-threshold. The ORDER is the important part
+      // and is easy to get wrong: adaptive runs on the full-res gray, and it's
+      // the ADAPTIVE OUTPUT (binFull) that gets downsampled, not the gray.
       //
-      // NOT adaptiveThreshold (which CM uses): with THRESH_BINARY + C>0 it
-      // marks a pixel white whenever it exceeds its local neighbourhood mean
-      // minus C, so inside any large UNIFORM region (the alignment square, the
-      // 3x3 corner-code blocks) the local mean equals the pixel's own value and
-      // the test is always true — solid black interiors get hollowed out to
-      // white while only edges survive. That was root-caused with the backend
-      // team from a real capture (hollow alignment square, single-bit flips in
-      // both corners, elevated white-ratio); don't reintroduce it.
-      //
-      // NOT Otsu either (what this used before): Otsu derives its cutoff from
-      // the histogram of THIS image, and the aligned canvas includes the
-      // marker's thick black border. How much of the frame that border occupies
-      // varies per frame, dragging the chosen cutoff around with it — so the
-      // same physical cell could binarise differently between frames. A fixed
-      // 128 is immune to that and is frame-to-frame reproducible.
+      // On the hollowing concern that made ts/all switch to Otsu: adaptive with
+      // THRESH_BINARY + C>0 marks a pixel white whenever it exceeds its local
+      // neighbourhood mean minus C, so inside a large UNIFORM region the local
+      // mean equals the pixel's own value and solid black interiors can get
+      // punched through. What makes CM's arrangement safe is that C is only 1
+      // (very mild) and it runs at FULL resolution, so any hollowed pixels are
+      // isolated specks that the INTER_AREA downsample averages back out before
+      // the final 128 cut. Adaptive applied to the already-downsampled image
+      // would NOT be safe — there's no averaging left to rescue it.
+      binFull = new cv.Mat();
+      cv.adaptiveThreshold(gray, binFull, 255, cv.ADAPTIVE_THRESH_GAUSSIAN_C, cv.THRESH_BINARY, 17, 1);
       small = new cv.Mat();
-      cv.resize(gray, small, new cv.Size(S, S), 0, 0, cv.INTER_AREA);
+      cv.resize(binFull, small, new cv.Size(S, S), 0, 0, cv.INTER_AREA);
       bin = new cv.Mat();
       cv.threshold(small, bin, 128, 255, cv.THRESH_BINARY);
       const result: number[] = [];
@@ -847,7 +878,7 @@ const TSVanillaDetectionTestPage = () => {
           result.push(bin.ucharAt(row, col) > 128 ? 1 : 0);
       return result;
     } catch(e) { console.error('[Extract]', e); return null; }
-    finally { [mat,gray,small,bin].forEach(m => { try { m?.delete(); } catch(_){} }); }
+    finally { [mat,gray,binFull,small,bin].forEach(m => { try { m?.delete(); } catch(_){} }); }
   };
 
   // Independently decode a corner's 6-bit code from the EXACT grid array we're
@@ -1018,6 +1049,39 @@ const TSVanillaDetectionTestPage = () => {
       const outerSide = (sW + sH) / 2;
       if (outerSide < minPxScaled || outerSide > maxPxScaled * 3) continue;
 
+      // ── Border-ring probe: the actual uniqueness gate (see the constants
+      //    above for why the 1:7 nested check can't do this job alone).
+      //    Walks each of the four edges at the border's mid-thickness and
+      //    requires them to read as a continuous solid dark frame.
+      const bq = [outer.tl, outer.tr, outer.br, outer.bl];
+      const bqPoint = (u: number, v: number) => ({
+        x: (1 - u) * (1 - v) * bq[0].x + u * (1 - v) * bq[1].x + u * v * bq[2].x + (1 - u) * v * bq[3].x,
+        y: (1 - u) * (1 - v) * bq[0].y + u * (1 - v) * bq[1].y + u * v * bq[2].y + (1 - u) * v * bq[3].y,
+      });
+      const edgeDarkFrac = (edge: 0 | 1 | 2 | 3) => {
+        let dark = 0, total = 0;
+        for (let s = 0; s < BORDER_SAMPLES_PER_EDGE; s++) {
+          // Span 0.1..0.9 rather than 0..1 — the extreme ends are the corners
+          // themselves, where a slightly-off corner estimate would sample
+          // outside the marker and produce spurious "light" readings.
+          const t = 0.1 + (0.8 * s) / (BORDER_SAMPLES_PER_EDGE - 1);
+          const p =
+            edge === 0 ? bqPoint(t, BORDER_PROBE_INSET) :            // top
+            edge === 1 ? bqPoint(1 - BORDER_PROBE_INSET, t) :        // right
+            edge === 2 ? bqPoint(t, 1 - BORDER_PROBE_INSET) :        // bottom
+                         bqPoint(BORDER_PROBE_INSET, t);             // left
+          const px = Math.round(p.x), py = Math.round(p.y);
+          if (px < 0 || px >= w || py < 0 || py >= h) continue;
+          total++;
+          if (gray[py * w + px] < threshold) dark++;
+        }
+        return total ? dark / total : 0;
+      };
+      const edgeFracs = [0, 1, 2, 3].map((e) => edgeDarkFrac(e as 0 | 1 | 2 | 3));
+      const edgesPassed = edgeFracs.filter((f) => f >= BORDER_EDGE_DARK_MIN).length;
+      lastBorderRef.current = { fracs: edgeFracs, passed: edgesPassed };
+      if (edgesPassed < BORDER_EDGES_REQUIRED) continue;
+
       // Diagnostic only — NOT a gate. A complete ring fills ~31% of its own
       // bounding box (borderWidth/markerSize is ~8.4-8.6% for every letter),
       // so a much lower value hints the ring flood-filled incomplete (a side
@@ -1131,7 +1195,9 @@ const TSVanillaDetectionTestPage = () => {
       detectTickRef.current++;
       if (detectTickRef.current % 30 === 0) {
         const fr = lastFillRatioRef.current;
-        log(`detect: ${detectMs.toFixed(1)}ms · components=${lastComponentCountRef.current} · fillRatio=${fr !== null ? fr.toFixed(2) : '—'} · detW×H=${dc.width}×${dc.height}`);
+        const bd = lastBorderRef.current;
+        const border = bd ? `${bd.passed}/4 [${bd.fracs.map((f) => f.toFixed(2)).join(' ')}]` : '—';
+        log(`detect: ${detectMs.toFixed(1)}ms · components=${lastComponentCountRef.current} · fillRatio=${fr !== null ? fr.toFixed(2) : '—'} · border=${border} · detW×H=${dc.width}×${dc.height}`);
       }
       if (overlayCtx) {
         overlayCtx.clearRect(0, 0, overlayRef.current!.width, overlayRef.current!.height);
