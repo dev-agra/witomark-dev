@@ -226,6 +226,21 @@ function eccGrayToCanvas(gray: Float32Array, W: number, H: number): HTMLCanvasEl
   return out;
 }
 
+// Requested camera capture resolution (square "ideal"; the browser picks the
+// closest mode the hardware supports). Detection always downsamples to
+// DETECTION_MAX below regardless of this, so this value does NOT change
+// detection cost — what it controls is CAPTURE quality, i.e. how many real
+// pixels the uploaded fingerprint grid is read from.
+const CAMERA_IDEAL_PX = 1080;
+
+// Expected marker size, in NATIVE camera pixels. These are STARTING VALUES —
+// override them live from the debug panel's Detection range inputs.
+//
+// Heads-up: they're in native px, so they're coupled to CAMERA_IDEAL_PX above.
+// These defaults were calibrated at 3000px capture; at a given scanning
+// distance the marker occupies a roughly fixed FRACTION of the frame (~17-23%),
+// so at 1080px capture the equivalent window is around 180-250px. Tune in the
+// debug panel and read the "Median detected size" line to see where you land.
 const DEFAULT_MIN_PX    = 500;
 const DEFAULT_MAX_PX    = 700;
 const DEFAULT_TARGET_PX = 600;
@@ -459,6 +474,12 @@ const TSVanillaDetectionTestPage = () => {
   // the single-frame extractionImages above) since toDataURL() on 20 canvases
   // isn't free.
   const [allFramesDebug, setAllFramesDebug] = useState<Array<{ captured: string; aligned: string; orientation: number }>>([]);
+  // The perspective-warp output, BEFORE orientation correction. The shared
+  // ExtractionImages shape (debug-context) has five fixed slots and no room for
+  // it, and that type is shared with QR/DM — so this one stage is held locally
+  // rather than widening a shared type for a single consumer. Gives us the same
+  // four pipeline stages CM shows: captured → perspective → oriented → ECC.
+  const [perspectiveUrl, setPerspectiveUrl] = useState<string | null>(null);
 
   // The EXACT JSON body sent to /fingerprints/ts-authentication/ on the last
   // scan — captured for the debug panel so a real request can be exported and
@@ -560,21 +581,33 @@ const TSVanillaDetectionTestPage = () => {
   };
 
   // Flat 0/1 grid → a black/white preview image (for the debug extraction grid).
+  // Renders the extracted bits at an INTEGER scale factor. Rendering 1 bit = 1
+  // pixel (as this used to) produces a ~96×96 image that the browser then
+  // upscales by a FRACTIONAL ratio to fill its grid cell — with
+  // `imageRendering: pixelated` that's nearest-neighbour, so some cells get 1
+  // screen pixel and others 2, which on a high-frequency noise field reads as
+  // stripes/dashes. That moiré is a display artifact and was being mistaken for
+  // bad binarisation. At an integer scale every cell is exactly SCALE×SCALE px,
+  // so the pattern is faithful.
+  const BITS_PREVIEW_SCALE = 4;
   const bitsToDataURL = (bits: number[], side: number): string => {
+    const k = BITS_PREVIEW_SCALE;
+    const dim = side * k;
     const c = document.createElement('canvas');
-    c.width = side; c.height = side;
+    c.width = dim; c.height = dim;
     const ctx = c.getContext('2d')!;
-    const img = ctx.createImageData(side, side);
-    for (let i = 0; i < bits.length; i++) {
-      // bits are 1 = WHITE, 0 = BLACK (TS_FRONTEND_API.md, and what
-      // binarizeAndExtract produces: THRESH_BINARY maps bright→255→1).
-      // The previous rendering was `bits[i] ? 0 : 255`, which drew a 1 as
-      // black — i.e. the preview showed the grid inverted while the uploaded
-      // data was correct all along.
-      const v = bits[i] ? 255 : 0;
-      const p = i * 4;
-      img.data[p] = img.data[p + 1] = img.data[p + 2] = v;
-      img.data[p + 3] = 255;
+    const img = ctx.createImageData(dim, dim);
+    for (let y = 0; y < dim; y++) {
+      const sy = (y / k) | 0;
+      for (let x = 0; x < dim; x++) {
+        const sx = (x / k) | 0;
+        // bits are 1 = WHITE, 0 = BLACK (TS_FRONTEND_API.md, and what
+        // binarizeAndExtract produces: THRESH_BINARY maps bright→255→1).
+        const v = bits[sy * side + sx] ? 255 : 0;
+        const p = (y * dim + x) * 4;
+        img.data[p] = img.data[p + 1] = img.data[p + 2] = v;
+        img.data[p + 3] = 255;
+      }
     }
     ctx.putImageData(img, 0, 0);
     return c.toDataURL();
@@ -699,7 +732,7 @@ const TSVanillaDetectionTestPage = () => {
   const startCamera = async () => {
     try {
       log('requesting camera permission…');
-      const initial = await navigator.mediaDevices.getUserMedia({ video: { facingMode:'environment', width:{ideal:3000}, height:{ideal:3000} } });
+      const initial = await navigator.mediaDevices.getUserMedia({ video: { facingMode:'environment', width:{ideal:CAMERA_IDEAL_PX}, height:{ideal:CAMERA_IDEAL_PX} } });
       log('initial stream granted — enumerating devices');
       const allDevices = await navigator.mediaDevices.enumerateDevices();
       const videoInputs = allDevices.filter(d => d.kind==='videoinput');
@@ -719,7 +752,7 @@ const TSVanillaDetectionTestPage = () => {
       setSelectedCameraId(initialChoice);
       setBestCameraId(initialChoice);
       const stream = chosenId
-        ? await navigator.mediaDevices.getUserMedia({ video: { deviceId:{exact:chosenId}, width:{ideal:3000}, height:{ideal:3000} } })
+        ? await navigator.mediaDevices.getUserMedia({ video: { deviceId:{exact:chosenId}, width:{ideal:CAMERA_IDEAL_PX}, height:{ideal:CAMERA_IDEAL_PX} } })
         : initial;
       log('camera stream attached — waiting for video metadata');
       const video = videoRef.current!;
@@ -743,7 +776,7 @@ const TSVanillaDetectionTestPage = () => {
       if (animationFrameId.current) cancelAnimationFrame(animationFrameId.current);
       activeTrackRef.current?.stop();
       (videoRef.current?.srcObject as MediaStream | null)?.getTracks().forEach(t => t.stop());
-      const stream = await navigator.mediaDevices.getUserMedia({ video: { deviceId:{exact:deviceId}, width:{ideal:3000}, height:{ideal:3000} } });
+      const stream = await navigator.mediaDevices.getUserMedia({ video: { deviceId:{exact:deviceId}, width:{ideal:CAMERA_IDEAL_PX}, height:{ideal:CAMERA_IDEAL_PX} } });
       setSelectedCameraId(deviceId);
       const video = videoRef.current!;
       video.srcObject = stream;
@@ -1405,9 +1438,12 @@ const TSVanillaDetectionTestPage = () => {
           captured: capturedUrl,
           reference: referenceCanvasRef.current?.toDataURL() ?? undefined,
           aligned: aligned.toDataURL(),
+          // NOTE: this shared slot is named `extracted` (QR's naming), but for
+          // TS it holds the ORIENTED stage — labelled correctly in the render.
           extracted: oriented.toDataURL(),
           binarised: bitsToDataURL(bits, side),
         });
+        setPerspectiveUrl(corrected.toDataURL());
         setCornerDebugUrl(drawCornerDebugOverlay(aligned, cfg));
         debugCaptured = true;
       }
@@ -1537,6 +1573,7 @@ const TSVanillaDetectionTestPage = () => {
     setProcessingStage('resolving');
     setErrorMsg(null);
     setExtractionImages({});
+    setPerspectiveUrl(null);
     setAllFramesDebug([]);
     setCornerCheck(null);
     setCornerDebugUrl(null);
@@ -1901,27 +1938,31 @@ const TSVanillaDetectionTestPage = () => {
               {Object.values(extractionImages).some(Boolean) && (
                 <div className="bg-white rounded-xl p-3 shadow-sm border border-gray-200">
                   <p className="text-xs font-bold text-black mb-2">
-                    TS extraction details — frame 1 only
+                    Pipeline · frame 1
                     <span className="block font-normal text-gray-500">
-                      One frame, not a summary: all {GRID_FRAMES} are extracted and majority-voted before
-                      upload, so a single weak frame here is outvoted rather than decisive.
+                      Stages 1-4 are each step&apos;s output in order, so a break shows up at the stage that
+                      caused it. One frame, not a summary: all {GRID_FRAMES} are extracted and majority-voted
+                      before upload, so a single weak frame is outvoted rather than decisive.
                     </span>
                   </p>
                   <div className="grid grid-cols-2 gap-2">
                     {(
                       [
-                        ["Captured", extractionImages.captured],
-                        ["Reference", extractionImages.reference],
-                        ["Aligned", extractionImages.aligned],
-                        ["Extracted", extractionImages.extracted],
-                        ["Binarised", extractionImages.binarised],
+                        // Pipeline order, matching CM's debug panel:
+                        // raw crop → perspective warp → orientation → ECC align.
+                        ["1 · Captured (cropped)", extractionImages.captured],
+                        [`2 · Perspective${cfgRef.current ? ` (${cfgRef.current.alignmentSize}px)` : ''}`, perspectiveUrl ?? undefined],
+                        ["3 · Oriented", extractionImages.extracted],
+                        ["4 · ECC aligned", extractionImages.aligned],
+                        ["Reference (ECC target)", extractionImages.reference],
+                        ["Binarised grid (uploaded)", extractionImages.binarised],
                       ] as [string, string | undefined][]
                     ).map(([label, src]) => (
                       <div key={label}>
                         <p className="text-[10px] text-gray-500 mb-1">{label}</p>
                         {src ? (
                           /* eslint-disable-next-line @next/next/no-img-element */
-                          <img src={src} alt={label} className="w-full rounded border border-gray-100" style={{ imageRendering: 'pixelated' }} />
+                          <img src={src} alt={label} className="w-full rounded border border-gray-100" />
                         ) : <div className="w-full aspect-square rounded bg-gray-100" />}
                       </div>
                     ))}
@@ -1951,9 +1992,9 @@ const TSVanillaDetectionTestPage = () => {
                       <div key={i} className="space-y-1">
                         <p className="text-[9px] text-gray-500 text-center">#{i + 1} · rot{f.orientation}</p>
                         {/* eslint-disable-next-line @next/next/no-img-element */}
-                        <img src={f.captured} alt={`Frame ${i + 1} captured`} className="w-full rounded border border-gray-100" style={{ imageRendering: 'pixelated' }} />
+                        <img src={f.captured} alt={`Frame ${i + 1} captured`} className="w-full rounded border border-gray-100" />
                         {/* eslint-disable-next-line @next/next/no-img-element */}
-                        <img src={f.aligned} alt={`Frame ${i + 1} aligned`} className="w-full rounded border border-gray-100" style={{ imageRendering: 'pixelated' }} />
+                        <img src={f.aligned} alt={`Frame ${i + 1} aligned`} className="w-full rounded border border-gray-100" />
                       </div>
                     ))}
                   </div>
@@ -1971,7 +2012,7 @@ const TSVanillaDetectionTestPage = () => {
                 <div className="bg-white rounded-xl p-3 shadow-sm border border-gray-200">
                   <p className="text-xs font-bold text-black mb-2">Corner-code sample boxes (red) · frame 1, ECC-aligned</p>
                   {/* eslint-disable-next-line @next/next/no-img-element */}
-                  <img src={cornerDebugUrl} alt="Corner boxes" className="w-full rounded border border-gray-100" style={{ imageRendering: 'pixelated' }} />
+                  <img src={cornerDebugUrl} alt="Corner boxes" className="w-full rounded border border-gray-100" />
                 </div>
               )}
 
