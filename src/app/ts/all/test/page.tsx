@@ -469,6 +469,17 @@ const TSVanillaDetectionTestPage = () => {
   const [idealPxOverride, setIdealPxOverride] = useState(DEFAULT_TARGET_PX);
   const [maxPxOverride, setMaxPxOverride] = useState(DEFAULT_MAX_PX);
 
+  // Minimum gap, in ms, between actual detection runs (the dctx draw +
+  // getImageData + detectMarker work in loop()). NOT previously a real
+  // setting — the loop runs on requestAnimationFrame and detected on every
+  // single tick, uncapped. This throttle is new: it lets detection cadence be
+  // tested independently of display refresh rate. 30ms is the starting default
+  // to test around, not a prior measured value.
+  const DETECT_INTERVAL_DEFAULT_MS = 30;
+  const [detectIntervalMs, setDetectIntervalMs] = useState(DETECT_INTERVAL_DEFAULT_MS);
+  const detectIntervalRef = useRef(DETECT_INTERVAL_DEFAULT_MS);
+  const lastDetectAtRef = useRef(0);
+
   // Classifies the current status==='error' card into one of the 3 branded
   // error variants (Invalid Dense Code / Unstable Internet / Something went
   // wrong) — set alongside each setErrorMsg call.
@@ -1316,6 +1327,17 @@ const TSVanillaDetectionTestPage = () => {
 
     const dc = detectionCanvasRef.current, dctx = detectionCtxRef.current;
     if (!dc || !dctx) { animationFrameId.current = requestAnimationFrame(loop); return; }
+
+    // Detection-interval throttle (debug-panel tunable). rAF fires at display
+    // refresh rate, which is unrelated to how often we actually need to run
+    // detection — skip the draw+getImageData+detectMarker work entirely on
+    // ticks that arrive before the interval has elapsed, just re-schedule.
+    const nowMs = performance.now();
+    if (nowMs - lastDetectAtRef.current < detectIntervalRef.current) {
+      animationFrameId.current = requestAnimationFrame(loop); return;
+    }
+    lastDetectAtRef.current = nowMs;
+
     const detScale = Math.min(DETECTION_MAX / video.videoWidth, DETECTION_MAX / video.videoHeight);
     const detW = Math.round(video.videoWidth * detScale), detH = Math.round(video.videoHeight * detScale);
     if (dc.width !== detW || dc.height !== detH) { dc.width = detW; dc.height = detH; }
@@ -1976,6 +1998,25 @@ const TSVanillaDetectionTestPage = () => {
                       className="w-full text-xs border border-gray-300 rounded px-2 py-1 text-black" />
                   </label>
                 </div>
+              </div>
+
+              <div className="bg-white rounded-xl p-3 shadow-sm border border-gray-200">
+                <p className="text-xs font-bold text-black mb-2">Detection interval</p>
+                <label className="block">
+                  <span className="text-[10px] text-gray-500 block mb-0.5">Min gap between detection runs</span>
+                  <select value={detectIntervalMs}
+                    onChange={(e) => { const v = Number(e.target.value); setDetectIntervalMs(v); detectIntervalRef.current = v; }}
+                    className="w-full text-xs border border-gray-300 rounded px-2 py-1.5 text-black">
+                    {Array.from({ length: 17 }, (_, i) => 20 + i * 10).map((ms) => (
+                      <option key={ms} value={ms}>{ms}ms</option>
+                    ))}
+                  </select>
+                </label>
+                <p className="text-[10px] text-gray-500 mt-2">
+                  Applies immediately, mid-scan. Not tied to display refresh rate — rAF still fires every tick, but
+                  the draw+detect work is skipped until this many ms have passed since the last run. Lower = more
+                  attempts/sec (higher CPU); higher = fewer attempts/sec (lower CPU, slower to react to framing).
+                </p>
               </div>
 
               {authResponse && (
