@@ -282,6 +282,41 @@ const BORDER_EDGE_DARK_MIN = 0.8;
 const BORDER_EDGES_REQUIRED = 3;
 const BORDER_SAMPLES_PER_EDGE = 12;
 
+// ─── Inner alignment-square size gate ────────────────────────────────────────
+// Size of the inner alignment square relative to the marker's OUTER side.
+//
+// The REAL value, computed from src/constants/cm.ts
+// (smallBlackSquareSize / markerSize) across all 20 letters, is 0.168-0.177 —
+// mean 0.1725, i.e. about 1:5.8. The old code used 14/98 = 0.1429 (1:7), which
+// matches NO letter in the table; its origin is unknown and it was inherited
+// verbatim from CM. Centring on 0.1429 left the genuine square sitting ~1.2×
+// above the expected value, so the usable window was lopsided: only 1.25×
+// headroom before rejection above, but 2.4× below.
+//
+// A band expressed as "1:6 to 1:8" would REJECT EVERY LETTER — the real square
+// is larger than 1/6 (1:5.67 at the extreme), so 1/6 is already past the top of
+// the real range. Any band must contain ~0.168-0.177.
+// Accepted band, expressed directly as the ratio it represents: the square must
+// be between 1/7 and 1/5 of the marker's outer side. Written as explicit bounds
+// rather than centre±tolerance so the code reads as the intent ("1:5 to 1:7").
+//
+// Contains all 20 letters (0.168-0.177) with margin: ~15% shrink allowed at the
+// small end, ~13% growth at the large end.
+//
+// Big tightening vs what came before: the old 14/98 ±50% accepted 0.071-0.214,
+// which let QR versions 4 THROUGH 20 pass (17 of 40). This admits only V5-V7.
+// It CANNOT exclude QR entirely — V6's finder/total is 0.171, essentially
+// identical to our real 0.172, so no band that keeps real markers can reject
+// V6. The border-ring probe above is what actually separates those.
+//
+// TUNING RISK: the ~13% upper margin is the tight side. Flood-fill merges the
+// alignment square with any touching interior noise, which inflates its measured
+// bbox — if that exceeds 1/5 the square is rejected, no inner match is found,
+// and the whole frame is lost. Watch hit rate, and the `inner=` value logged per
+// detection (it reports the ratio actually measured) before tightening further.
+const INNER_RATIO_MIN = 1 / 7;   // 0.1429
+const INNER_RATIO_MAX = 1 / 5;   // 0.2000
+
 // Binarisation methods available in the debug panel — see binarizeAndExtract.
 type BinMode = 'cm' | 'adaptive-wide' | 'fixed128' | 'otsu';
 const BIN_MODES: Array<{ id: BinMode; label: string }> = [
@@ -324,7 +359,8 @@ const LETTER_OUT = 70 * 8;
 // it as the marker's own black ring. Thresholding only marks genuinely dark
 // pixels as foreground, so a light card can't become a candidate at all.
 //
-// The nested inner-square match (1/7 ratio, 14/98 — the marker's own geometry)
+// The nested inner-square match (see INNER_RATIO — the marker's real geometry,
+// ~0.1725 / 1:5.8, NOT the 14/98 the OpenCV path assumed)
 // is REQUIRED here, not optional, exactly like the OpenCV path always required
 // it — an earlier version of this detector treated the inner match as
 // orientation-only decoration and would accept any correctly-sized dark blob
@@ -540,6 +576,11 @@ const TSVanillaDetectionTestPage = () => {
   // field data instead of guessed — watch for a genuine marker that keeps
   // failing one specific edge (glare) vs a QR failing all four.
   const lastBorderRef = useRef<{ fracs: number[]; passed: number } | null>(null);
+  // Measured square:marker ratio of the accepted inner square. Logged so the
+  // INNER_RATIO_MIN/MAX band can be calibrated against where real markers
+  // actually land, rather than guessed at — the geometry says 0.168-0.177, but
+  // what matters is the value after blur/thresholding/partial merging.
+  const lastInnerRatioRef = useRef<number | null>(null);
 
   // Binarisation method — switchable so it can be A/B'd against real backend
   // BER in one session instead of guessed at. See binarizeAndExtract for what
@@ -1171,27 +1212,38 @@ const TSVanillaDetectionTestPage = () => {
       // interior noise. Logged, not enforced, so it can't cause misses.
       lastFillRatioRef.current = outer.size / (outerSide * outerSide);
 
-      // INNER alignment square — largest component matching the ~1/7 ratio
-      // (14/98, the marker's own geometry) that's nested inside the outer.
+      // INNER alignment square — largest component matching the real
+      // ~0.1725 (1:5.8) size ratio that's nested inside the outer.
       // `comps` is sorted by size descending, so the FIRST match is the
       // largest — the same selection rule as the OpenCV path (which iterated
       // area-sorted quads and took the first fit). Note the OpenCV version's
       // extra "inner centre pixel must be dark" check is satisfied here by
       // construction: every component IS dark (bin[i]=1 means gray < Otsu).
-      const expInner = outerSide * (14 / 98);
+      // The gate is on square-side : marker-outer-side — see
+      // INNER_RATIO_MIN/MAX. Compared as a RATIO rather than an absolute pixel
+      // size so it is scale-invariant: the marker appears at different pixel
+      // sizes with camera distance, and only a length:length ratio holds across
+      // that. (A perimeter:area comparison would not — it carries units of
+      // 1/length and drifts with marker size.)
       let candidate: VanillaComponent | null = null;
+      let candidateRatio = 0;
       for (const c of comps) {
         if (c === outer) continue;
         const cw = c.maxX - c.minX, ch = c.maxY - c.minY;
-        const iSide = (cw + ch) / 2;
-        if (iSide < expInner * 0.5 || iSide > expInner * 1.5) continue;
+        const iRatio = ((cw + ch) / 2) / outerSide;
+        if (iRatio < INNER_RATIO_MIN || iRatio > INNER_RATIO_MAX) continue;
         const icx = (c.minX + c.maxX) / 2, icy = (c.minY + c.maxY) / 2;
         if (icx < outer.minX || icx > outer.maxX || icy < outer.minY || icy > outer.maxY) continue;
         candidate = c;
+        candidateRatio = iRatio;
         break;
       }
 
-      if (candidate) { ring = outer; inner = candidate; break; }
+      if (candidate) {
+        ring = outer; inner = candidate;
+        lastInnerRatioRef.current = candidateRatio;
+        break;
+      }
       // else: this dark blob has no matching inner square — not our marker,
       // keep looking at the next-largest candidate.
     }
@@ -1279,7 +1331,9 @@ const TSVanillaDetectionTestPage = () => {
         const fr = lastFillRatioRef.current;
         const bd = lastBorderRef.current;
         const border = bd ? `${bd.passed}/4 [${bd.fracs.map((f) => f.toFixed(2)).join(' ')}]` : '—';
-        log(`detect: ${detectMs.toFixed(1)}ms · components=${lastComponentCountRef.current} · fillRatio=${fr !== null ? fr.toFixed(2) : '—'} · border=${border} · detW×H=${dc.width}×${dc.height}`);
+        const ir = lastInnerRatioRef.current;
+        const innerTxt = ir !== null ? `${ir.toFixed(3)} (1:${(1 / ir).toFixed(2)})` : '—';
+        log(`detect: ${detectMs.toFixed(1)}ms · components=${lastComponentCountRef.current} · inner=${innerTxt} · fillRatio=${fr !== null ? fr.toFixed(2) : '—'} · border=${border} · detW×H=${dc.width}×${dc.height}`);
       }
       if (overlayCtx) {
         overlayCtx.clearRect(0, 0, overlayRef.current!.width, overlayRef.current!.height);
