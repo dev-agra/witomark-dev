@@ -230,7 +230,9 @@ function eccGrayToCanvas(gray: Float32Array, W: number, H: number): HTMLCanvasEl
 // closest mode the hardware supports). Detection always downsamples to
 // DETECTION_MAX below regardless of this, so this value does NOT change
 // detection cost — what it controls is CAPTURE quality, i.e. how many real
-// pixels the uploaded fingerprint grid is read from.
+// pixels the uploaded fingerprint grid is read from. Now live-tunable from the
+// debug panel's Camera feed card — see cameraIdealPxRef below — so this is
+// just the STARTING value.
 const CAMERA_IDEAL_PX = 1080;
 
 // Expected marker size, in NATIVE camera pixels. These are STARTING VALUES —
@@ -241,9 +243,9 @@ const CAMERA_IDEAL_PX = 1080;
 // distance the marker occupies a roughly fixed FRACTION of the frame (~17-23%),
 // so at 1080px capture the equivalent window is around 180-250px. Tune in the
 // debug panel and read the "Median detected size" line to see where you land.
-const DEFAULT_MIN_PX    = 500;
-const DEFAULT_MAX_PX    = 700;
-const DEFAULT_TARGET_PX = 600;
+const DEFAULT_MIN_PX    = 460;
+const DEFAULT_MAX_PX    = 540;
+const DEFAULT_TARGET_PX = 500;
 const GRID_FRAMES       = 20;
 // Ignore captures for this long after the detection loop starts. The camera's
 // autofocus/auto-exposure are still physically settling at that point:
@@ -479,6 +481,14 @@ const TSVanillaDetectionTestPage = () => {
   const [detectIntervalMs, setDetectIntervalMs] = useState(DETECT_INTERVAL_DEFAULT_MS);
   const detectIntervalRef = useRef(DETECT_INTERVAL_DEFAULT_MS);
   const lastDetectAtRef = useRef(0);
+
+  // Requested camera capture resolution — read by startCamera/switchCamera at
+  // getUserMedia time, so changing it mid-session needs the stream restarted
+  // (applyCameraFeedSize below does that, reusing switchCamera on the
+  // currently selected device).
+  const [cameraIdealPxOverride, setCameraIdealPxOverride] = useState(CAMERA_IDEAL_PX);
+  const cameraIdealPxRef = useRef(CAMERA_IDEAL_PX);
+  const cameraFeedPxInputRef = useRef<HTMLInputElement>(null);
 
   // Classifies the current status==='error' card into one of the 3 branded
   // error variants (Invalid Dense Code / Unstable Internet / Something went
@@ -763,7 +773,7 @@ const TSVanillaDetectionTestPage = () => {
     if (caps?.zoom) {
       const min = caps.zoom.min??1, max = caps.zoom.max??8;
       setZoomRange({ min, max });
-      const init = Math.min(4.8, max);
+      const init = Math.min(4, max);
       setZoomLevel(init);
       await track.applyConstraints({ advanced:[{zoom:init} as any] }).catch(()=>{});
     }
@@ -784,7 +794,7 @@ const TSVanillaDetectionTestPage = () => {
   const startCamera = async () => {
     try {
       log('requesting camera permission…');
-      const initial = await navigator.mediaDevices.getUserMedia({ video: { facingMode:'environment', width:{ideal:CAMERA_IDEAL_PX}, height:{ideal:CAMERA_IDEAL_PX} } });
+      const initial = await navigator.mediaDevices.getUserMedia({ video: { facingMode:'environment', width:{ideal:cameraIdealPxRef.current}, height:{ideal:cameraIdealPxRef.current} } });
       log('initial stream granted — enumerating devices');
       const allDevices = await navigator.mediaDevices.enumerateDevices();
       const videoInputs = allDevices.filter(d => d.kind==='videoinput');
@@ -804,7 +814,7 @@ const TSVanillaDetectionTestPage = () => {
       setSelectedCameraId(initialChoice);
       setBestCameraId(initialChoice);
       const stream = chosenId
-        ? await navigator.mediaDevices.getUserMedia({ video: { deviceId:{exact:chosenId}, width:{ideal:CAMERA_IDEAL_PX}, height:{ideal:CAMERA_IDEAL_PX} } })
+        ? await navigator.mediaDevices.getUserMedia({ video: { deviceId:{exact:chosenId}, width:{ideal:cameraIdealPxRef.current}, height:{ideal:cameraIdealPxRef.current} } })
         : initial;
       log('camera stream attached — waiting for video metadata');
       const video = videoRef.current!;
@@ -828,7 +838,7 @@ const TSVanillaDetectionTestPage = () => {
       if (animationFrameId.current) cancelAnimationFrame(animationFrameId.current);
       activeTrackRef.current?.stop();
       (videoRef.current?.srcObject as MediaStream | null)?.getTracks().forEach(t => t.stop());
-      const stream = await navigator.mediaDevices.getUserMedia({ video: { deviceId:{exact:deviceId}, width:{ideal:CAMERA_IDEAL_PX}, height:{ideal:CAMERA_IDEAL_PX} } });
+      const stream = await navigator.mediaDevices.getUserMedia({ video: { deviceId:{exact:deviceId}, width:{ideal:cameraIdealPxRef.current}, height:{ideal:cameraIdealPxRef.current} } });
       setSelectedCameraId(deviceId);
       const video = videoRef.current!;
       video.srcObject = stream;
@@ -836,6 +846,18 @@ const TSVanillaDetectionTestPage = () => {
     } catch (e) {
       log(`switchCamera failed: ${e instanceof Error ? e.message : String(e)}`);
     }
+  };
+
+  // Debug-panel Camera feed size control. The value is read at getUserMedia
+  // time (see cameraIdealPxRef in startCamera/switchCamera), so a live change
+  // needs the stream actually restarted — switchCamera already does exactly
+  // that restart dance for the currently selected device, so reuse it rather
+  // than duplicating stop/reacquire/reattach logic a third time.
+  const applyCameraFeedSize = (px: number) => {
+    setCameraIdealPxOverride(px);
+    cameraIdealPxRef.current = px;
+    const deviceId = selectedCameraId ?? bestCameraId;
+    if (deviceId) switchCamera(deviceId);
   };
 
   const handleZoomChange = (val: number) => {
@@ -2016,6 +2038,24 @@ const TSVanillaDetectionTestPage = () => {
                   Applies immediately, mid-scan. Not tied to display refresh rate — rAF still fires every tick, but
                   the draw+detect work is skipped until this many ms have passed since the last run. Lower = more
                   attempts/sec (higher CPU); higher = fewer attempts/sec (lower CPU, slower to react to framing).
+                </p>
+              </div>
+
+              <div className="bg-white rounded-xl p-3 shadow-sm border border-gray-200">
+                <p className="text-xs font-bold text-black mb-2">Camera feed size</p>
+                <div className="flex items-center gap-2">
+                  <input type="number" step={10} defaultValue={cameraIdealPxOverride} ref={cameraFeedPxInputRef}
+                    className="flex-1 text-xs border border-gray-300 rounded px-2 py-1.5 text-black" />
+                  <button type="button"
+                    onClick={() => applyCameraFeedSize(Number(cameraFeedPxInputRef.current?.value) || CAMERA_IDEAL_PX)}
+                    className="text-xs font-medium bg-black text-white rounded px-3 py-1.5">
+                    Apply
+                  </button>
+                </div>
+                <p className="text-[10px] text-gray-500 mt-2">
+                  Requested square capture resolution (ideal — the hardware picks its closest supported mode).
+                  Applying restarts the camera stream on the current device, so it interrupts an in-progress scan.
+                  Current: {cameraIdealPxOverride}px.
                 </p>
               </div>
 
