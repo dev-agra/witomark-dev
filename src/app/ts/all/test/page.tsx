@@ -475,9 +475,9 @@ const TSVanillaDetectionTestPage = () => {
   // getImageData + detectMarker work in loop()). NOT previously a real
   // setting — the loop runs on requestAnimationFrame and detected on every
   // single tick, uncapped. This throttle is new: it lets detection cadence be
-  // tested independently of display refresh rate. 30ms is the starting default
-  // to test around, not a prior measured value.
-  const DETECT_INTERVAL_DEFAULT_MS = 30;
+  // tested independently of display refresh rate. 120ms is the starting
+  // default to test around, not a prior measured value.
+  const DETECT_INTERVAL_DEFAULT_MS = 120;
   const [detectIntervalMs, setDetectIntervalMs] = useState(DETECT_INTERVAL_DEFAULT_MS);
   const detectIntervalRef = useRef(DETECT_INTERVAL_DEFAULT_MS);
   const lastDetectAtRef = useRef(0);
