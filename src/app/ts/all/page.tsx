@@ -443,7 +443,12 @@ const TSScanPage = () => {
 
   const rankCamera = async (deviceId: string, label: string): Promise<{deviceId:string;score:number}> => {
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({ video: { deviceId:{exact:deviceId}, width:{ideal:4096}, height:{ideal:4096} } });
+      // Probe at 640×480, NOT 4096×4096 — getCapabilities() reports the same
+      // values regardless of the negotiated stream resolution, but a huge
+      // "ideal" makes each probe negotiate for ~200-500ms on low-end Android,
+      // and this runs once PER back camera before scanning can start. Mirrors
+      // fetchCameraCapabilities() in src/lib/camera.ts, which already does this.
+      const stream = await navigator.mediaDevices.getUserMedia({ video: { deviceId:{exact:deviceId}, width:{ideal:640}, height:{ideal:480} } });
       const track = stream.getVideoTracks()[0];
       const caps = track.getCapabilities();
       track.stop(); stream.getTracks().forEach(t => t.stop());
@@ -1124,7 +1129,10 @@ const TSScanPage = () => {
     slowNetworkTimerRef.current = setTimeout(() => setSlowNetwork(true), 4000);
     try {
       const deviceName = typeof navigator !== 'undefined' ? navigator.userAgent.slice(0, 200) : undefined;
-      const requestBody = buildTSRequestBody(allBinaryArrays, locationRef.current, {
+      // info.letter (not the `letter` state) — same synchronous function that
+      // resolved it in stage 1, avoids any risk of the React state update not
+      // having landed yet by the time this stage runs.
+      const requestBody = buildTSRequestBody(allBinaryArrays, locationRef.current, info.letter, {
         deviceName,
         frameMetadata: computeTSFrameMetadata(allBinaryArrays),
       });
