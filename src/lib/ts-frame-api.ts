@@ -4,11 +4,15 @@ import type { Coordinates } from "@/utils/location";
 
 // Client for the TS Fingerprint auth endpoint. Full contract: TS_FRONTEND_API.md.
 //
-// Unlike CM/DM/QR, the TS marker is self-decoding: the client sends NEITHER
-// fingerprint_id NOR the setting/letter — the backend recovers both from the
-// frames (Reed-Solomon message channel + corner code). The frontend's only job
-// is to detect, align, binarize to the marker's native grid, and POST ≥6 frames.
-// "No id or setting is trusted from the client" — sending them would do nothing.
+// The TS marker is self-decoding for fingerprint_id: the client never sends
+// it — the backend recovers it from the frames' Reed-Solomon message channel.
+// setting_letter is DIFFERENT and, per the backend team's updated spec, is now
+// REQUIRED: the client decodes it from the corner code itself (see
+// processAllFrames stage 1 / lookupCode) and sends it; the backend trusts this
+// value directly and does NOT read the corner code on its end. Must match the
+// grid size the frames were binarized at (bits_per_frame = grid² for that
+// letter) — sending frames for one letter's grid with a different letter's
+// name is a mismatch the backend can't detect on its own.
 //
 // Frames are sent bit-packed + base64 (the spec's "recommended" path): a plain
 // int array for setting 'a' (grid 126, 15876 bits) runs ~30-40KB/frame per the
@@ -57,6 +61,7 @@ export interface TSAuthOptions {
 export function buildTSRequestBody(
   frames: number[][],
   location: Coordinates,
+  settingLetter: string,
   opts: TSAuthOptions = {},
 ): Record<string, unknown> {
   // bits_per_frame must be measured on the RAW (unpacked) frame — it's the
@@ -68,6 +73,7 @@ export function buildTSRequestBody(
     frames: packedFrames,
     frame_encoding: "base64",
     bits_per_frame,
+    setting_letter: settingLetter,
     latitude: location.latitude,
     longitude: location.longitude,
   };
@@ -109,9 +115,10 @@ export async function sendTSRequestBody(body: Record<string, unknown>): Promise<
 export async function sendTSBatch(
   frames: number[][],
   location: Coordinates,
+  settingLetter: string,
   opts: TSAuthOptions = {},
 ): Promise<TSAuthResponse> {
-  return sendTSRequestBody(buildTSRequestBody(frames, location, opts));
+  return sendTSRequestBody(buildTSRequestBody(frames, location, settingLetter, opts));
 }
 
 // Single-object quality summary for frame_metadata — averaged across all

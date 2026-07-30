@@ -1629,7 +1629,11 @@ const TSVanillaDetectionTestPage = () => {
     slowNetworkTimerRef.current = setTimeout(() => setSlowNetwork(true), 4000);
     try {
       const deviceName = typeof navigator !== 'undefined' ? navigator.userAgent.slice(0, 200) : undefined;
-      const requestBody = buildTSRequestBody(allBinaryArrays, locationRef.current, {
+      // info.letter (not the `letter` state) — this is the same synchronous
+      // function that resolved it in stage 1, so reading the local closure
+      // variable avoids any risk of the React state update not having landed
+      // yet by the time stage 3 runs.
+      const requestBody = buildTSRequestBody(allBinaryArrays, locationRef.current, info.letter, {
         deviceName,
         frameMetadata: computeTSFrameMetadata(allBinaryArrays),
       });
