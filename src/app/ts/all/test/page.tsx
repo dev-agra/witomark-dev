@@ -327,6 +327,16 @@ const BIN_MODES: Array<{ id: BinMode; label: string }> = [
   { id: 'fixed128',      label: 'Fixed 128' },
   { id: 'otsu',          label: 'Otsu' },
 ];
+
+// Binarization sweep — same 10×10 Adaptive Gaussian (blockSize, C) grid as the
+// CM binarization experiment (fasiculus-cm/expt), reused here instead of
+// reimplemented so results are comparable across marker families.
+const BIN_SWEEP_BLOCK_SIZES = [3, 5, 7, 9, 11, 13, 15, 17, 19, 21];
+const BIN_SWEEP_C_VALUES    = [-5, -3, -1, 0, 1, 2, 3, 5, 7, 10];
+type BinSweepConfig = { blockSize: number; C: number; label: string };
+const BIN_SWEEP_CONFIGS: BinSweepConfig[] = BIN_SWEEP_BLOCK_SIZES.flatMap(bs =>
+  BIN_SWEEP_C_VALUES.map(c => ({ blockSize: bs, C: c, label: `gauss-${bs}-${c}` }))
+);
 // Longer side of the detection canvas the video is downscaled to before
 // OpenCV contour-finding. Aspect-ratio-preserving (see loop()/detectMarker) —
 // NOT a fixed 600x600 square, since real camera streams are essentially never
@@ -439,6 +449,11 @@ const TSVanillaDetectionTestPage = () => {
   // Resolved once the batch letter-resolution step runs — replaces the
   // route-param sizeConfig. Null until all 20 frames have been processed.
   const cfgRef = useRef<SizeConfig | null>(null);
+  // Aligned canvases from the LAST completed scan's Stage 2, kept around
+  // (rather than discarded per-frame as before) so the binarization sweep
+  // debug action can re-binarize the SAME frames at 100 different configs
+  // without redoing detection/perspective/ECC-align. Cleared in reset().
+  const alignedFramesRef = useRef<HTMLCanvasElement[]>([]);
 
   const videoRef    = useRef<HTMLVideoElement>(null);
   const canvasRef   = useRef<HTMLCanvasElement>(null);
@@ -609,6 +624,17 @@ const TSVanillaDetectionTestPage = () => {
   const [binMode, setBinMode] = useState<BinMode>('cm');
   const binModeRef = useRef<BinMode>('cm');
   useEffect(() => { binModeRef.current = binMode; }, [binMode]);
+
+  // ── Binarization sweep (debug-only) ──────────────────────────────────────
+  // Brute-forces every (blockSize, C) combo from BIN_SWEEP_CONFIGS against the
+  // SAME alignedFramesRef canvases a completed scan already produced, POSTing
+  // each combo as its own ts-authentication batch so BER can be compared by
+  // reference_id on the backend afterward — same idea as the CM equivalent
+  // (fasiculus-cm/expt), reusing THIS file's real pipeline (border-ring probe,
+  // corrected 1/7-1/5 tolerance, etc.) instead of a separate reimplementation.
+  const [sweepStatus, setSweepStatus] = useState<'idle'|'running'|'done'>('idle');
+  const [sweepResults, setSweepResults] = useState<Array<{ label: string; status: 'pending'|'running'|'done'|'error'; refId?: string }>>([]);
+  const [sweepDoneCount, setSweepDoneCount] = useState(0);
   // Fill ratio of whatever ring got accepted, if any — direct confirmation of
   // the ring-completeness theory: a genuinely complete ring should log ~0.2-0.4
   // consistently; if a scan keeps producing bad extractions with this value
@@ -1035,6 +1061,89 @@ const TSVanillaDetectionTestPage = () => {
       return result;
     } catch(e) { console.error('[Extract]', e); return null; }
     finally { [mat,gray,binFull,small,bin].forEach(m => { try { m?.delete(); } catch(_){} }); }
+  };
+
+  // Parametrized twin of the 'cm'/'adaptive-wide' branch above — same
+  // structure (adaptiveThreshold on full-res gray → INTER_AREA downsample of
+  // the BINARY image as a per-cell majority vote → re-threshold at 128), but
+  // blockSize/C are swept instead of fixed at (17, 1). Used ONLY by the
+  // binarization sweep debug action below; the normal scan flow is untouched.
+  const binarizeWithBlockSizeC = (aligned: HTMLCanvasElement, blockSize: number, C: number): number[] | null => {
+    const sizeConfig = cfgRef.current;
+    if (!sizeConfig) return null;
+    const cv = window.cv;
+    const A  = sizeConfig.alignmentSize;
+    const S  = sizeConfig.markerSize;
+    const BW = sizeConfig.borderWidth;
+    let mat: any, gray: any, binFull: any, small: any, bin: any;
+    try {
+      const imgData = aligned.getContext('2d', { willReadFrequently: true })!.getImageData(0, 0, A, A);
+      mat = cv.matFromImageData(imgData);
+      gray = new cv.Mat();
+      cv.cvtColor(mat, gray, cv.COLOR_RGBA2GRAY);
+      binFull = new cv.Mat();
+      cv.adaptiveThreshold(gray, binFull, 255, cv.ADAPTIVE_THRESH_GAUSSIAN_C, cv.THRESH_BINARY, blockSize, C);
+      small = new cv.Mat();
+      cv.resize(binFull, small, new cv.Size(S, S), 0, 0, cv.INTER_AREA);
+      bin = new cv.Mat();
+      cv.threshold(small, bin, 128, 255, cv.THRESH_BINARY);
+      const result: number[] = [];
+      for (let row = BW; row < S - BW; row++)
+        for (let col = BW; col < S - BW; col++)
+          result.push(bin.ucharAt(row, col) > 128 ? 1 : 0);
+      return result;
+    } catch(e) { console.error('[BinSweep]', blockSize, C, e); return null; }
+    finally { [mat,gray,binFull,small,bin].forEach(m => { try { m?.delete(); } catch(_){} }); }
+  };
+
+  // Runs BIN_SWEEP_CONFIGS against the LAST completed scan's aligned frames
+  // (alignedFramesRef, cached in Stage 2 above) — no re-detection or
+  // re-alignment, just re-binarizing the same 20 canvases 100 different ways
+  // and POSTing each as its own batch. Requires a completed scan (letter +
+  // location already resolved).
+  const runBinarizationSweep = async () => {
+    if (!letter || alignedFramesRef.current.length === 0) {
+      log('binarization sweep: no resolved letter / aligned frames — run a normal scan first');
+      return;
+    }
+    const coords = locationRef.current;
+    if (!coords) {
+      log('binarization sweep: no location available — aborting');
+      return;
+    }
+    setSweepStatus('running');
+    setSweepResults(BIN_SWEEP_CONFIGS.map(c => ({ label: c.label, status: 'pending' })));
+    setSweepDoneCount(0);
+    log(`binarization sweep: starting ${BIN_SWEEP_CONFIGS.length} configs against ${alignedFramesRef.current.length} cached aligned frames (setting ${letter})`);
+
+    for (let ci = 0; ci < BIN_SWEEP_CONFIGS.length; ci++) {
+      const cfg = BIN_SWEEP_CONFIGS[ci];
+      setSweepResults(prev => prev.map(r => r.label === cfg.label ? { ...r, status: 'running' } : r));
+
+      const bits: number[][] = [];
+      for (const aligned of alignedFramesRef.current) {
+        const b = binarizeWithBlockSizeC(aligned, cfg.blockSize, cfg.C);
+        if (b) bits.push(b);
+      }
+
+      if (bits.length === 0) {
+        setSweepResults(prev => prev.map(r => r.label === cfg.label ? { ...r, status: 'error', refId: 'no bits' } : r));
+        setSweepDoneCount(ci + 1);
+        continue;
+      }
+
+      try {
+        const body = buildTSRequestBody(bits, coords, letter, { frameMetadata: computeTSFrameMetadata(bits) });
+        const resp = await sendTSRequestBody(body);
+        setSweepResults(prev => prev.map(r => r.label === cfg.label ? { ...r, status: 'done', refId: resp.reference_id } : r));
+      } catch {
+        setSweepResults(prev => prev.map(r => r.label === cfg.label ? { ...r, status: 'error', refId: 'api error' } : r));
+      }
+      setSweepDoneCount(ci + 1);
+      if (ci % 2 === 1) await new Promise(r => setTimeout(r, 0));
+    }
+    setSweepStatus('done');
+    log('binarization sweep: done');
   };
 
   // Independently decode a corner's 6-bit code from the EXACT grid array we're
@@ -1502,6 +1611,7 @@ const TSVanillaDetectionTestPage = () => {
     setProcessingStage('extracting');
     log(`stage 2: extracting ${cfg.markerSize - 2*cfg.borderWidth}×${cfg.markerSize - 2*cfg.borderWidth} grid from ${frames.length} frames… binarisation=${binModeRef.current}`);
     const allBinaryArrays: number[][] = [];
+    alignedFramesRef.current = [];
     const side = cfg.markerSize - 2 * cfg.borderWidth;
     let cornerAgreeCount = 0;
     const cornerExamples: string[] = [];
@@ -1524,6 +1634,7 @@ const TSVanillaDetectionTestPage = () => {
 
       const oriented = correctOrientation(corrected, f.orientation, cfg.alignmentSize);
       const aligned = eccAlign(oriented);
+      alignedFramesRef.current.push(aligned);
 
       const bits = binarizeAndExtract(aligned);
 
@@ -1667,8 +1778,11 @@ const TSVanillaDetectionTestPage = () => {
     capturedFramesRef.current.forEach(f => { try { f.canvas.width=0; f.canvas.height=0; } catch(_){} });
     capturedFramesRef.current = [];
     cfgRef.current = null;
+    alignedFramesRef.current.forEach(c => { try { c.width=0; c.height=0; } catch(_){} });
+    alignedFramesRef.current = [];
     referenceCanvasRef.current = null;
     refGrayNormRef.current = null;
+    setSweepStatus('idle'); setSweepResults([]); setSweepDoneCount(0);
     setLetter(null); setSetting(null); setGridInfo(null);
     setLetterDiag(null);
     setAuthResponse(null);
@@ -2000,6 +2114,49 @@ const TSVanillaDetectionTestPage = () => {
                   Applies on the next scan. Compare the Binarised image and BER between modes —
                   lower BER wins. Does not affect letter resolution (that uses its own threshold).
                 </p>
+              </div>
+
+              {/* Binarization sweep — brute-forces 100 Adaptive Gaussian
+                  (blockSize, C) combos against THIS scan's already-aligned
+                  frames (no re-detection), one ts-authentication POST per
+                  combo. Same idea as the CM version (fasiculus-cm/expt), but
+                  reuses this file's real pipeline instead of a separate copy.
+                  Requires a completed scan first (needs a resolved letter). */}
+              <div className="bg-white rounded-xl p-3 shadow-sm border border-gray-200">
+                <p className="text-xs font-bold text-black mb-2">Binarization sweep ({BIN_SWEEP_CONFIGS.length} configs)</p>
+                <button
+                  onClick={runBinarizationSweep}
+                  disabled={!letter || alignedFramesRef.current.length === 0 || sweepStatus === 'running'}
+                  className="w-full text-xs font-medium bg-black text-white rounded px-3 py-2 disabled:opacity-40 disabled:cursor-not-allowed"
+                >
+                  {sweepStatus === 'running'
+                    ? `Running… ${sweepDoneCount}/${BIN_SWEEP_CONFIGS.length}`
+                    : letter ? `Run sweep (setting ${letter})` : 'Run a scan first'}
+                </button>
+                <p className="text-[10px] text-gray-500 mt-2">
+                  Re-binarizes THIS scan&apos;s 20 aligned frames at every (blockSize, C) combo and posts each as its
+                  own batch — check BER by ref ID on the backend to find the best config. Does not affect the
+                  scan above; uses cached frames, no rescan needed.
+                </p>
+                {sweepResults.length > 0 && (
+                  <div className="mt-3 space-y-0.5 max-h-64 overflow-y-auto border-t border-gray-100 pt-2">
+                    {sweepResults.map(r => (
+                      <div key={r.label} className="flex items-center gap-2 text-[11px] font-mono py-0.5">
+                        <span className="w-24 text-gray-600 shrink-0">{r.label}</span>
+                        <span className="text-gray-300">→</span>
+                        <span className={
+                          r.status === 'done'    ? 'text-green-700' :
+                          r.status === 'running' ? 'text-amber-500' :
+                          r.status === 'error'   ? 'text-red-400'   : 'text-gray-300'
+                        }>
+                          {r.status === 'done'    ? r.refId :
+                           r.status === 'running' ? 'running…' :
+                           r.status === 'error'   ? r.refId : '—'}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                )}
               </div>
 
               <div className="bg-white rounded-xl p-3 shadow-sm border border-gray-200">
