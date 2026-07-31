@@ -477,7 +477,22 @@ const TSCompanyScanPage = () => {
   // that's what makes this trigger correctly even though status was already
   // 'capturing' from the click: React reruns an effect when ANY dependency
   // changes, so cvLoaded flipping false→true fires this on its own.
-  useEffect(() => { if (status === 'capturing' && cvLoaded) startCamera(); }, [status, cvLoaded]);
+  //
+  // !activeTrackRef.current guards against a real bug: reset() (Scan Again)
+  // also sets status back to 'capturing' to reuse the SAME still-live stream
+  // (see WARMUP_MS comment — deliberately not reopening the camera on rescan
+  // for speed) — but this effect doesn't know that, and without the guard it
+  // called startCamera() a SECOND time on every rescan while the first
+  // stream's tracks were still active. Chrome on Samsung devices in
+  // particular refuses the second getUserMedia outright ("Unable to start
+  // the camera — make sure no other app is using it"), since the previous
+  // stream never released its exclusive hold on the hardware. activeTrackRef
+  // is never cleared once a stream opens successfully (only switchCamera()
+  // stops it, for an explicit device change), so this correctly still allows
+  // startCamera() on the FIRST scan and after a genuine camera-open failure
+  // (activeTrackRef stays null in both those cases), while skipping it on
+  // every subsequent rescan.
+  useEffect(() => { if (status === 'capturing' && cvLoaded && !activeTrackRef.current) startCamera(); }, [status, cvLoaded]);
 
   const handleScanClick = () => {
     log('Scan tapped');

@@ -762,7 +762,21 @@ const TSVanillaDetectionTestPage = () => {
   // Location fires in PARALLEL with camera start (matching QR), not 300ms
   // after — the mount-time prefetch above already covers the common case,
   // this re-fires so a scan started well after mount still gets a fresh fix.
-  useEffect(() => { if (status === 'capturing') { startCamera(); initLocation(); } }, [status]);
+  //
+  // startCamera() is guarded on !activeTrackRef.current: reset() (Scan Again)
+  // also sets status back to 'capturing' to reuse the SAME still-live stream
+  // (see WARMUP_MS comment — deliberately not reopening the camera on rescan
+  // for speed) — but this effect doesn't know that, and without the guard it
+  // called startCamera() a SECOND time on every rescan while the first
+  // stream's tracks were still active. Chrome on Samsung devices in
+  // particular refuses the second getUserMedia outright ("Unable to start
+  // the camera — make sure no other app is using it"), since the previous
+  // stream never released its exclusive hold on the hardware. activeTrackRef
+  // is never cleared once a stream opens successfully (only switchCamera()
+  // stops it, for an explicit device change), so this correctly still allows
+  // startCamera() on the FIRST scan and after a genuine camera-open failure.
+  // initLocation() has no such issue — refetching on every rescan is fine.
+  useEffect(() => { if (status === 'capturing') { if (!activeTrackRef.current) startCamera(); initLocation(); } }, [status]);
 
   const handleScanClick = () => {
     log('Scan tapped');
