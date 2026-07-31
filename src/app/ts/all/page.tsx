@@ -965,16 +965,28 @@ const TSScanPage = () => {
         // Progress pill — same shared drawGuideMessage(..., progress) call QR
         // uses for its "Scanning... X%" overlay, just keyed off frames captured
         // so far instead of a decode-attempt counter.
+        //
+        // Priority order matters and is deliberate: Move closer/back checked
+        // FIRST, Capturing progress only as the fallback. Two bugs otherwise:
+        // (1) as two independent `if`s (not if/else-if), both could draw in
+        // the same frame and visually collide. (2) gating Capturing on
+        // `captured > 0` and ONLY showing guidance in an unconditional else
+        // branch (tried in a sibling file) suppresses Move closer/back
+        // entirely once a single frame has been captured — so if the marker
+        // drifts out of range mid-capture (frame 6 of 20, say), the progress
+        // pill just freezes at "30%" with zero indication of why, instead of
+        // telling the user to move. Checking detection's range FIRST fixes
+        // both: guidance always shows when something's actually wrong (even
+        // mid-capture), and only falls through to the progress pill when the
+        // marker is fine (or detection is momentarily null/settling).
         const captured = capturedFramesRef.current.length;
-        if (captured > 0 && captured < GRID_FRAMES) {
+        if (detection && detection.size < minPxRef.current) {
+          drawGuideMessage(overlayCtx, 'Move closer', video.videoWidth, video.videoHeight, '#FF9500');
+        } else if (detection && detection.size > maxPxRef.current) {
+          drawGuideMessage(overlayCtx, 'Move back', video.videoWidth, video.videoHeight, '#9747FF');
+        } else if (captured > 0 && captured < GRID_FRAMES) {
           const pct = Math.round((captured / GRID_FRAMES) * 100);
           drawGuideMessage(overlayCtx, `Capturing... ${pct}%`, video.videoWidth, video.videoHeight, '#037a3f', pct);
-        }
-        if (detection) {
-          if (detection.size < minPxRef.current)
-            drawGuideMessage(overlayCtx, 'Move closer', video.videoWidth, video.videoHeight, '#FF9500');
-          else if (detection.size > maxPxRef.current)
-            drawGuideMessage(overlayCtx, 'Move back', video.videoWidth, video.videoHeight, '#9747FF');
         }
       }
       if (detection && detection.size >= minPxRef.current && detection.size <= maxPxRef.current) {

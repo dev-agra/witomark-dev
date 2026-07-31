@@ -1587,21 +1587,30 @@ const TSVanillaDetectionTestPage = () => {
         overlayCtx.clearRect(0, 0, overlayRef.current!.width, overlayRef.current!.height);
         // Progress pill — same shared drawGuideMessage(..., progress) call QR
         // uses for its "Scanning... X%" overlay, just keyed off frames captured
-        // so far instead of a decode-attempt counter. Both this and Move
-        // closer/back render at the same bottom-center anchor, so once
-        // capture has actually started, progress takes priority and the
-        // guidance pill is suppressed (else if, not a second independent if)
-        // — otherwise a single jittery out-of-range frame mid-capture would
-        // draw "Move closer" directly on top of the progress bar.
+        // so far instead of a decode-attempt counter.
+        //
+        // Priority order matters and is deliberate: Move closer/back checked
+        // FIRST, Capturing progress only as the fallback. The previous
+        // version gated Capturing on `captured > 0` and only fell to
+        // guidance in the else branch — that avoided the overlap (both used
+        // to be independent `if`s and could draw in the same frame) but
+        // overcorrected: once a single frame had been captured, Move
+        // closer/back was suppressed FOR THE REST OF THE SCAN. If the marker
+        // then drifted out of range mid-capture (frame 6 of 20, say), the
+        // progress pill just froze at "30%" with zero indication of why,
+        // instead of telling the user to move — reported directly as a bug.
+        // Checking detection's range FIRST fixes both: guidance always shows
+        // when something's actually wrong (even mid-capture), and only falls
+        // through to the progress pill when the marker is fine (or detection
+        // is momentarily null/settling).
         const captured = capturedFramesRef.current.length;
-        if (captured > 0 && captured < GRID_FRAMES) {
+        if (detection && detection.size < minPxRef.current) {
+          drawGuideMessage(overlayCtx, 'Move closer', video.videoWidth, video.videoHeight, '#FF9500');
+        } else if (detection && detection.size > maxPxRef.current) {
+          drawGuideMessage(overlayCtx, 'Move back', video.videoWidth, video.videoHeight, '#9747FF');
+        } else if (captured > 0 && captured < GRID_FRAMES) {
           const pct = Math.round((captured / GRID_FRAMES) * 100);
           drawGuideMessage(overlayCtx, `Capturing... ${pct}%`, video.videoWidth, video.videoHeight, '#037a3f', pct);
-        } else if (detection) {
-          if (detection.size < minPxRef.current)
-            drawGuideMessage(overlayCtx, 'Move closer', video.videoWidth, video.videoHeight, '#FF9500');
-          else if (detection.size > maxPxRef.current)
-            drawGuideMessage(overlayCtx, 'Move back', video.videoWidth, video.videoHeight, '#9747FF');
         }
       }
       if (detection && detection.size >= minPxRef.current && detection.size <= maxPxRef.current) {
