@@ -33,7 +33,7 @@
 // more robust against any one frame being blurred/misaligned.
 
 
-import React, { useRef, useState, useEffect, useCallback } from "react";
+import React, { useRef, useState, useEffect } from "react";
 import Image from "next/image";
 import { Loader } from "lucide-react";
 import { getUserLocation, Coordinates } from "@/utils/location";
@@ -287,7 +287,7 @@ const TSScanPage = () => {
   const [slowNetwork, setSlowNetwork] = useState(false);
   const slowNetworkTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  // "READ MORE" toggle for the dummy product description card on a genuine result.
+  // "READ MORE" toggle for the real product description card on a genuine result.
   const [productExpanded, setProductExpanded] = useState(false);
 
   const [letter, setLetter] = useState<string | null>(null);
@@ -323,18 +323,35 @@ const TSScanPage = () => {
   const locationRef = useRef<Coordinates | null>(null);
 
   // Shared logging/debug plumbing (same context QR/DM/CM use) — logging is
-  // ALWAYS on (addLog, not gated by showDebug) so a failure that happens
-  // before anyone thinks to open the panel still has its history available
-  // afterward; only the PANEL's visibility is gated by (showDebug || isDebug).
-  const { isDebug, addLog: log, logs, extractionImages, setExtractionImages } = useDebug();
+  // ALWAYS on (addLog) so a failure that happens before anyone unlocks the
+  // panel still has its history available afterward; only the PANEL's
+  // visibility is gated by isDebug.
+  const { isDebug, enableDebug, addLog: log, logs, extractionImages, setExtractionImages } = useDebug();
 
-  const [showDebug, setShowDebug] = useState(false);
-  const lastTapRef = useRef<number>(0);
-  const handleDoubleTap = useCallback(() => {
-    const now = Date.now();
-    if (now - lastTapRef.current < 350) setShowDebug(v => !v);
-    lastTapRef.current = now;
-  }, []);
+  // Debug unlock — 5 taps on the landing page's fingerprint icon + password,
+  // matching QR's ActiveQRLandingPage exactly (same password, same flow).
+  // Previously this page instead had a free double-tap-anywhere toggle with
+  // no password at all (any tap on the whole page, twice within 350ms) —
+  // genuinely no gate, unlike every other scanner route.
+  const [tapCount, setTapCount] = useState(0);
+  const [showPasswordModal, setShowPasswordModal] = useState(false);
+  const [passwordInput, setPasswordInput] = useState("");
+  const [passwordError, setPasswordError] = useState(false);
+  const handleFingerprintTap = () => {
+    const next = tapCount + 1;
+    if (next >= 5) { setTapCount(0); setShowPasswordModal(true); }
+    else setTapCount(next);
+  };
+  const handlePasswordSubmit = () => {
+    if (passwordInput === "witoadmin@123") {
+      enableDebug();
+      setShowPasswordModal(false);
+      setPasswordInput("");
+      setPasswordError(false);
+    } else {
+      setPasswordError(true);
+    }
+  };
 
   const isRunning          = useRef(false);
   const cvReady            = useRef(false);
@@ -1023,7 +1040,7 @@ const TSScanPage = () => {
     let debugCaptured = false;
     for (let i = 0; i < frames.length; i++) {
       const f = frames[i];
-      const captureDebug = (showDebug || isDebug) && !debugCaptured;
+      const captureDebug = isDebug && !debugCaptured;
       const capturedUrl = captureDebug ? f.canvas.toDataURL() : null;
 
       const corrected = applyPerspective(f.canvas, f.corners, f.cropRect, cfg.alignmentSize);
@@ -1192,7 +1209,7 @@ const TSScanPage = () => {
   const guideSizePx = (idealPxOverride / guideDimen) * 384;
 
   return (
-    <div className="relative w-full min-h-screen overflow-hidden bg-white" onClick={handleDoubleTap}>
+    <div className="relative w-full min-h-screen overflow-hidden bg-white">
       {/* Landing page — Witomark logo is a placeholder; the real per-company
           backend integration is out of scope here (UI only). */}
       {!showScanner && (
@@ -1211,7 +1228,7 @@ const TSScanPage = () => {
           </div>
 
           <div className="flex items-center gap-3 px-4 py-4">
-            <div className="shrink-0">
+            <div onClick={handleFingerprintTap} className="shrink-0 cursor-pointer select-none">
               <Image src="/Landing-Page-Mock-Fingerprint.png" alt="Dense Code" width={56} height={56} />
             </div>
             <div className="flex flex-col">
@@ -1236,6 +1253,42 @@ const TSScanPage = () => {
           <div className="fixed bottom-0 left-0 right-0 bg-[#02BC5F] py-3 text-center z-10">
             <p className="text-white text-ref font-medium">Authentication powered by Witomark</p>
           </div>
+
+          {/* Debug password modal — 5 taps on the fingerprint icon above,
+              same password/flow as QR's ActiveQRLandingPage. */}
+          {showPasswordModal && (
+            <div className="fixed inset-0 z-[9998] flex items-center justify-center bg-black/60">
+              <div className="bg-white rounded-2xl p-6 mx-6 shadow-xl w-full max-w-xs">
+                <h3 className="text-h2 font-bold mb-3 text-black">Debug Mode</h3>
+                <input
+                  type="password"
+                  value={passwordInput}
+                  onChange={(e) => { setPasswordInput(e.target.value); setPasswordError(false); }}
+                  onKeyDown={(e) => e.key === "Enter" && handlePasswordSubmit()}
+                  placeholder="Enter password"
+                  className="w-full border border-gray-300 rounded-lg px-3 py-2 text-body text-black mb-2 outline-none focus:border-gray-500"
+                  autoFocus
+                />
+                {passwordError && (
+                  <p className="text-red-500 text-ref mb-2">Incorrect password</p>
+                )}
+                <div className="flex gap-2 mt-1">
+                  <button
+                    onClick={() => { setShowPasswordModal(false); setPasswordInput(""); setPasswordError(false); }}
+                    className="flex-1 py-2 text-btn border border-gray-200 rounded-full text-gray-700"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    onClick={handlePasswordSubmit}
+                    className="flex-1 py-2 text-btn bg-black text-white rounded-full"
+                  >
+                    Enter
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
         </div>
       )}
 
@@ -1403,7 +1456,6 @@ const TSScanPage = () => {
                     <div>
                       <h4 className="text-h2 font-bold text-black">{heading}</h4>
                       <p className="text-body text-black">{subtext}</p>
-                      <p className="text-ref text-gray-400 mt-1">Double-tap anywhere for detailed logs</p>
                     </div>
                   </div>
                 );
@@ -1428,10 +1480,10 @@ const TSScanPage = () => {
             </div>
           )}
 
-          {(showDebug || isDebug) && (
+          {isDebug && (
             <div className="mt-6 space-y-4 border-t-2 border-dashed border-gray-400 pt-4">
               <p className="text-xs font-bold text-black uppercase tracking-widest text-center">
-                Debug panel · double-tap to hide
+                Debug panel
               </p>
 
               <div className="bg-white rounded-xl p-3 shadow-sm border border-gray-200 space-y-1">

@@ -46,7 +46,7 @@ import React, { useRef, useState, useEffect } from "react";
 import Image from "next/image";
 import { Loader } from "lucide-react";
 import { getUserLocation, checkLocationPermission, Coordinates } from "@/utils/location";
-import { selectBestCamera as selectBestCameraShared, MIN_CAMERA_RESOLUTION } from "@/lib/camera";
+import { selectBestCamera as selectBestCameraShared } from "@/lib/camera";
 import { TS_BASE_URL } from "@/utils/constants";
 import { MARKER_SIZE_MAP as CM_MARKER_SIZE_MAP } from "@/constants/cm";
 import { sampleTwoCopies, lookupCode, passesParityGate, majorityVoteBinary, drawCornerBlocks, DEFAULT_GEOM, exactCornerCells, hasEvenParity } from "@/lib/cm-corner-code";
@@ -516,7 +516,7 @@ const TSVanillaDetectionTestPage = () => {
   const [slowNetwork, setSlowNetwork] = useState(false);
   const slowNetworkTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  // "READ MORE" toggle for the dummy product description card on a genuine result.
+  // "READ MORE" toggle for the real product description card on a genuine result.
   const [productExpanded, setProductExpanded] = useState(false);
 
   const [letter, setLetter] = useState<string | null>(null);
@@ -857,7 +857,15 @@ const TSVanillaDetectionTestPage = () => {
           (message) => { log(`camera selection failed: ${message}`); },
         );
         chosenId = result.deviceId || null;
-        if (result.maxResolution !== null) cameraIdealPxRef.current = result.maxResolution;
+        // NOT adopting result.maxResolution here (unlike CM/QR, which request
+        // the camera's actual max) — TS deliberately captures at a much lower
+        // fixed size (cameraIdealPxRef, default 1080) regardless of what the
+        // chosen camera can physically do; overwriting it would silently
+        // bump every request up to the camera's true max (often 3000-4000px+)
+        // and defeat that choice. Same reasoning applies to the min-resolution
+        // gate CM/QR enforce (MIN_CAMERA_RESOLUTION=3000px) — it was wrongly
+        // ported in here too and rejected every device outright, since TS
+        // never requests anywhere near 3000px in the first place.
         log(`selected camera ${chosenId?.slice(0,8) ?? '(none)'}…`);
       }
       setAvailableCameras(candidates);
@@ -867,16 +875,6 @@ const TSVanillaDetectionTestPage = () => {
       const stream = chosenId
         ? await navigator.mediaDevices.getUserMedia({ video: { deviceId:{exact:chosenId}, width:{ideal:cameraIdealPxRef.current}, height:{ideal:cameraIdealPxRef.current} } })
         : initial;
-      const track = stream.getVideoTracks()[0];
-      const settings = track.getSettings();
-      if (settings.width && settings.height && Math.min(settings.width, settings.height) < MIN_CAMERA_RESOLUTION) {
-        stream.getTracks().forEach(t => t.stop());
-        log(`camera resolution too low: ${settings.width}×${settings.height}px (need ≥${MIN_CAMERA_RESOLUTION}px)`);
-        setErrorKind('generic');
-        setErrorMsg(`Your camera's resolution (${settings.width}×${settings.height}px) is too low for accurate scanning.`);
-        setStatus('error');
-        return;
-      }
       log('camera stream attached — waiting for video metadata');
       const video = videoRef.current!;
       video.srcObject = stream;
@@ -2107,7 +2105,6 @@ const TSVanillaDetectionTestPage = () => {
                     <div>
                       <h4 className="text-h2 font-bold text-black">{heading}</h4>
                       <p className="text-body text-black">{subtext}</p>
-                      <p className="text-ref text-gray-400 mt-1">Double-tap anywhere for detailed logs</p>
                     </div>
                   </div>
                 );
@@ -2135,7 +2132,7 @@ const TSVanillaDetectionTestPage = () => {
           {isDebug && (
             <div className="mt-6 space-y-4 border-t-2 border-dashed border-gray-400 pt-4">
               <p className="text-xs font-bold text-black uppercase tracking-widest text-center">
-                Debug panel · double-tap to hide
+                Debug panel
               </p>
 
               <div className="bg-white rounded-xl p-3 shadow-sm border border-gray-200 space-y-1">
