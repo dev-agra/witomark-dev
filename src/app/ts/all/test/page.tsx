@@ -776,7 +776,43 @@ const TSVanillaDetectionTestPage = () => {
   // stops it, for an explicit device change), so this correctly still allows
   // startCamera() on the FIRST scan and after a genuine camera-open failure.
   // initLocation() has no such issue — refetching on every rescan is fine.
-  useEffect(() => { if (status === 'capturing') { if (!activeTrackRef.current) startCamera(); initLocation(); } }, [status]);
+  //
+  // ELSE branch fixes a second bug the guard above introduced: the <video>
+  // element is conditionally rendered (only while status is
+  // 'capturing'/'processing' — see the JSX below), so it's unmounted on
+  // done/error and a BRAND NEW <video> DOM node mounts on the next rescan.
+  // Skipping startCamera() means nothing ever attaches the still-live track
+  // to that new node — it silently sits with no srcObject at all: no error,
+  // just a permanently black/frozen preview ("no error, but cam doesn't
+  // start"). Rebuilding a MediaStream from the already-open track and
+  // attaching it here (no new getUserMedia call, no permission prompt, no
+  // hardware renegotiation) is what QR avoids needing entirely — QR's
+  // CameraView stays mounted at all times and is hidden with CSS instead of
+  // being removed from the tree, so its <video> node never goes away. This
+  // is the more surgical fix for now; switching to CSS-hide is the more
+  // thorough one if this keeps causing trouble.
+  useEffect(() => {
+    if (status !== 'capturing') return;
+    if (!activeTrackRef.current) {
+      startCamera();
+    } else if (videoRef.current && !videoRef.current.srcObject) {
+      videoRef.current.srcObject = new MediaStream([activeTrackRef.current]);
+      videoRef.current.play().catch(() => {});
+      // canvasRef/overlayRef are inside the SAME conditionally-rendered box,
+      // so they're freshly-mounted <canvas> elements too — defaulting to
+      // 300×150 (the HTML canvas default) until sized. onVideoReady normally
+      // does this sizing, but it's skipped here on purpose (no startCamera()
+      // call on rescan) — read the size straight off the already-live track
+      // instead of waiting on this new <video> element's own loadedmetadata,
+      // which the reused track won't necessarily refire promptly.
+      const settings = activeTrackRef.current.getSettings();
+      if (settings.width && settings.height) {
+        if (canvasRef.current)  { canvasRef.current.width  = settings.width; canvasRef.current.height  = settings.height; }
+        if (overlayRef.current) { overlayRef.current.width = settings.width; overlayRef.current.height = settings.height; }
+      }
+    }
+    initLocation();
+  }, [status]);
 
   const handleScanClick = () => {
     log('Scan tapped');
