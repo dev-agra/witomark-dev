@@ -1338,41 +1338,52 @@ const TSScanPage = () => {
                 );
               })()}
 
-              {/* Dummy product card — real per-company product data is out of
-                  scope here (UI only); a genuine result always shows this
-                  placeholder unless the backend actually returned one. */}
-              {(authResponse.final_auth_result === 'genuine' || authResponse.final_auth_result === 'genuine_test') && (
+              {/* Product card — ONLY renders when the backend actually returned
+                  real product data (matches QR's hasProductContent gate at
+                  src/app/[slug]/page.tsx:1725). No placeholder/dummy content:
+                  a prior version of this card hardcoded a fake product name,
+                  a stock image, and an entirely made-up description that
+                  displayed regardless of what the backend returned — neither
+                  QR nor CM do this, and it was a mistake to add it here. */}
+              {(authResponse.final_auth_result === 'genuine' || authResponse.final_auth_result === 'genuine_test') &&
+               !!(authResponse.product_images?.length || authResponse.product_name || authResponse.product_description) && (
                 <div className="mt-3 pt-3 border-t border-gray-100">
-                  <div className="w-full rounded-lg overflow-hidden mb-2" style={{ aspectRatio: '4/3' }}>
-                    {/* eslint-disable-next-line @next/next/no-img-element */}
-                    <img
-                      src={authResponse.product_images?.[0] ?? '/medicine.jpg'}
-                      alt={authResponse.product_name ?? 'Prozoline D3'}
-                      className="w-full h-full object-cover"
-                    />
-                  </div>
-                  <h5 className="font-bold text-black text-body mb-1">{authResponse.product_name ?? 'Prozoline D3'}</h5>
-                  <p className="text-ref text-gray-600 leading-snug">
-                    {(() => {
-                      const desc = "Indrayani rice is naturally aromatic golden-brown rice, grown in the rich soils of Andhra Pradesh, without chemicals or shortcuts. It's got that just-milled freshness in every grain.";
-                      const limit = 120;
-                      const isLong = desc.length > limit;
-                      const shown = productExpanded || !isLong ? desc : desc.slice(0, limit);
-                      return (
-                        <>
-                          {shown}
-                          {isLong && (
-                            <>
-                              {productExpanded ? ' ' : '... '}
-                              <button onClick={() => setProductExpanded(v => !v)} className="text-[#02BC5F] font-semibold">
-                                {productExpanded ? 'READ LESS' : 'READ MORE'}
-                              </button>
-                            </>
-                          )}
-                        </>
-                      );
-                    })()}
-                  </p>
+                  {!!authResponse.product_images?.length && (
+                    <div className="w-full rounded-lg overflow-hidden mb-2" style={{ aspectRatio: '4/3' }}>
+                      {/* eslint-disable-next-line @next/next/no-img-element */}
+                      <img
+                        src={authResponse.product_images[0]}
+                        alt={authResponse.product_name ?? ''}
+                        className="w-full h-full object-cover"
+                      />
+                    </div>
+                  )}
+                  {authResponse.product_name && (
+                    <h5 className="font-bold text-black text-body mb-1">{authResponse.product_name}</h5>
+                  )}
+                  {authResponse.product_description && (
+                    <p className="text-ref text-gray-600 leading-snug">
+                      {(() => {
+                        const desc = authResponse.product_description;
+                        const limit = 120;
+                        const isLong = desc.length > limit;
+                        const shown = productExpanded || !isLong ? desc : desc.slice(0, limit);
+                        return (
+                          <>
+                            {shown}
+                            {isLong && (
+                              <>
+                                {productExpanded ? ' ' : '... '}
+                                <button onClick={() => setProductExpanded(v => !v)} className="text-[#02BC5F] font-semibold">
+                                  {productExpanded ? 'READ LESS' : 'READ MORE'}
+                                </button>
+                              </>
+                            )}
+                          </>
+                        );
+                      })()}
+                    </p>
+                  )}
                 </div>
               )}
 

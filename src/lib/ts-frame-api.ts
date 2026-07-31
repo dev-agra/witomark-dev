@@ -46,6 +46,7 @@ export interface TSAuthResponse {
   best_ber_v2_score?: number;
   product_name?: string | null;
   product_images?: string[];
+  product_description?: string | null;
 }
 
 export interface TSAuthOptions {
