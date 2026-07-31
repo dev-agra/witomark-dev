@@ -42,10 +42,11 @@
 // more robust against any one frame being blurred/misaligned.
 
 
-import React, { useRef, useState, useEffect, useCallback } from "react";
+import React, { useRef, useState, useEffect } from "react";
 import Image from "next/image";
 import { Loader } from "lucide-react";
-import { getUserLocation, Coordinates } from "@/utils/location";
+import { getUserLocation, checkLocationPermission, Coordinates } from "@/utils/location";
+import { selectBestCamera as selectBestCameraShared, MIN_CAMERA_RESOLUTION } from "@/lib/camera";
 import { TS_BASE_URL } from "@/utils/constants";
 import { MARKER_SIZE_MAP as CM_MARKER_SIZE_MAP } from "@/constants/cm";
 import { sampleTwoCopies, lookupCode, passesParityGate, majorityVoteBinary, drawCornerBlocks, DEFAULT_GEOM, exactCornerCells, hasEvenParity } from "@/lib/cm-corner-code";
@@ -563,18 +564,35 @@ const TSVanillaDetectionTestPage = () => {
   const locationRef = useRef<Coordinates | null>(null);
 
   // Shared logging/debug plumbing (same context QR/DM/CM use) — logging is
-  // ALWAYS on (addLog, not gated by showDebug) so a failure that happens
-  // before anyone thinks to open the panel still has its history available
-  // afterward; only the PANEL's visibility is gated by (showDebug || isDebug).
-  const { isDebug, addLog: log, logs, extractionImages, setExtractionImages } = useDebug();
+  // ALWAYS on (addLog) so a failure that happens before anyone unlocks the
+  // panel still has its history available afterward; only the PANEL's
+  // visibility is gated by isDebug.
+  const { isDebug, enableDebug, addLog: log, logs, extractionImages, setExtractionImages } = useDebug();
 
-  const [showDebug, setShowDebug] = useState(false);
-  const lastTapRef = useRef<number>(0);
-  const handleDoubleTap = useCallback(() => {
-    const now = Date.now();
-    if (now - lastTapRef.current < 350) setShowDebug(v => !v);
-    lastTapRef.current = now;
-  }, []);
+  // Debug unlock — 5 taps on the landing page's fingerprint icon + password,
+  // matching QR's ActiveQRLandingPage exactly (same password, same flow).
+  // Previously this page instead had a free double-tap-anywhere toggle with
+  // no password at all (any tap on the whole page, twice within 350ms) —
+  // genuinely no gate, unlike every other scanner route.
+  const [tapCount, setTapCount] = useState(0);
+  const [showPasswordModal, setShowPasswordModal] = useState(false);
+  const [passwordInput, setPasswordInput] = useState("");
+  const [passwordError, setPasswordError] = useState(false);
+  const handleFingerprintTap = () => {
+    const next = tapCount + 1;
+    if (next >= 5) { setTapCount(0); setShowPasswordModal(true); }
+    else setTapCount(next);
+  };
+  const handlePasswordSubmit = () => {
+    if (passwordInput === "witoadmin@123") {
+      enableDebug();
+      setShowPasswordModal(false);
+      setPasswordInput("");
+      setPasswordError(false);
+    } else {
+      setPasswordError(true);
+    }
+  };
 
   const isRunning          = useRef(false);
   const cvReady            = useRef(false);
@@ -719,6 +737,20 @@ const TSVanillaDetectionTestPage = () => {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  // Location prefetch on MOUNT — matches QR's [slug]/page.tsx pattern
+  // (location.prefetch() at mount, before Scan is even tapped). Previously
+  // TS only requested location 300ms AFTER the camera stream was already
+  // live (inside onVideoReady), i.e. sequential (camera time + location
+  // time), and gave the GPS fix zero head start. Warming it here means by
+  // the time a scan actually needs it, it's often already resolved.
+  useEffect(() => {
+    (async () => {
+      const hasAccess = await checkLocationPermission();
+      if (hasAccess) initLocation();
+    })();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
   // Camera starts as soon as the user taps Scan (status → 'capturing') — NOT
   // gated on cvLoaded any more. Live detection has no OpenCV dependency (see
   // detectMarker above), so there's no reason to make the user wait for an
@@ -727,7 +759,10 @@ const TSVanillaDetectionTestPage = () => {
   // be ready by the time processAllFrames reaches Stage 1's applyPerspective
   // call, which is several seconds into a scan (20 captured frames), plenty of
   // time in practice; applyPerspective already no-ops safely if cv isn't ready.
-  useEffect(() => { if (status === 'capturing') startCamera(); }, [status]);
+  // Location fires in PARALLEL with camera start (matching QR), not 300ms
+  // after — the mount-time prefetch above already covers the common case,
+  // this re-fires so a scan started well after mount still gets a fresh fix.
+  useEffect(() => { if (status === 'capturing') { startCamera(); initLocation(); } }, [status]);
 
   const handleScanClick = () => {
     log('Scan tapped');
@@ -746,30 +781,16 @@ const TSVanillaDetectionTestPage = () => {
 
   // ─── Camera ──────────────────────────────────────────────────────────────
 
-  const rankCamera = async (deviceId: string, label: string): Promise<{deviceId:string;score:number}> => {
-    try {
-      // Probe at 640×480, NOT 4096×4096 — getCapabilities() reports the same
-      // values regardless of the negotiated stream resolution, but a huge
-      // "ideal" makes each probe negotiate for ~200-500ms on low-end Android,
-      // and this runs once PER back camera before scanning can start. Mirrors
-      // fetchCameraCapabilities() in src/lib/camera.ts, which already does this.
-      const stream = await navigator.mediaDevices.getUserMedia({ video: { deviceId:{exact:deviceId}, width:{ideal:640}, height:{ideal:480} } });
-      const track = stream.getVideoTracks()[0];
-      const caps = track.getCapabilities();
-      track.stop(); stream.getTracks().forEach(t => t.stop());
-      let score = ((caps.width?.max??0)*(caps.height?.max??0))/1_000_000;
-      const maxZoom = (caps as any).zoom?.max ?? 1;
-      if (maxZoom > 1) score += maxZoom * 10;
-      const focusModes: string[] = (caps as any).focusMode ?? [];
-      if (focusModes.includes('continuous') || focusModes.includes('auto')) score += 20;
-      const lower = label.toLowerCase();
-      if (lower.includes('ultra')||lower.includes('wide')) score -= 15;
-      else if (lower.includes('tele')) score -= 10;
-      else if (lower.includes('macro')) score += 20;
-      else if (lower.includes('main')||lower.includes('primary')) score += 10;
-      return { deviceId, score };
-    } catch { return { deviceId, score: 0 }; }
-  };
+  // Camera selection was previously a homegrown label-keyword heuristic
+  // (score += 20 for "macro" in the label!) that broke on Samsung devices —
+  // Samsung phones commonly expose a dedicated macro lens as its own "back"
+  // device, and boosting it above the main camera picks a close-focus
+  // specialty lens with poor resolution for normal-distance scanning. Now
+  // uses the SAME hardened selector QR/CM already use (src/lib/camera.ts):
+  // filters by min resolution, then prefers the camera with the WIDEST
+  // focus-distance RANGE (real capability data, not label guessing) — a
+  // macro lens's range is inherently tiny, so it naturally loses to the main
+  // camera instead of being preferred.
 
   // Shared setup once a stream's video metadata is ready — used by both the
   // initial startCamera() bootstrap and the debug-only manual switchCamera().
@@ -799,7 +820,7 @@ const TSVanillaDetectionTestPage = () => {
     if (caps?.zoom) {
       const min = caps.zoom.min??1, max = caps.zoom.max??8;
       setZoomRange({ min, max });
-      const init = Math.min(4, max);
+      const init = Math.min(5, max);
       setZoomLevel(init);
       await track.applyConstraints({ advanced:[{zoom:init} as any] }).catch(()=>{});
     }
@@ -830,10 +851,14 @@ const TSVanillaDetectionTestPage = () => {
       let chosenId: string|null = null;
       if (candidates.length > 1) {
         initial.getTracks().forEach(t => t.stop());
-        const rankings = await Promise.all(candidates.map(d => rankCamera(d.deviceId, d.label)));
-        rankings.sort((a,b) => b.score-a.score);
-        chosenId = rankings[0].deviceId;
-        log(`ranked cameras, chose ${chosenId?.slice(0,8)}…`);
+        const result = await selectBestCameraShared(
+          candidates,
+          () => {},
+          (message) => { log(`camera selection failed: ${message}`); },
+        );
+        chosenId = result.deviceId || null;
+        if (result.maxResolution !== null) cameraIdealPxRef.current = result.maxResolution;
+        log(`selected camera ${chosenId?.slice(0,8) ?? '(none)'}…`);
       }
       setAvailableCameras(candidates);
       const initialChoice = chosenId ?? candidates[0]?.deviceId ?? null;
@@ -842,10 +867,23 @@ const TSVanillaDetectionTestPage = () => {
       const stream = chosenId
         ? await navigator.mediaDevices.getUserMedia({ video: { deviceId:{exact:chosenId}, width:{ideal:cameraIdealPxRef.current}, height:{ideal:cameraIdealPxRef.current} } })
         : initial;
+      const track = stream.getVideoTracks()[0];
+      const settings = track.getSettings();
+      if (settings.width && settings.height && Math.min(settings.width, settings.height) < MIN_CAMERA_RESOLUTION) {
+        stream.getTracks().forEach(t => t.stop());
+        log(`camera resolution too low: ${settings.width}×${settings.height}px (need ≥${MIN_CAMERA_RESOLUTION}px)`);
+        setErrorKind('generic');
+        setErrorMsg(`Your camera's resolution (${settings.width}×${settings.height}px) is too low for accurate scanning.`);
+        setStatus('error');
+        return;
+      }
       log('camera stream attached — waiting for video metadata');
       const video = videoRef.current!;
       video.srcObject = stream;
-      video.onloadedmetadata = () => { onVideoReady(video, stream); setTimeout(() => initLocation(), 300); };
+      // Location no longer fetched here — it's already firing in parallel
+      // with startCamera() (see the status==='capturing' effect above), so
+      // waiting for video-ready would only make it slower, not more reliable.
+      video.onloadedmetadata = () => { onVideoReady(video, stream); };
     } catch(e) {
       const msg = e instanceof Error ? `${e.name}: ${e.message}` : String(e);
       log(`startCamera threw: ${msg}`);
@@ -1312,7 +1350,16 @@ const TSVanillaDetectionTestPage = () => {
       const sW = Math.hypot(outer.tr.x - outer.tl.x, outer.tr.y - outer.tl.y);
       const sH = Math.hypot(outer.bl.x - outer.tl.x, outer.bl.y - outer.tl.y);
       const outerSide = (sW + sH) / 2;
-      if (outerSide < minPxScaled || outerSide > maxPxScaled * 3) continue;
+      // Asymmetric on purpose, but the min side used to be a HARD cutoff (no
+      // allowance at all) while the max side already allows up to 3×. That
+      // meant a marker that was too FAR away got silently dropped in this
+      // loop — `detection` came back null, so the outer "Move closer" check
+      // in loop() (which compares detection.size, and only runs if detection
+      // is non-null) never had anything to compare and never fired. "Move
+      // back" worked fine because oversized candidates DO make it through.
+      // 0.3 gives the same kind of generous margin on the low end so a
+      // too-far marker still returns a detection the outer code can flag.
+      if (outerSide < minPxScaled * 0.3 || outerSide > maxPxScaled * 3) continue;
 
       // ── Border-ring probe: the actual uniqueness gate (see the constants
       //    above for why the 1:7 nested check can't do this job alone).
@@ -1492,13 +1539,17 @@ const TSVanillaDetectionTestPage = () => {
         overlayCtx.clearRect(0, 0, overlayRef.current!.width, overlayRef.current!.height);
         // Progress pill — same shared drawGuideMessage(..., progress) call QR
         // uses for its "Scanning... X%" overlay, just keyed off frames captured
-        // so far instead of a decode-attempt counter.
+        // so far instead of a decode-attempt counter. Both this and Move
+        // closer/back render at the same bottom-center anchor, so once
+        // capture has actually started, progress takes priority and the
+        // guidance pill is suppressed (else if, not a second independent if)
+        // — otherwise a single jittery out-of-range frame mid-capture would
+        // draw "Move closer" directly on top of the progress bar.
         const captured = capturedFramesRef.current.length;
         if (captured > 0 && captured < GRID_FRAMES) {
           const pct = Math.round((captured / GRID_FRAMES) * 100);
           drawGuideMessage(overlayCtx, `Capturing... ${pct}%`, video.videoWidth, video.videoHeight, '#037a3f', pct);
-        }
-        if (detection) {
+        } else if (detection) {
           if (detection.size < minPxRef.current)
             drawGuideMessage(overlayCtx, 'Move closer', video.videoWidth, video.videoHeight, '#FF9500');
           else if (detection.size > maxPxRef.current)
@@ -1621,7 +1672,7 @@ const TSVanillaDetectionTestPage = () => {
     const bitFracSum = { bl: new Array(6).fill(0), br: new Array(6).fill(0) };
     let bitFracCount = 0;
     let debugCaptured = false;
-    const debugAll = showDebug || isDebug;
+    const debugAll = isDebug;
     const allFrames: Array<{ captured: string; aligned: string; orientation: number }> = [];
     for (let i = 0; i < frames.length; i++) {
       const f = frames[i];
@@ -1809,7 +1860,7 @@ const TSVanillaDetectionTestPage = () => {
   const guideSizePx = (idealPxOverride / guideDimen) * 384;
 
   return (
-    <div className="relative w-full min-h-screen overflow-hidden bg-white" onClick={handleDoubleTap}>
+    <div className="relative w-full min-h-screen overflow-hidden bg-white">
       {/* Landing page — Witomark logo is a placeholder; the real per-company
           backend integration is out of scope here (UI only). */}
       {!showScanner && (
@@ -1828,7 +1879,7 @@ const TSVanillaDetectionTestPage = () => {
           </div>
 
           <div className="flex items-center gap-3 px-4 py-4">
-            <div className="shrink-0">
+            <div onClick={handleFingerprintTap} className="shrink-0 cursor-pointer select-none">
               <Image src="/Landing-Page-Mock-Fingerprint.png" alt="Dense Code" width={56} height={56} />
             </div>
             <div className="flex flex-col">
@@ -1853,6 +1904,42 @@ const TSVanillaDetectionTestPage = () => {
           <div className="fixed bottom-0 left-0 right-0 bg-[#02BC5F] py-3 text-center z-10">
             <p className="text-white text-ref font-medium">Authentication powered by Witomark</p>
           </div>
+
+          {/* Debug password modal — 5 taps on the fingerprint icon above,
+              same password/flow as QR's ActiveQRLandingPage. */}
+          {showPasswordModal && (
+            <div className="fixed inset-0 z-[9998] flex items-center justify-center bg-black/60">
+              <div className="bg-white rounded-2xl p-6 mx-6 shadow-xl w-full max-w-xs">
+                <h3 className="text-h2 font-bold mb-3 text-black">Debug Mode</h3>
+                <input
+                  type="password"
+                  value={passwordInput}
+                  onChange={(e) => { setPasswordInput(e.target.value); setPasswordError(false); }}
+                  onKeyDown={(e) => e.key === "Enter" && handlePasswordSubmit()}
+                  placeholder="Enter password"
+                  className="w-full border border-gray-300 rounded-lg px-3 py-2 text-body text-black mb-2 outline-none focus:border-gray-500"
+                  autoFocus
+                />
+                {passwordError && (
+                  <p className="text-red-500 text-ref mb-2">Incorrect password</p>
+                )}
+                <div className="flex gap-2 mt-1">
+                  <button
+                    onClick={() => { setShowPasswordModal(false); setPasswordInput(""); setPasswordError(false); }}
+                    className="flex-1 py-2 text-btn border border-gray-200 rounded-full text-gray-700"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    onClick={handlePasswordSubmit}
+                    className="flex-1 py-2 text-btn bg-black text-white rounded-full"
+                  >
+                    Enter
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
         </div>
       )}
 
@@ -2034,7 +2121,7 @@ const TSVanillaDetectionTestPage = () => {
             </div>
           )}
 
-          {(showDebug || isDebug) && (
+          {isDebug && (
             <div className="mt-6 space-y-4 border-t-2 border-dashed border-gray-400 pt-4">
               <p className="text-xs font-bold text-black uppercase tracking-widest text-center">
                 Debug panel · double-tap to hide
