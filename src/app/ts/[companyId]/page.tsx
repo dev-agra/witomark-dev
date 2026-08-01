@@ -1376,7 +1376,7 @@ const TSCompanyScanPage = () => {
 
           <div className="flex items-center gap-3 px-4 py-4">
             <div onClick={handleFingerprintTap} className="shrink-0 cursor-pointer select-none">
-              <Image src="/Landing-Page-Mock-Fingerprint.png" alt="Dense Code" width={56} height={56} />
+              <Image src="/TS-Fingerprint.png" alt="Dense Code" width={56} height={56} />
             </div>
             <div className="flex flex-col">
               <h2 className="text-h2 font-bold text-black">Verify authenticity</h2>
