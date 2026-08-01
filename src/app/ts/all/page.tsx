@@ -221,6 +221,14 @@ const DEFAULT_MIN_PX    = 500;
 const DEFAULT_MAX_PX    = 700;
 const DEFAULT_TARGET_PX = 600;
 const GRID_FRAMES       = 20;
+// If nothing's been detected for this long while frames are already
+// captured, discard progress and start over — covers "moved the camera away
+// mid-scan, came back to a different marker (or nothing at all)". Not an
+// identity check (TS can't do that client-side — the corner code only
+// encodes size class, not identity); this only catches a SUSTAINED, complete
+// loss of tracking, not a smooth pan between two markers that never drops
+// detection.
+const LOST_TRACKING_MS = 2000;
 // Longer side of the detection canvas the video is downscaled to before
 // OpenCV contour-finding. Aspect-ratio-preserving (see loop()/detectMarker) —
 // NOT a fixed 600x600 square, since real camera streams are essentially never
@@ -356,6 +364,9 @@ const TSScanPage = () => {
   const isRunning          = useRef(false);
   const cvReady            = useRef(false);
   const consecutiveRef     = useRef(0);
+  // Last time detectMarker actually found a candidate (any size — this is
+  // about presence, not range). See LOST_TRACKING_MS / loop().
+  const lastDetectionFoundAtRef = useRef(0);
   const animationFrameId   = useRef<number|null>(null);
   const referenceCanvasRef = useRef<HTMLCanvasElement|null>(null);
   const refGrayNormRef     = useRef<Float32Array|null>(null);
@@ -960,6 +971,20 @@ const TSScanPage = () => {
 
     try {
       const detection = detectMarker(window.cv, imageData);
+
+      // Discard progress on a sustained tracking loss (see LOST_TRACKING_MS)
+      // — covers "moved the camera away mid-scan". Checked BEFORE the
+      // overlay draw below so the reset takes effect the same frame.
+      const nowTick = performance.now();
+      if (detection) {
+        lastDetectionFoundAtRef.current = nowTick;
+      } else if (capturedFramesRef.current.length > 0 && nowTick - lastDetectionFoundAtRef.current > LOST_TRACKING_MS) {
+        log(`tracking lost for >${LOST_TRACKING_MS}ms — discarding ${capturedFramesRef.current.length} captured frame(s)`);
+        capturedFramesRef.current.forEach(f => { try { f.canvas.width = 0; f.canvas.height = 0; } catch(_) {} });
+        capturedFramesRef.current = [];
+        consecutiveRef.current = 0;
+      }
+
       if (overlayCtx) {
         overlayCtx.clearRect(0, 0, overlayRef.current!.width, overlayRef.current!.height);
         // Progress pill — same shared drawGuideMessage(..., progress) call QR

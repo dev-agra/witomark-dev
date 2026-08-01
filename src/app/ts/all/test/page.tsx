@@ -257,6 +257,13 @@ const GRID_FRAMES       = 20;
 // Only applies to a fresh camera start — a re-scan reuses the already-settled
 // stream, so `loopStartRef` is deliberately NOT reset there.
 const WARMUP_MS = 600;
+// If nothing's been detected for this long while frames are already
+// captured, discard progress and start over — covers "moved the camera away
+// mid-scan, came back to a different marker (or nothing at all)". Not an
+// identity check (TS can't do that client-side — see the corner-code-only
+// discussion this session); this only catches a SUSTAINED, complete loss of
+// tracking, not a smooth pan between two markers that never drops detection.
+const LOST_TRACKING_MS = 2000;
 
 // ─── Border-ring probe (uniqueness gate) ─────────────────────────────────────
 // The nested 1:7 inner-square check ALONE cannot tell our marker apart from a
@@ -597,6 +604,13 @@ const TSVanillaDetectionTestPage = () => {
   const isRunning          = useRef(false);
   const cvReady            = useRef(false);
   const consecutiveRef     = useRef(0);
+  // Last time detectMarker actually found a candidate (any size — this is
+  // about presence, not range). If nothing's been detected for
+  // LOST_TRACKING_MS while frames are already captured, we discard progress
+  // — see the loop() check. Initialized fresh each time the camera opens
+  // (alongside loopStartRef) so the timer doesn't fire before the camera's
+  // even had a first frame to look at.
+  const lastDetectionFoundAtRef = useRef(0);
   const animationFrameId   = useRef<number|null>(null);
   const referenceCanvasRef = useRef<HTMLCanvasElement|null>(null);
   const refGrayNormRef     = useRef<Float32Array|null>(null);
@@ -1574,6 +1588,20 @@ const TSVanillaDetectionTestPage = () => {
       const detectT0 = performance.now();
       const detection = detectMarker(imageData);
       const detectMs = performance.now() - detectT0;
+
+      // Discard progress on a sustained tracking loss (see LOST_TRACKING_MS)
+      // — covers "moved the camera away mid-scan". Checked BEFORE the
+      // overlay draw below so the reset takes effect the same frame (the
+      // progress pill disappears immediately, not one tick late).
+      if (detection) {
+        lastDetectionFoundAtRef.current = detectT0;
+      } else if (capturedFramesRef.current.length > 0 && detectT0 - lastDetectionFoundAtRef.current > LOST_TRACKING_MS) {
+        log(`tracking lost for >${LOST_TRACKING_MS}ms — discarding ${capturedFramesRef.current.length} captured frame(s)`);
+        capturedFramesRef.current.forEach(f => { try { f.canvas.width = 0; f.canvas.height = 0; } catch(_) {} });
+        capturedFramesRef.current = [];
+        consecutiveRef.current = 0;
+      }
+
       detectTickRef.current++;
       if (detectTickRef.current % 30 === 0) {
         const fr = lastFillRatioRef.current;
