@@ -55,6 +55,22 @@ export interface TSAuthOptions {
   companyId?: string;
 }
 
+// Thrown by sendTSRequestBody on a non-2xx response. Carries the HTTP status
+// and (when present) the backend's `reason` code so callers can branch on
+// structured data — e.g. company_id validation failures (403 company_mismatch,
+// 404 company not found) — instead of matching on the human-readable message.
+export class TSAuthApiError extends Error {
+  status: number;
+  reason?: string;
+
+  constructor(message: string, status: number, reason?: string) {
+    super(message);
+    this.name = "TSAuthApiError";
+    this.status = status;
+    this.reason = reason;
+  }
+}
+
 // Builds the exact JSON body /fingerprints/ts-authentication/ receives — split
 // out from sendTSBatch so callers (corner-scan's debug panel) can capture and
 // export the REAL request for sharing with the backend team, rather than only
@@ -105,9 +121,10 @@ export async function sendTSRequestBody(body: Record<string, unknown>): Promise<
   }
 
   if (!resp.ok) {
-    const err = parsed as { error?: unknown; detail?: unknown };
+    const err = parsed as { error?: unknown; detail?: unknown; reason?: unknown };
     const msg = err.error ?? err.detail ?? `HTTP ${resp.status}`;
-    throw new Error(typeof msg === "string" ? msg : JSON.stringify(msg));
+    const reason = typeof err.reason === "string" ? err.reason : undefined;
+    throw new TSAuthApiError(typeof msg === "string" ? msg : JSON.stringify(msg), resp.status, reason);
   }
   return parsed as TSAuthResponse;
 }

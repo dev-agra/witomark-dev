@@ -182,7 +182,7 @@ export interface TSCameraSelection { deviceId: string; tier: TSCameraTier | null
 
 const TS_FOCUS_BANDS: Array<{ min: number; max: number; tier: TSCameraTier }> = [
   { min: 0.01, max: 0.11, tier: { cameraIdealPx: 1080, zoom: 5 } },
-  { min: 0.11, max: 0.16, tier: { cameraIdealPx: 3000, zoom: 3 } },
+  { min: 0.11, max: 0.16, tier: { cameraIdealPx: 3000, zoom: 4 } },
   { min: 0.16, max: 0.21, tier: { cameraIdealPx: 3000, zoom: 5.6 } },
 ];
 

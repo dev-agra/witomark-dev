@@ -36,13 +36,14 @@
 import React, { useRef, useState, useEffect } from "react";
 import Image from "next/image";
 import { Loader } from "lucide-react";
-import { getUserLocation, Coordinates } from "@/utils/location";
+import { getUserLocation, checkLocationPermission, Coordinates } from "@/utils/location";
 import { TS_BASE_URL } from "@/utils/constants";
 import { MARKER_SIZE_MAP as CM_MARKER_SIZE_MAP } from "@/constants/cm";
 import { sampleTwoCopies, lookupCode, passesParityGate, majorityVoteBinary, drawCornerBlocks, DEFAULT_GEOM, exactCornerCells, hasEvenParity } from "@/lib/cm-corner-code";
 import { buildTSRequestBody, sendTSRequestBody, computeTSFrameMetadata, type TSAuthResponse } from "@/lib/ts-frame-api";
 import { useDebug } from "@/lib/debug-context";
 import { drawGuideMessage } from "@/lib/scanner-ui";
+import { selectCameraForTS, type TSCameraTier } from "@/lib/camera";
 
 declare global {
   interface Window { cv: any; }
@@ -217,9 +218,11 @@ function eccGrayToCanvas(gray: Float32Array, W: number, H: number): HTMLCanvasEl
   return out;
 }
 
-const DEFAULT_MIN_PX    = 500;
-const DEFAULT_MAX_PX    = 700;
-const DEFAULT_TARGET_PX = 600;
+// Per the colleague-supplied camera spec — identical across all three tiers
+// (only feed resolution and zoom vary by tier, not this range).
+const DEFAULT_MIN_PX    = 460;
+const DEFAULT_MAX_PX    = 540;
+const DEFAULT_TARGET_PX = 500;
 const GRID_FRAMES       = 20;
 // If nothing's been detected for this long while frames are already
 // captured, discard progress and start over — covers "moved the camera away
@@ -229,16 +232,44 @@ const GRID_FRAMES       = 20;
 // loss of tracking, not a smooth pan between two markers that never drops
 // detection.
 const LOST_TRACKING_MS = 2000;
+
+// ─── Border-ring probe (uniqueness gate) ─────────────────────────────────────
+// The nested 1:7 inner-square check ALONE cannot tell our marker apart from a
+// QR code (QR V8's finder/total is exactly 1/7). What actually distinguishes
+// our marker is that its border is a CONTINUOUS SOLID ring — a QR's perimeter
+// is alternating light/dark modules, so sampling along it comes back ~half
+// light. Inset to the border's mid-thickness (~half of 8.6%).
+const BORDER_PROBE_INSET = 0.043;
+// Fraction of samples along ONE edge that must read dark for that edge to pass.
+const BORDER_EDGE_DARK_MIN = 0.8;
+// How many of the 4 edges must pass. Deliberately 3, not 4: glare or motion
+// blur can wash out a single edge of a genuine marker, and demanding all four
+// would turn that into a false NEGATIVE. A QR fails on all four, so 3-of-4
+// still separates them cleanly.
+const BORDER_EDGES_REQUIRED = 3;
+const BORDER_SAMPLES_PER_EDGE = 12;
+
+// ─── Inner alignment-square size gate ────────────────────────────────────────
+// Size of the inner alignment square relative to the marker's OUTER side. Real
+// value across all 20 letters (src/constants/cm.ts) is 0.168-0.177 (~1:5.8) —
+// NOT the old 14/98=0.1429 (1:7) this replaced, which matched no letter and
+// let QR versions 4-20 through. Compared as a ratio (scale-invariant), not an
+// absolute pixel size. Cannot exclude QR entirely (V6's finder/total is 0.171,
+// essentially identical to our real 0.172) — the border-ring probe above is
+// what actually separates those; this gate just narrows the field.
+const INNER_RATIO_MIN = 1 / 7;   // 0.1429
+const INNER_RATIO_MAX = 1 / 5;   // 0.2000
+
 // Longer side of the detection canvas the video is downscaled to before
-// OpenCV contour-finding. Aspect-ratio-preserving (see loop()/detectMarker) —
+// detection. Aspect-ratio-preserving (see loop()/detectMarker) —
 // NOT a fixed 600x600 square, since real camera streams are essentially never
 // actually square even when a square "ideal" is requested.
 const DETECTION_MAX     = 600;
-// Only candidate quads whose bounding box fits within this window (native
+// Only candidate components whose bounding box fits within this window (native
 // video px, centered on the frame — roughly matching where the on-screen
 // guide box is drawn, plus margin for imperfect aiming) are considered at
 // all. Without this, ANY large rectangle in view — a monitor bezel, a
-// doorframe, a laptop lid — is just another plausible 4-corner quad and can
+// doorframe, a laptop lid — is just another plausible dark blob and can
 // get mistaken for the marker's outer border, especially when testing against
 // a marker displayed on a screen instead of printed.
 const GUIDE_WINDOW_HALF_PX = DEFAULT_MAX_PX * 1.4;
@@ -246,6 +277,76 @@ const GUIDE_WINDOW_HALF_PX = DEFAULT_MAX_PX * 1.4;
 // known) per-letter alignmentSize. Matches the geometry DEFAULT_GEOM was
 // calibrated against (70×70 normalised space, scaled ×8).
 const LETTER_OUT = 70 * 8;
+
+// ─── Vanilla-JS detector — replaces Canny+findContours for live detection ────
+// Otsu binarise + connected-components (Stage 1/2 processing below still uses
+// OpenCV for ECC align + grid extraction — this only changes how the marker
+// is FOUND per frame). Validated in /ts/lab against the OpenCV baseline: ~1.4-
+// 1.5× faster median per-frame cost, meaningfully higher hit rate, and when
+// the two disagreed on where the marker was, OpenCV was consistently the one
+// drifting onto a LARGER object (Canny finds edges regardless of which side
+// is dark, so a light card's silhouette is as valid an "outer quad" to it as
+// the marker's own black ring — thresholding can't make that mistake).
+//
+// The nested inner-square match is REQUIRED, not optional, exactly like the
+// OpenCV path always required it: a candidate with no matching inner square is
+// rejected and the next-largest dark candidate is tried, rather than treating
+// any correctly-sized dark blob as "the marker".
+
+type VanillaBuffers = {
+  w: number; h: number;
+  gray: Uint8Array;
+  bin: Uint8Array;
+  stack: Int32Array;
+  hist: Int32Array;
+};
+
+function ensureVanillaBuffers(ref: React.MutableRefObject<VanillaBuffers | null>, w: number, h: number): VanillaBuffers {
+  const cur = ref.current;
+  if (cur && cur.w === w && cur.h === h) return cur;
+  const next: VanillaBuffers = {
+    w, h,
+    gray: new Uint8Array(w * h),
+    bin: new Uint8Array(w * h),
+    stack: new Int32Array(w * h),
+    hist: new Int32Array(256),
+  };
+  ref.current = next;
+  return next;
+}
+
+function otsuFromHistogram(hist: Int32Array, total: number): number {
+  let sum = 0;
+  for (let i = 0; i < 256; i++) sum += i * hist[i];
+  let sumB = 0, wB = 0, varMax = -1, threshold = 128;
+  for (let t = 0; t < 256; t++) {
+    wB += hist[t];
+    if (wB === 0) continue;
+    const wF = total - wB;
+    if (wF === 0) break;
+    sumB += t * hist[t];
+    const mB = sumB / wB;
+    const mF = (sum - sumB) / wF;
+    const varBetween = wB * wF * (mB - mF) * (mB - mF);
+    if (varBetween > varMax) { varMax = varBetween; threshold = t; }
+  }
+  return threshold;
+}
+
+// Components smaller than this (in detection-canvas px) are ignored outright
+// — the marker's ring and inner square are both far above this even at the
+// smallest supported marker size, while interior noise specks are far below.
+const MIN_COMPONENT_PX = 40;
+
+type VanillaComponent = {
+  size: number;
+  minX: number; maxX: number; minY: number; maxY: number;
+  // Corner extremes — for a rotated square, TL/BR are the extremes of (x+y)
+  // and TR/BL the extremes of (x-y). Works for a hollow ring too, since the
+  // extremes still land on the outer boundary's corners.
+  tl: { x: number; y: number }; tr: { x: number; y: number };
+  br: { x: number; y: number }; bl: { x: number; y: number };
+};
 
 // ─────────────────────────────────────────────────────────────────────────────
 
@@ -270,6 +371,15 @@ const TSScanPage = () => {
   const [zoomLevel, setZoomLevel]   = useState(1);
   const [zoomRange, setZoomRange]   = useState({ min: 1, max: 8 });
   const activeTrackRef = useRef<MediaStreamTrack | null>(null);
+  // Feed resolution — starts at 3000 (this route's historical default) but is
+  // overwritten by startCamera() with whichever tier selectCameraForTS
+  // matches (1080 or 3000) before the real capture stream opens.
+  const cameraIdealPxRef = useRef(3000);
+  // Set once per startCamera() call, from the tiered selection. Read by
+  // onVideoReady to hard-enforce the tier's resolution/zoom. NOT consulted by
+  // switchCamera's manual debug override, which deliberately bypasses the
+  // tier system entirely (see onVideoReady's enforceTier param).
+  const tsCameraTierRef = useRef<TSCameraTier | null>(null);
 
   // Camera device selection — debug-only manual override of the auto-ranked
   // camera choice (see rankCamera). Populated once startCamera enumerates.
@@ -288,7 +398,7 @@ const TSScanPage = () => {
   // Classifies the current status==='error' card into one of the 3 branded
   // error variants (Invalid Dense Code / Unstable Internet / Something went
   // wrong) — set alongside each setErrorMsg call.
-  const [errorKind, setErrorKind] = useState<"invalid" | "network" | "generic">("generic");
+  const [errorKind, setErrorKind] = useState<"invalid" | "network" | "generic" | "device_unsupported">("generic");
 
   // Shown as a sub-banner under the "Verifying…" card when stage 3
   // (authenticating) is taking unusually long.
@@ -367,6 +477,19 @@ const TSScanPage = () => {
   // Last time detectMarker actually found a candidate (any size — this is
   // about presence, not range). See LOST_TRACKING_MS / loop().
   const lastDetectionFoundAtRef = useRef(0);
+  // Reused across frames for the vanilla detector — allocating fresh
+  // Uint8Arrays every rAF tick would dominate at 30fps.
+  const vanillaBuffersRef = useRef<VanillaBuffers | null>(null);
+  // Diagnostics from the last detection — logged periodically, not gates.
+  const lastComponentCountRef = useRef(0);
+  const lastBorderRef = useRef<{ fracs: number[]; passed: number } | null>(null);
+  const lastFillRatioRef = useRef<number | null>(null);
+  const lastInnerRatioRef = useRef<number | null>(null);
+  const detectTickRef = useRef(0);
+  // Detection-interval throttle, ms-based — rAF fires at display refresh
+  // rate, unrelated to how often detection actually needs to run.
+  const DETECT_INTERVAL_MS = 120;
+  const lastDetectAtRef = useRef(0);
   const animationFrameId   = useRef<number|null>(null);
   const referenceCanvasRef = useRef<HTMLCanvasElement|null>(null);
   const refGrayNormRef     = useRef<Float32Array|null>(null);
@@ -445,11 +568,26 @@ const TSScanPage = () => {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // Camera starts only after the user taps Scan (status → 'capturing') AND OpenCV
-  // is ready. cvLoaded is REAL STATE (not a ref) and a genuine dependency here —
-  // that's what makes this trigger correctly even though status was already
-  // 'capturing' from the click: React reruns an effect when ANY dependency
-  // changes, so cvLoaded flipping false→true fires this on its own.
+  // Location prefetch on MOUNT — matches QR's [slug]/page.tsx pattern
+  // (location.prefetch() at mount, before Scan is even tapped). Previously
+  // this page only requested location 300ms AFTER the camera stream was
+  // already live (sequential: camera time + location time, no head start).
+  useEffect(() => {
+    (async () => {
+      const hasAccess = await checkLocationPermission();
+      if (hasAccess) initLocation();
+    })();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // Camera starts as soon as the user taps Scan (status → 'capturing') — NOT
+  // gated on cvLoaded any more. Live detection has no OpenCV dependency (the
+  // vanilla detector), so there's no reason to make the user wait for an
+  // ~8MB WASM load before the camera even opens. OpenCV keeps loading in the
+  // background (the effect above, unconditional on mount) — it only needs to
+  // be ready by the time processAndSendAllFrames reaches applyPerspective,
+  // several seconds into a scan (20 captured frames), plenty of time in
+  // practice; applyPerspective already no-ops safely if cv isn't ready.
   //
   // !activeTrackRef.current guards against a real bug: reset() (Scan Again)
   // also sets status back to 'capturing' to reuse the SAME still-live stream
@@ -481,7 +619,7 @@ const TSScanPage = () => {
   // is the more surgical fix for now; switching to CSS-hide is the more
   // thorough one if this keeps causing trouble.
   useEffect(() => {
-    if (!(status === 'capturing' && cvLoaded)) return;
+    if (status !== 'capturing') return;
     if (!activeTrackRef.current) {
       startCamera();
     } else if (videoRef.current && !videoRef.current.srcObject) {
@@ -500,7 +638,11 @@ const TSScanPage = () => {
         if (overlayRef.current) { overlayRef.current.width = settings.width; overlayRef.current.height = settings.height; }
       }
     }
-  }, [status, cvLoaded]);
+    // Location fires in PARALLEL with camera start (matching QR), not 300ms
+    // after — the mount-time prefetch above already covers the common case,
+    // this re-fires so a scan started well after mount still gets a fresh fix.
+    initLocation();
+  }, [status]);
 
   const handleScanClick = () => {
     log('Scan tapped');
@@ -519,34 +661,12 @@ const TSScanPage = () => {
 
   // ─── Camera ──────────────────────────────────────────────────────────────
 
-  const rankCamera = async (deviceId: string, label: string): Promise<{deviceId:string;score:number}> => {
-    try {
-      // Probe at 640×480, NOT 4096×4096 — getCapabilities() reports the same
-      // values regardless of the negotiated stream resolution, but a huge
-      // "ideal" makes each probe negotiate for ~200-500ms on low-end Android,
-      // and this runs once PER back camera before scanning can start. Mirrors
-      // fetchCameraCapabilities() in src/lib/camera.ts, which already does this.
-      const stream = await navigator.mediaDevices.getUserMedia({ video: { deviceId:{exact:deviceId}, width:{ideal:640}, height:{ideal:480} } });
-      const track = stream.getVideoTracks()[0];
-      const caps = track.getCapabilities();
-      track.stop(); stream.getTracks().forEach(t => t.stop());
-      let score = ((caps.width?.max??0)*(caps.height?.max??0))/1_000_000;
-      const maxZoom = (caps as any).zoom?.max ?? 1;
-      if (maxZoom > 1) score += maxZoom * 10;
-      const focusModes: string[] = (caps as any).focusMode ?? [];
-      if (focusModes.includes('continuous') || focusModes.includes('auto')) score += 20;
-      const lower = label.toLowerCase();
-      if (lower.includes('ultra')||lower.includes('wide')) score -= 15;
-      else if (lower.includes('tele')) score -= 10;
-      else if (lower.includes('macro')) score += 20;
-      else if (lower.includes('main')||lower.includes('primary')) score += 10;
-      return { deviceId, score };
-    } catch { return { deviceId, score: 0 }; }
-  };
-
   // Shared setup once a stream's video metadata is ready — used by both the
   // initial startCamera() bootstrap and the debug-only manual switchCamera().
-  const onVideoReady = async (video: HTMLVideoElement, stream: MediaStream) => {
+  // enforceTier defaults to true (the automatic startCamera path). switchCamera
+  // passes false — a debug user manually switching cameras is deliberately
+  // overriding the tier system, not subject to it; it should never hard-fail.
+  const onVideoReady = async (video: HTMLVideoElement, stream: MediaStream, enforceTier = true) => {
     log(`video ready (${video.videoWidth}x${video.videoHeight}) — starting detection loop`);
     video.play();
     canvasRef.current!.width  = video.videoWidth;
@@ -568,11 +688,45 @@ const TSScanPage = () => {
 
     const track = stream.getVideoTracks()[0];
     activeTrackRef.current = track;
+    const tier = enforceTier ? tsCameraTierRef.current : null;
+
+    const fail = () => {
+      isRunning.current = false;
+      stream.getTracks().forEach(t => t.stop());
+      video.srcObject = null;
+      setErrorKind('device_unsupported');
+      setErrorMsg("This device's camera is not compatible with scanning. Please try a different device.");
+      setStatus('error');
+    };
+
+    // Hard resolution check — the spec's "if X camera feed not available,
+    // show Device not supported error", not the best-effort `ideal` request
+    // the getUserMedia call already made. 90% slack since browsers rarely
+    // negotiate the EXACT requested pixel count even when fully capable.
+    if (tier) {
+      const settings = track.getSettings();
+      const negotiated = Math.min(settings.width ?? 0, settings.height ?? 0);
+      if (negotiated < tier.cameraIdealPx * 0.9) {
+        log(`resolution check failed: negotiated ${negotiated}px < required ${tier.cameraIdealPx}px`);
+        fail();
+        return;
+      }
+    }
+
     const caps = track.getCapabilities?.() as any;
     if (caps?.zoom) {
       const min = caps.zoom.min??1, max = caps.zoom.max??8;
       setZoomRange({ min, max });
-      const init = Math.min(4.8, max);
+      // Hard zoom check for the automatic path: the spec wants the EXACT
+      // tier zoom applied, or a hard fail — not silently capped to whatever
+      // the camera's max happens to be (the old Math.min(4.8,max) did this,
+      // and it's exactly the "silently degrade" behavior being replaced).
+      if (tier && max < tier.zoom) {
+        log(`zoom check failed: camera max ${max}x < required ${tier.zoom}x`);
+        fail();
+        return;
+      }
+      const init = tier ? tier.zoom : Math.min(4.8, max);
       setZoomLevel(init);
       await track.applyConstraints({ advanced:[{zoom:init} as any] }).catch(()=>{});
     }
@@ -589,32 +743,46 @@ const TSScanPage = () => {
   const startCamera = async () => {
     try {
       log('requesting camera permission…');
-      const initial = await navigator.mediaDevices.getUserMedia({ video: { facingMode:'environment', width:{ideal:3000}, height:{ideal:3000} } });
+      const initial = await navigator.mediaDevices.getUserMedia({ video: { facingMode:'environment', width:{ideal:cameraIdealPxRef.current}, height:{ideal:cameraIdealPxRef.current} } });
       log('initial stream granted — enumerating devices');
       const allDevices = await navigator.mediaDevices.enumerateDevices();
       const videoInputs = allDevices.filter(d => d.kind==='videoinput');
       const backCameras = videoInputs.filter(d => d.label.toLowerCase().includes('back'));
       const candidates = backCameras.length > 0 ? backCameras : videoInputs;
       log(`${candidates.length} candidate camera(s) found`);
-      let chosenId: string|null = null;
-      if (candidates.length > 1) {
-        initial.getTracks().forEach(t => t.stop());
-        const rankings = await Promise.all(candidates.map(d => rankCamera(d.deviceId, d.label)));
-        rankings.sort((a,b) => b.score-a.score);
-        chosenId = rankings[0].deviceId;
-        log(`ranked cameras, chose ${chosenId?.slice(0,8)}…`);
+
+      // Always run the tiered selection (not just when candidates.length > 1)
+      // — per the colleague's spec, even a SINGLE camera must be checked
+      // against the minFocusDistance bands to know which tier (resolution +
+      // zoom) applies, and to hard-fail if it's in none.
+      initial.getTracks().forEach(t => t.stop());
+      const result = await selectCameraForTS(
+        candidates,
+        (message) => { log(`camera selection failed: ${message}`); },
+        (message) => { log(message); },
+      );
+      if (!result.deviceId || !result.tier) {
+        setErrorKind('device_unsupported');
+        setErrorMsg("This device's camera is not compatible with scanning. Please try a different device.");
+        setStatus('error');
+        return;
       }
+      const chosenId = result.deviceId;
+      tsCameraTierRef.current = result.tier;
+      cameraIdealPxRef.current = result.tier.cameraIdealPx;
+      log(`selected camera ${chosenId.slice(0,8)}… → tier ${result.tier.cameraIdealPx}px/${result.tier.zoom}x`);
+
       setAvailableCameras(candidates);
-      const initialChoice = chosenId ?? candidates[0]?.deviceId ?? null;
-      setSelectedCameraId(initialChoice);
-      setBestCameraId(initialChoice);
-      const stream = chosenId
-        ? await navigator.mediaDevices.getUserMedia({ video: { deviceId:{exact:chosenId}, width:{ideal:3000}, height:{ideal:3000} } })
-        : initial;
+      setSelectedCameraId(chosenId);
+      setBestCameraId(chosenId);
+      const stream = await navigator.mediaDevices.getUserMedia({ video: { deviceId:{exact:chosenId}, width:{ideal:cameraIdealPxRef.current}, height:{ideal:cameraIdealPxRef.current} } });
       log('camera stream attached — waiting for video metadata');
       const video = videoRef.current!;
       video.srcObject = stream;
-      video.onloadedmetadata = () => { onVideoReady(video, stream); setTimeout(() => initLocation(), 300); };
+      // Location no longer fetched here — it's already firing in parallel
+      // with startCamera() (see the status==='capturing' effect above), so
+      // waiting for video-ready would only make it slower, not more reliable.
+      video.onloadedmetadata = () => { onVideoReady(video, stream); };
     } catch(e) {
       const msg = e instanceof Error ? `${e.name}: ${e.message}` : String(e);
       log(`startCamera threw: ${msg}`);
@@ -625,7 +793,7 @@ const TSScanPage = () => {
     }
   };
 
-  // Debug-only manual override of the auto-ranked camera choice.
+  // Debug-only manual override of the auto-selected camera.
   const switchCamera = async (deviceId: string) => {
     log(`manual camera switch → ${deviceId.slice(0,8)}…`);
     try {
@@ -633,11 +801,11 @@ const TSScanPage = () => {
       if (animationFrameId.current) cancelAnimationFrame(animationFrameId.current);
       activeTrackRef.current?.stop();
       (videoRef.current?.srcObject as MediaStream | null)?.getTracks().forEach(t => t.stop());
-      const stream = await navigator.mediaDevices.getUserMedia({ video: { deviceId:{exact:deviceId}, width:{ideal:3000}, height:{ideal:3000} } });
+      const stream = await navigator.mediaDevices.getUserMedia({ video: { deviceId:{exact:deviceId}, width:{ideal:cameraIdealPxRef.current}, height:{ideal:cameraIdealPxRef.current} } });
       setSelectedCameraId(deviceId);
       const video = videoRef.current!;
       video.srcObject = stream;
-      video.onloadedmetadata = () => onVideoReady(video, stream);
+      video.onloadedmetadata = () => onVideoReady(video, stream, false);
     } catch (e) {
       log(`switchCamera failed: ${e instanceof Error ? e.message : String(e)}`);
     }
@@ -831,109 +999,186 @@ const TSScanPage = () => {
 
   // ─── Detection (verbatim) ─────────────────────────────────────────────────
 
-  const detectMarker = (cv: any, imageData: ImageData): any => {
-    let src: any, small: any, gray: any, edges: any, contours: any, hierarchy: any;
-    const matsToDelete: any[] = [];
-    try {
-      src = cv.matFromImageData(imageData);
-      gray = new cv.Mat();
-      cv.cvtColor(src, gray, cv.COLOR_RGBA2GRAY);
-      edges = new cv.Mat();
-      cv.Canny(gray, edges, 50, 150);
-      contours = new cv.MatVector(); hierarchy = new cv.Mat();
-      cv.findContours(edges, contours, hierarchy, cv.RETR_LIST, cv.CHAIN_APPROX_SIMPLE);
+  const detectMarker = (imageData: ImageData): any => {
+    // Must match the SAME scale used to build the detection canvas in loop()
+    // below (aspect-ratio-preserving) — a naive Math.min(w,h)/600 assumes a
+    // square capture, which real camera streams essentially never are.
+    const detScale = Math.min(DETECTION_MAX / videoRef.current!.videoWidth, DETECTION_MAX / videoRef.current!.videoHeight);
+    const scaleToFull = 1 / detScale;
+    const guideHalfDet = GUIDE_WINDOW_HALF_PX * detScale;
+    const guideCXDet = imageData.width / 2, guideCYDet = imageData.height / 2;
 
-      // Must match the SAME scale used to build the detection canvas in loop()
-      // below (aspect-ratio-preserving) — a naive Math.min(w,h)/600 here
-      // assumes a square capture, but real cameras are almost never square
-      // (typically 4:3 or 16:9 even when "ideal" 3000x3000 is requested), which
-      // silently distorted the reconstructed size and caused persistent false
-      // "Move back"/"Move closer" prompts. Matches the QR page's detScale
-      // pattern (src/app/[slug]/page.tsx) instead of the old CM-page approach.
-      const detScale = Math.min(DETECTION_MAX / videoRef.current!.videoWidth, DETECTION_MAX / videoRef.current!.videoHeight);
-      const scaleToFull = 1 / detScale;
-      // Guide window (see GUIDE_WINDOW_HALF_PX), converted into this same
-      // detection-canvas coordinate space so it can be checked cheaply per quad.
-      const guideHalfDet = GUIDE_WINDOW_HALF_PX * detScale;
-      const guideCXDet = imageData.width / 2, guideCYDet = imageData.height / 2;
+    const { width: w, height: h } = imageData;
+    const buffers = ensureVanillaBuffers(vanillaBuffersRef, w, h);
+    const { gray, bin, stack, hist } = buffers;
+    const data = imageData.data;
+    const n = w * h;
 
-      const quads: any[] = [];
-      for (let i = 0; i < contours.size(); i++) {
-        const cnt = contours.get(i);
-        const area = cv.contourArea(cnt);
-        if (area < 100) continue;
-        const peri = cv.arcLength(cnt, true);
-        const approx = new cv.Mat();
-        cv.approxPolyDP(cnt, approx, 0.02*peri, true);
-        matsToDelete.push(approx);
-        if (approx.rows !== 4) continue;
-        const pts = Array.from({length:4}, (_,j) => ({
-          x: approx.data32S[j*2],
-          y: approx.data32S[j*2+1],
-        }));
-        const xs = pts.map((p:any)=>p.x), ys = pts.map((p:any)=>p.y);
-        const minX = Math.min(...xs), maxX = Math.max(...xs);
-        const minY = Math.min(...ys), maxY = Math.max(...ys);
-        // Blind outside the guide window — reject anything (a monitor bezel,
-        // a doorframe, ...) whose bounding box doesn't fit within it.
-        if (minX < guideCXDet - guideHalfDet || maxX > guideCXDet + guideHalfDet ||
-            minY < guideCYDet - guideHalfDet || maxY > guideCYDet + guideHalfDet) continue;
-        const w = maxX - minX, h = maxY - minY;
-        if (w/h < 0.6 || w/h > 1.7) continue;
-        const center = { x: pts.reduce((s:number,p:any)=>s+p.x,0)/4, y: pts.reduce((s:number,p:any)=>s+p.y,0)/4 };
-        quads.push({ pts, area, center });
-      }
-      quads.sort((a,b) => b.area-a.area);
-
-      // Outer/inner nested-quad match — same as the proven CM page
-      // (src/app/cm/[fingerprintId]/[markerSizeLetter]/page.tsx): the marker's
-      // outer black border is the OUTER quad; its small top-left alignment
-      // square is the INNER quad, expected at ~1/7 the outer's side (14/98,
-      // the marker's own geometry) ± 50%, nested inside the outer bbox, and
-      // dark at its center (confirms it's really a black square, not noise).
-      // The inner square's position within the outer bbox also gives
-      // orientation directly — no brute-forcing needed.
-      const minPxScaled = minPxRef.current / scaleToFull;
-      const maxPxScaled = maxPxRef.current / scaleToFull;
-      for (let i = 0; i < Math.min(quads.length, 15); i++) {
-        const outer = quads[i];
-        const outerSide = Math.sqrt(outer.area);
-        if (outerSide < minPxScaled || outerSide > maxPxScaled * 3) continue;
-        const expInner = outerSide * (14/98);
-        for (let j = i+1; j < quads.length; j++) {
-          const inner = quads[j];
-          const innerSide = Math.sqrt(inner.area);
-          if (innerSide < expInner*0.5 || innerSide > expInner*1.5) continue;
-          const outerMinX = Math.min(...outer.pts.map((p:any)=>p.x));
-          const outerMaxX = Math.max(...outer.pts.map((p:any)=>p.x));
-          const outerMinY = Math.min(...outer.pts.map((p:any)=>p.y));
-          const outerMaxY = Math.max(...outer.pts.map((p:any)=>p.y));
-          if (inner.center.x<outerMinX||inner.center.x>outerMaxX||inner.center.y<outerMinY||inner.center.y>outerMaxY) continue;
-          const iCX = Math.round(inner.center.x), iCY = Math.round(inner.center.y);
-          if (iCX>0&&iCX<gray.cols&&iCY>0&&iCY<gray.rows) { if (gray.ucharAt(iCY, iCX) > 120) continue; }
-          const relX = (inner.center.x-outerMinX)/(outerMaxX-outerMinX);
-          const relY = (inner.center.y-outerMinY)/(outerMaxY-outerMinY);
-          let orientation = 0;
-          if (relX>0.5&&relY<0.5) orientation=1;
-          else if (relX>0.5&&relY>0.5) orientation=2;
-          else if (relX<0.5&&relY>0.5) orientation=3;
-          const sorted = [...outer.pts].sort((a:any,b:any)=>a.y-b.y);
-          const top = sorted.slice(0,2).sort((a:any,b:any)=>a.x-b.x);
-          const bottom = sorted.slice(2).sort((a:any,b:any)=>a.x-b.x);
-          const ordered = [top[0],top[1],bottom[1],bottom[0]].map((p:any) => ({
-            x: p.x * scaleToFull,
-            y: p.y * scaleToFull,
-          }));
-          const qrW = Math.hypot(ordered[1].x-ordered[0].x, ordered[1].y-ordered[0].y);
-          const qrH = Math.hypot(ordered[3].x-ordered[0].x, ordered[3].y-ordered[0].y);
-          return { corners: ordered, size: (qrW+qrH)/2, orientation };
-        }
-      }
-      return null;
-    } finally {
-      matsToDelete.forEach(m => { try { m.delete(); } catch(_){} });
-      [src,small,gray,edges,contours,hierarchy].forEach(m => { try { m?.delete(); } catch(_){} });
+    // 1. Grayscale + histogram in one pass.
+    hist.fill(0);
+    for (let i = 0, p = 0; i < n; i++, p += 4) {
+      const g = (data[p] * 299 + data[p + 1] * 587 + data[p + 2] * 114) / 1000 | 0;
+      gray[i] = g;
+      hist[g]++;
     }
+
+    // 2. Otsu → binarise (1 = black/foreground, matching the marker's dark border).
+    const threshold = otsuFromHistogram(hist, n);
+    for (let i = 0; i < n; i++) bin[i] = gray[i] < threshold ? 1 : 0;
+
+    // 3. Connected components (4-connectivity), destructive flood fill.
+    const comps: VanillaComponent[] = [];
+    for (let seed = 0; seed < n; seed++) {
+      if (bin[seed] !== 1) continue;
+      let sp = 0;
+      stack[sp++] = seed;
+      bin[seed] = 0;
+
+      let size = 0;
+      let minX = w, maxX = -1, minY = h, maxY = -1;
+      let sumMin = Infinity, sumMax = -Infinity, diffMin = Infinity, diffMax = -Infinity;
+      let tl = { x: 0, y: 0 }, br = { x: 0, y: 0 }, bl = { x: 0, y: 0 }, tr = { x: 0, y: 0 };
+
+      while (sp > 0) {
+        const idx = stack[--sp];
+        size++;
+        const x = idx % w;
+        const y = (idx / w) | 0;
+
+        if (x < minX) minX = x;
+        if (x > maxX) maxX = x;
+        if (y < minY) minY = y;
+        if (y > maxY) maxY = y;
+
+        const s = x + y, d = x - y;
+        if (s < sumMin) { sumMin = s; tl = { x, y }; }
+        if (s > sumMax) { sumMax = s; br = { x, y }; }
+        if (d < diffMin) { diffMin = d; bl = { x, y }; }
+        if (d > diffMax) { diffMax = d; tr = { x, y }; }
+
+        if (x > 0)     { const nb = idx - 1; if (bin[nb] === 1) { bin[nb] = 0; stack[sp++] = nb; } }
+        if (x < w - 1) { const nb = idx + 1; if (bin[nb] === 1) { bin[nb] = 0; stack[sp++] = nb; } }
+        if (y > 0)     { const nb = idx - w; if (bin[nb] === 1) { bin[nb] = 0; stack[sp++] = nb; } }
+        if (y < h - 1) { const nb = idx + w; if (bin[nb] === 1) { bin[nb] = 0; stack[sp++] = nb; } }
+      }
+
+      if (size >= MIN_COMPONENT_PX) {
+        comps.push({ size, minX, maxX, minY, maxY, tl, tr, br, bl });
+      }
+    }
+    lastComponentCountRef.current = comps.length;
+
+    // 4+5. Ring + MANDATORY nested inner-square match, one combined search.
+    const minPxScaled = minPxRef.current / scaleToFull;
+    const maxPxScaled = maxPxRef.current / scaleToFull;
+    comps.sort((a, b) => b.size - a.size);
+
+    let ring: VanillaComponent | null = null;
+    let inner: VanillaComponent | null = null;
+
+    // Cap the OUTER candidate search to the 15 largest components — bounds the
+    // search to O(15 × comps) regardless of scene complexity.
+    const outerCandidates = comps.slice(0, 15);
+
+    for (const outer of outerCandidates) {
+      const bw = outer.maxX - outer.minX, bh = outer.maxY - outer.minY;
+      if (bw <= 0 || bh <= 0) continue;
+      const ar = bw / bh;
+      if (ar < 0.6 || ar > 1.7) continue;
+      if (outer.minX < guideCXDet - guideHalfDet || outer.maxX > guideCXDet + guideHalfDet ||
+          outer.minY < guideCYDet - guideHalfDet || outer.maxY > guideCYDet + guideHalfDet) continue;
+      // Reject a component that has merged with a large dark background object.
+      if (bw > w * 0.95 || bh > h * 0.95) continue;
+      // Gate on the SIDE MEASURED FROM THE CORNERS, not the bounding box — a
+      // rotated square's bbox is up to √2× its true side.
+      const sW = Math.hypot(outer.tr.x - outer.tl.x, outer.tr.y - outer.tl.y);
+      const sH = Math.hypot(outer.bl.x - outer.tl.x, outer.bl.y - outer.tl.y);
+      const outerSide = (sW + sH) / 2;
+      // Asymmetric on purpose: 0.3 on the low end (not a hard cutoff) so a
+      // too-far marker still returns a detection the "Move closer" guidance
+      // can flag, matching the 3x allowance already given on the high end.
+      if (outerSide < minPxScaled * 0.3 || outerSide > maxPxScaled * 3) continue;
+
+      // ── Border-ring probe: the actual uniqueness gate ──
+      const bq = [outer.tl, outer.tr, outer.br, outer.bl];
+      const bqPoint = (u: number, v: number) => ({
+        x: (1 - u) * (1 - v) * bq[0].x + u * (1 - v) * bq[1].x + u * v * bq[2].x + (1 - u) * v * bq[3].x,
+        y: (1 - u) * (1 - v) * bq[0].y + u * (1 - v) * bq[1].y + u * v * bq[2].y + (1 - u) * v * bq[3].y,
+      });
+      const edgeDarkFrac = (edge: 0 | 1 | 2 | 3) => {
+        let dark = 0, total = 0;
+        for (let s = 0; s < BORDER_SAMPLES_PER_EDGE; s++) {
+          const t = 0.1 + (0.8 * s) / (BORDER_SAMPLES_PER_EDGE - 1);
+          const p =
+            edge === 0 ? bqPoint(t, BORDER_PROBE_INSET) :
+            edge === 1 ? bqPoint(1 - BORDER_PROBE_INSET, t) :
+            edge === 2 ? bqPoint(t, 1 - BORDER_PROBE_INSET) :
+                         bqPoint(BORDER_PROBE_INSET, t);
+          const px = Math.round(p.x), py = Math.round(p.y);
+          if (px < 0 || px >= w || py < 0 || py >= h) continue;
+          total++;
+          if (gray[py * w + px] < threshold) dark++;
+        }
+        return total ? dark / total : 0;
+      };
+      const edgeFracs = [0, 1, 2, 3].map((e) => edgeDarkFrac(e as 0 | 1 | 2 | 3));
+      const edgesPassed = edgeFracs.filter((f) => f >= BORDER_EDGE_DARK_MIN).length;
+      lastBorderRef.current = { fracs: edgeFracs, passed: edgesPassed };
+      if (edgesPassed < BORDER_EDGES_REQUIRED) continue;
+
+      // Diagnostic only — NOT a gate.
+      lastFillRatioRef.current = outer.size / (outerSide * outerSide);
+
+      // INNER alignment square — largest component matching the real ratio
+      // nested inside the outer. Compared as square-side:outer-side
+      // (scale-invariant), not an absolute pixel size.
+      let candidate: VanillaComponent | null = null;
+      let candidateRatio = 0;
+      for (const c of comps) {
+        if (c === outer) continue;
+        const cw = c.maxX - c.minX, ch = c.maxY - c.minY;
+        const iRatio = ((cw + ch) / 2) / outerSide;
+        if (iRatio < INNER_RATIO_MIN || iRatio > INNER_RATIO_MAX) continue;
+        const icx = (c.minX + c.maxX) / 2, icy = (c.minY + c.maxY) / 2;
+        if (icx < outer.minX || icx > outer.maxX || icy < outer.minY || icy > outer.maxY) continue;
+        candidate = c;
+        candidateRatio = iRatio;
+        break;
+      }
+
+      if (candidate) {
+        ring = outer; inner = candidate;
+        lastInnerRatioRef.current = candidateRatio;
+        break;
+      }
+      // else: this dark blob has no matching inner square — not our marker,
+      // keep looking at the next-largest candidate.
+    }
+
+    if (!ring || !inner) return null;
+
+    // Orientation + corner ordering — identical to the OpenCV path this
+    // replaced, deliberately kept in the SAME frame (the ring's axis-aligned
+    // bounding box) as each other so they can't disagree.
+    const icx = (inner.minX + inner.maxX) / 2, icy = (inner.minY + inner.maxY) / 2;
+    const relX = (icx - ring.minX) / (ring.maxX - ring.minX);
+    const relY = (icy - ring.minY) / (ring.maxY - ring.minY);
+    let orientation = 0;
+    if (relX > 0.5 && relY < 0.5) orientation = 1;
+    else if (relX > 0.5 && relY > 0.5) orientation = 2;
+    else if (relX < 0.5 && relY > 0.5) orientation = 3;
+
+    const pts = [ring.tl, ring.tr, ring.br, ring.bl];
+    const sorted = [...pts].sort((a, b) => a.y - b.y);
+    const top = sorted.slice(0, 2).sort((a, b) => a.x - b.x);
+    const bottom = sorted.slice(2).sort((a, b) => a.x - b.x);
+    const ordered = [top[0], top[1], bottom[1], bottom[0]].map((p) => ({
+      x: p.x * scaleToFull,
+      y: p.y * scaleToFull,
+    }));
+    const qrW = Math.hypot(ordered[1].x - ordered[0].x, ordered[1].y - ordered[0].y);
+    const qrH = Math.hypot(ordered[3].x - ordered[0].x, ordered[3].y - ordered[0].y);
+    return { corners: ordered, size: (qrW + qrH) / 2, orientation };
   };
 
   // ─── rAF loop ─────────────────────────────────────────────────────────────
@@ -956,13 +1201,27 @@ const TSScanPage = () => {
     if (!video||!canvas||!ctx||video.readyState<2) {
       animationFrameId.current = requestAnimationFrame(loop); return;
     }
-    ctx.drawImage(video, 0, 0);
-    if (!window.cv || !cvReady.current) {
-      animationFrameId.current = requestAnimationFrame(loop); return;
-    }
+    // `canvas` (full native resolution) is ONLY ever read at the moment of an
+    // actual capture, as the crop source below — it's `hidden`, never shown,
+    // and detection reads from the separate downscaled `dc`/`dctx` instead.
+    // Drawing it here unconditionally, every tick, is full-res GPU work
+    // thrown away on ~29 of every 30 frames; deferred to just-in-time.
+    // No cv/cvReady gate on detection any more — the vanilla detector has no
+    // OpenCV dependency, so it can run the instant the camera stream is
+    // live. OpenCV is still loaded in the background because Stage 1/2 below
+    // (ECC align + grid extraction) still need it.
 
     const dc = detectionCanvasRef.current, dctx = detectionCtxRef.current;
     if (!dc || !dctx) { animationFrameId.current = requestAnimationFrame(loop); return; }
+
+    // Detection-interval throttle — rAF fires at display refresh rate, which
+    // is unrelated to how often detection actually needs to run.
+    const nowMs = performance.now();
+    if (nowMs - lastDetectAtRef.current < DETECT_INTERVAL_MS) {
+      animationFrameId.current = requestAnimationFrame(loop); return;
+    }
+    lastDetectAtRef.current = nowMs;
+
     const detScale = Math.min(DETECTION_MAX / video.videoWidth, DETECTION_MAX / video.videoHeight);
     const detW = Math.round(video.videoWidth * detScale), detH = Math.round(video.videoHeight * detScale);
     if (dc.width !== detW || dc.height !== detH) { dc.width = detW; dc.height = detH; }
@@ -970,12 +1229,13 @@ const TSScanPage = () => {
     const imageData = dctx.getImageData(0, 0, detW, detH);
 
     try {
-      const detection = detectMarker(window.cv, imageData);
+      const detectT0 = performance.now();
+      const detection = detectMarker(imageData);
 
       // Discard progress on a sustained tracking loss (see LOST_TRACKING_MS)
       // — covers "moved the camera away mid-scan". Checked BEFORE the
       // overlay draw below so the reset takes effect the same frame.
-      const nowTick = performance.now();
+      const nowTick = detectT0;
       if (detection) {
         lastDetectionFoundAtRef.current = nowTick;
       } else if (capturedFramesRef.current.length > 0 && nowTick - lastDetectionFoundAtRef.current > LOST_TRACKING_MS) {
@@ -983,6 +1243,16 @@ const TSScanPage = () => {
         capturedFramesRef.current.forEach(f => { try { f.canvas.width = 0; f.canvas.height = 0; } catch(_) {} });
         capturedFramesRef.current = [];
         consecutiveRef.current = 0;
+      }
+
+      detectTickRef.current++;
+      if (detectTickRef.current % 30 === 0) {
+        const fr = lastFillRatioRef.current;
+        const bd = lastBorderRef.current;
+        const border = bd ? `${bd.passed}/4 [${bd.fracs.map((f) => f.toFixed(2)).join(' ')}]` : '—';
+        const ir = lastInnerRatioRef.current;
+        const innerTxt = ir !== null ? `${ir.toFixed(3)} (1:${(1 / ir).toFixed(2)})` : '—';
+        log(`detect: components=${lastComponentCountRef.current} · inner=${innerTxt} · fillRatio=${fr !== null ? fr.toFixed(2) : '—'} · border=${border} · detW×H=${dc.width}×${dc.height}`);
       }
 
       if (overlayCtx) {
@@ -1018,6 +1288,10 @@ const TSScanPage = () => {
         consecutiveRef.current++;
         if (consecutiveRef.current >= 2) {
           consecutiveRef.current = 0;
+
+          // Draw the full-res frame NOW — this is the one tick that actually
+          // needs it (see the comment at the top of loop()).
+          ctx.drawImage(video, 0, 0);
 
           const pad = 40;
           const xs = detection.corners.map((p:any)=>p.x), ys = detection.corners.map((p:any)=>p.y);
@@ -1536,6 +1810,7 @@ const TSScanPage = () => {
                 let heading = 'Something went wrong', subtext = 'Please scan again';
                 if (errorKind === 'invalid') { heading = 'Invalid Dense Code'; subtext = 'Please scan a valid Dense Code'; }
                 else if (errorKind === 'network') { heading = 'Unstable Internet'; subtext = 'Please scan with better connection'; }
+                else if (errorKind === 'device_unsupported') { heading = 'Device not supported'; subtext = "This device's camera is not compatible with scanning. Please try a different device."; }
                 return (
                   <div className="flex items-center gap-4">
                     {/* eslint-disable-next-line @next/next/no-img-element */}
