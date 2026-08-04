@@ -186,6 +186,11 @@ const TS_FOCUS_BANDS: Array<{ min: number; max: number; tier: TSCameraTier }> = 
   { min: 0.16, max: 0.21, tier: { cameraIdealPx: 3000, zoom: 5.6 } },
 ];
 
+function isIOSDevice(): boolean {
+  if (typeof navigator === "undefined") return false;
+  return /iPhone|iPad|iPod/i.test(navigator.userAgent);
+}
+
 // Picks the best candidate from an already-band-filtered list — same tie-break
 // selectBestCamera uses: widest focusDistance range if any candidate reports a
 // max, else exact "Back Camera" label excluding Ultra Wide/Wide/Dual
@@ -237,8 +242,29 @@ export const selectCameraForTS = async (
     return { deviceId: "", tier: null };
   }
 
+  // iOS exposes the same physical lenses twice over: real single-lens
+  // devices ("Back Camera", "Back Ultra Wide Camera", "Back Telephoto
+  // Camera") AND virtual multi-lens "combo" devices ("Back Triple Camera",
+  // "Back Dual Wide Camera", "Back Dual Camera") that can seamlessly switch
+  // lenses. A combo device reports the CLOSEST-focusing constituent lens's
+  // minFocusDistance — e.g. "Back Triple Camera" inherits the ultra-wide
+  // lens's 0.02 — even though that lens is never actually used at TS's zoom
+  // levels. That pre-empted the true main lens ("Back Camera", 0.2) from
+  // ever being reached, landing devices in the wrong tier. Confirmed with a
+  // colleague (who owns this spec, and tested it live): "Back Camera" is the
+  // intentionally correct choice even when its minFocusDistance is higher,
+  // because the other lenses introduce noise/distortion artifacts at this
+  // zoom. iOS's device naming is consistent, so go straight for "Back
+  // Camera" and skip probing the combo devices entirely, rather than
+  // enumerating all of them and filtering after the fact.
+  let candidateDevices = devices;
+  if (isIOSDevice()) {
+    const backCameraOnly = devices.filter((d) => d.label.trim().toLowerCase() === "back camera");
+    if (backCameraOnly.length > 0) candidateDevices = backCameraOnly;
+  }
+
   const results: CameraCapabilityResult[] = [];
-  for (const device of devices) {
+  for (const device of candidateDevices) {
     results.push(await fetchCameraCapabilities(device.deviceId, device.label));
   }
 
