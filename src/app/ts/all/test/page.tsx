@@ -967,6 +967,7 @@ const TSVanillaDetectionTestPage = () => {
       const result = await selectCameraForTS(
         candidates,
         (message) => { log(`camera selection failed: ${message}`); },
+        (message) => { log(message); },
       );
       if (!result.deviceId || !result.tier) {
         setErrorKind('device_unsupported');

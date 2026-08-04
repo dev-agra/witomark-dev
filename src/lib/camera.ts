@@ -220,6 +220,17 @@ function pickBestInBand(results: CameraCapabilityResult[]): CameraCapabilityResu
 export const selectCameraForTS = async (
   devices: MediaDeviceInfo[],
   onError: (message: string) => void,
+  // Optional — reports the RAW capabilities read for every candidate before
+  // band filtering. Added specifically to diagnose field reports of a device
+  // landing in the wrong tier (e.g. an iPhone with a spec-sheet
+  // minFocusDistance of 0.20 instead selecting the 0.01-0.11 tier) — without
+  // this, there's no way to see what a given browser/OS actually reports for
+  // focusDistance/zoom short of remote-debugging the device directly.
+  // `focusDistance` itself is a NON-STANDARD MediaTrackCapabilities field
+  // (Chrome/Android-originated); Safari/iOS's support for it is unconfirmed
+  // and may differ in units, range, or presence entirely — this is how we
+  // find out, from real devices, instead of guessing.
+  onCandidate?: (message: string) => void,
 ): Promise<TSCameraSelection> => {
   if (devices.length === 0) {
     onError("Device not supported");
@@ -230,6 +241,19 @@ export const selectCameraForTS = async (
   for (const device of devices) {
     results.push(await fetchCameraCapabilities(device.deviceId, device.label));
   }
+
+  if (onCandidate) {
+    for (const r of results) {
+      const caps = r.capabilities as unknown as { focusDistance?: { min?: number; max?: number }; zoom?: { min?: number; max?: number } } | null;
+      onCandidate(
+        `[Camera/TS] candidate "${r.label || '(no label)'}" (${r.deviceId.slice(0, 8)}…): ` +
+        (caps
+          ? `focusDistance min=${caps.focusDistance?.min ?? 'undefined'} max=${caps.focusDistance?.max ?? 'undefined'} · zoom max=${caps.zoom?.max ?? 'undefined'}`
+          : `capabilities unavailable (${r.error ?? 'unknown error'})`),
+      );
+    }
+  }
+
   const validResults = results.filter((r) => r.capabilities !== null);
 
   for (const band of TS_FOCUS_BANDS) {
