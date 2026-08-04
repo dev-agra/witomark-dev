@@ -166,3 +166,87 @@ export const selectBestCamera = async (
 };
 
 export const MIN_CAMERA_RESOLUTION = MIN_RES;
+
+// ─── TS-specific camera selection ────────────────────────────────────────────
+// Per the colleague-supplied spec ("Camera setting setup for TS Fingerprints").
+// Deliberately SEPARATE from selectBestCamera/zoomForFocusDistance above (not a
+// modification of them) — those stay exactly as they are for QR/CM, which have
+// their own different tier table and must not be affected by this.
+//
+// Three minFocusDistance bands, tried in order; the FIRST band with any
+// matching back camera wins (bands do not merge/fall back to each other's
+// settings). No camera in ANY of the three bands → the caller should show a
+// hard "Device not supported" error, not silently degrade.
+export interface TSCameraTier { cameraIdealPx: number; zoom: number }
+export interface TSCameraSelection { deviceId: string; tier: TSCameraTier | null }
+
+const TS_FOCUS_BANDS: Array<{ min: number; max: number; tier: TSCameraTier }> = [
+  { min: 0.01, max: 0.11, tier: { cameraIdealPx: 1080, zoom: 5 } },
+  { min: 0.11, max: 0.16, tier: { cameraIdealPx: 3000, zoom: 3 } },
+  { min: 0.16, max: 0.21, tier: { cameraIdealPx: 3000, zoom: 5.6 } },
+];
+
+// Picks the best candidate from an already-band-filtered list — same tie-break
+// selectBestCamera uses: widest focusDistance range if any candidate reports a
+// max, else exact "Back Camera" label excluding Ultra Wide/Wide/Dual
+// Wide/Telephoto, else the first candidate in original order.
+function pickBestInBand(results: CameraCapabilityResult[]): CameraCapabilityResult {
+  const hasMaxFocus = results.some((r) => {
+    const caps = r.capabilities as unknown as { focusDistance?: { max?: number } };
+    return caps.focusDistance?.max !== undefined;
+  });
+
+  if (hasMaxFocus) {
+    return results.reduce((best, r) => {
+      const rCaps = r.capabilities as unknown as { focusDistance?: { min?: number; max?: number } };
+      const bCaps = best.capabilities as unknown as { focusDistance?: { min?: number; max?: number } };
+      const rMax = rCaps.focusDistance?.max;
+      const rMin = rCaps.focusDistance?.min ?? 0;
+      const rRange = rMax !== undefined ? rMax - rMin : -1;
+      const bMax = bCaps.focusDistance?.max;
+      const bMin = bCaps.focusDistance?.min ?? 0;
+      const bRange = bMax !== undefined ? bMax - bMin : -1;
+      return rRange > bRange ? r : best;
+    });
+  }
+
+  const excluded = ["ultra wide", "wide", "dual wide", "telephoto"];
+  const isClean = (label: string) => !excluded.some((e) => label.toLowerCase().includes(e));
+  const backCamera = results.find((r) => r.label.toLowerCase() === "back camera");
+  const cleanCamera = results.find((r) => isClean(r.label));
+  return backCamera ?? cleanCamera ?? results[0];
+}
+
+export const selectCameraForTS = async (
+  devices: MediaDeviceInfo[],
+  onError: (message: string) => void,
+): Promise<TSCameraSelection> => {
+  if (devices.length === 0) {
+    onError("Device not supported");
+    return { deviceId: "", tier: null };
+  }
+
+  const results: CameraCapabilityResult[] = [];
+  for (const device of devices) {
+    results.push(await fetchCameraCapabilities(device.deviceId, device.label));
+  }
+  const validResults = results.filter((r) => r.capabilities !== null);
+
+  for (const band of TS_FOCUS_BANDS) {
+    const inBand = validResults.filter((r) => {
+      const focusMin = (r.capabilities as unknown as { focusDistance?: { min?: number } }).focusDistance?.min;
+      if (focusMin === undefined) return false;
+      return focusMin >= band.min && focusMin < band.max;
+    });
+    if (inBand.length === 0) continue;
+
+    const selected = pickBestInBand(inBand);
+    console.log(
+      `[Camera/TS] Selected: "${selected.label}" (deviceId: ${selected.deviceId}) → tier ${band.tier.cameraIdealPx}px/${band.tier.zoom}x`,
+    );
+    return { deviceId: selected.deviceId, tier: band.tier };
+  }
+
+  onError("Device not supported");
+  return { deviceId: "", tier: null };
+};

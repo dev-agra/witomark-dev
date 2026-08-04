@@ -46,7 +46,7 @@ import React, { useRef, useState, useEffect } from "react";
 import Image from "next/image";
 import { Loader } from "lucide-react";
 import { getUserLocation, checkLocationPermission, Coordinates } from "@/utils/location";
-import { selectBestCamera as selectBestCameraShared } from "@/lib/camera";
+import { selectCameraForTS, type TSCameraTier } from "@/lib/camera";
 import { TS_BASE_URL } from "@/utils/constants";
 import { MARKER_SIZE_MAP as CM_MARKER_SIZE_MAP } from "@/constants/cm";
 import { sampleTwoCopies, lookupCode, passesParityGate, majorityVoteBinary, drawCornerBlocks, DEFAULT_GEOM, exactCornerCells, hasEvenParity } from "@/lib/cm-corner-code";
@@ -231,9 +231,11 @@ function eccGrayToCanvas(gray: Float32Array, W: number, H: number): HTMLCanvasEl
 // closest mode the hardware supports). Detection always downsamples to
 // DETECTION_MAX below regardless of this, so this value does NOT change
 // detection cost — what it controls is CAPTURE quality, i.e. how many real
-// pixels the uploaded fingerprint grid is read from. Now live-tunable from the
-// debug panel's Camera feed card — see cameraIdealPxRef below — so this is
-// just the STARTING value.
+// pixels the uploaded fingerprint grid is read from. Just the STARTING/
+// fallback value now: startCamera() overwrites cameraIdealPxRef with
+// whichever tier selectCameraForTS matches (1080 or 3000) before the real
+// capture stream opens. Also still live-tunable from the debug panel's
+// Camera feed card, which applies AFTER the tier already set it.
 const CAMERA_IDEAL_PX = 1080;
 
 // Expected marker size, in NATIVE camera pixels. These are STARTING VALUES —
@@ -516,7 +518,13 @@ const TSVanillaDetectionTestPage = () => {
   // Classifies the current status==='error' card into one of the 3 branded
   // error variants (Invalid Dense Code / Unstable Internet / Something went
   // wrong) — set alongside each setErrorMsg call.
-  const [errorKind, setErrorKind] = useState<"invalid" | "network" | "generic">("generic");
+  const [errorKind, setErrorKind] = useState<"invalid" | "network" | "generic" | "device_unsupported">("generic");
+  // Set once per startCamera() call, from the tiered selection in
+  // selectCameraForTS — read by onVideoReady to hard-enforce the tier's
+  // resolution/zoom. NOT consulted by switchCamera's manual debug override,
+  // which deliberately bypasses the tier system entirely (see onVideoReady's
+  // enforceTier param).
+  const tsCameraTierRef = useRef<TSCameraTier | null>(null);
 
   // Shown as a sub-banner under the "Verifying…" card when stage 3
   // (authenticating) is taking unusually long.
@@ -858,7 +866,11 @@ const TSVanillaDetectionTestPage = () => {
 
   // Shared setup once a stream's video metadata is ready — used by both the
   // initial startCamera() bootstrap and the debug-only manual switchCamera().
-  const onVideoReady = async (video: HTMLVideoElement, stream: MediaStream) => {
+  // enforceTier defaults to true (the automatic startCamera path). The
+  // debug-only manual switchCamera override passes false — a debug user
+  // switching cameras by hand is deliberately overriding the tier system,
+  // not subject to it; it should never hard-fail, just apply what it can.
+  const onVideoReady = async (video: HTMLVideoElement, stream: MediaStream, enforceTier = true) => {
     log(`video ready (${video.videoWidth}x${video.videoHeight}) — starting detection loop`);
     video.play();
     canvasRef.current!.width  = video.videoWidth;
@@ -880,11 +892,45 @@ const TSVanillaDetectionTestPage = () => {
 
     const track = stream.getVideoTracks()[0];
     activeTrackRef.current = track;
+    const tier = enforceTier ? tsCameraTierRef.current : null;
+
+    const fail = () => {
+      isRunning.current = false;
+      stream.getTracks().forEach(t => t.stop());
+      video.srcObject = null;
+      setErrorKind('device_unsupported');
+      setErrorMsg("This device's camera is not compatible with scanning. Please try a different device.");
+      setStatus('error');
+    };
+
+    // Hard resolution check — the spec's "if X camera feed not available,
+    // show Device not supported error", not the best-effort `ideal` request
+    // the getUserMedia call already made. 90% slack since browsers rarely
+    // negotiate the EXACT requested pixel count even when fully capable.
+    if (tier) {
+      const settings = track.getSettings();
+      const negotiated = Math.min(settings.width ?? 0, settings.height ?? 0);
+      if (negotiated < tier.cameraIdealPx * 0.9) {
+        log(`resolution check failed: negotiated ${negotiated}px < required ${tier.cameraIdealPx}px`);
+        fail();
+        return;
+      }
+    }
+
     const caps = track.getCapabilities?.() as any;
     if (caps?.zoom) {
       const min = caps.zoom.min??1, max = caps.zoom.max??8;
       setZoomRange({ min, max });
-      const init = Math.min(5, max);
+      // Hard zoom check for the automatic path: the spec wants the EXACT
+      // tier zoom applied, or a hard fail — not silently capped to whatever
+      // the camera's max happens to be (that's what the old Math.min(5,max)
+      // did, and it's exactly the "silently degrade" behavior being replaced).
+      if (tier && max < tier.zoom) {
+        log(`zoom check failed: camera max ${max}x < required ${tier.zoom}x`);
+        fail();
+        return;
+      }
+      const init = tier ? tier.zoom : Math.min(5, max);
       setZoomLevel(init);
       await track.applyConstraints({ advanced:[{zoom:init} as any] }).catch(()=>{});
     }
@@ -912,33 +958,36 @@ const TSVanillaDetectionTestPage = () => {
       const backCameras = videoInputs.filter(d => d.label.toLowerCase().includes('back'));
       const candidates = backCameras.length > 0 ? backCameras : videoInputs;
       log(`${candidates.length} candidate camera(s) found`);
-      let chosenId: string|null = null;
-      if (candidates.length > 1) {
-        initial.getTracks().forEach(t => t.stop());
-        const result = await selectBestCameraShared(
-          candidates,
-          () => {},
-          (message) => { log(`camera selection failed: ${message}`); },
-        );
-        chosenId = result.deviceId || null;
-        // NOT adopting result.maxResolution here (unlike CM/QR, which request
-        // the camera's actual max) — TS deliberately captures at a much lower
-        // fixed size (cameraIdealPxRef, default 1080) regardless of what the
-        // chosen camera can physically do; overwriting it would silently
-        // bump every request up to the camera's true max (often 3000-4000px+)
-        // and defeat that choice. Same reasoning applies to the min-resolution
-        // gate CM/QR enforce (MIN_CAMERA_RESOLUTION=3000px) — it was wrongly
-        // ported in here too and rejected every device outright, since TS
-        // never requests anywhere near 3000px in the first place.
-        log(`selected camera ${chosenId?.slice(0,8) ?? '(none)'}…`);
+
+      // Always run the tiered selection now (not just when candidates.length
+      // > 1 like before) — per the colleague's spec, even a SINGLE camera
+      // must be checked against the minFocusDistance bands to know which
+      // tier (resolution+zoom) applies, and to hard-fail if it's in none.
+      initial.getTracks().forEach(t => t.stop());
+      const result = await selectCameraForTS(
+        candidates,
+        (message) => { log(`camera selection failed: ${message}`); },
+      );
+      if (!result.deviceId || !result.tier) {
+        setErrorKind('device_unsupported');
+        setErrorMsg("This device's camera is not compatible with scanning. Please try a different device.");
+        setStatus('error');
+        return;
       }
+      const chosenId = result.deviceId;
+      tsCameraTierRef.current = result.tier;
+      // Feed resolution now comes from the matched tier (1080 or 3000), not a
+      // flat default — this is what selectCameraForTS's whole tier system is
+      // for. cameraIdealPxRef stays a ref (not switched to reading the tier
+      // directly) so the debug panel's manual "Camera feed size" override
+      // still works exactly as before.
+      cameraIdealPxRef.current = result.tier.cameraIdealPx;
+      log(`selected camera ${chosenId.slice(0,8)}… → tier ${result.tier.cameraIdealPx}px/${result.tier.zoom}x`);
+
       setAvailableCameras(candidates);
-      const initialChoice = chosenId ?? candidates[0]?.deviceId ?? null;
-      setSelectedCameraId(initialChoice);
-      setBestCameraId(initialChoice);
-      const stream = chosenId
-        ? await navigator.mediaDevices.getUserMedia({ video: { deviceId:{exact:chosenId}, width:{ideal:cameraIdealPxRef.current}, height:{ideal:cameraIdealPxRef.current} } })
-        : initial;
+      setSelectedCameraId(chosenId);
+      setBestCameraId(chosenId);
+      const stream = await navigator.mediaDevices.getUserMedia({ video: { deviceId:{exact:chosenId}, width:{ideal:cameraIdealPxRef.current}, height:{ideal:cameraIdealPxRef.current} } });
       log('camera stream attached — waiting for video metadata');
       const video = videoRef.current!;
       video.srcObject = stream;
@@ -968,7 +1017,7 @@ const TSVanillaDetectionTestPage = () => {
       setSelectedCameraId(deviceId);
       const video = videoRef.current!;
       video.srcObject = stream;
-      video.onloadedmetadata = () => onVideoReady(video, stream);
+      video.onloadedmetadata = () => onVideoReady(video, stream, false);
     } catch (e) {
       log(`switchCamera failed: ${e instanceof Error ? e.message : String(e)}`);
     }
@@ -2185,6 +2234,7 @@ const TSVanillaDetectionTestPage = () => {
                 let heading = 'Something went wrong', subtext = 'Please scan again';
                 if (errorKind === 'invalid') { heading = 'Invalid Dense Code'; subtext = 'Please scan a valid Dense Code'; }
                 else if (errorKind === 'network') { heading = 'Unstable Internet'; subtext = 'Please scan with better connection'; }
+                else if (errorKind === 'device_unsupported') { heading = 'Device not supported'; subtext = "This device's camera is not compatible with scanning. Please try a different device."; }
                 return (
                   <div className="flex items-center gap-4">
                     {/* eslint-disable-next-line @next/next/no-img-element */}
