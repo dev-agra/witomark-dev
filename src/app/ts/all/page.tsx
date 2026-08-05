@@ -736,7 +736,7 @@ const TSScanPage = () => {
       activeTrackRef.current = null; // see fail()'s comment — forces a real reopen on "Scan Again"
       setCameraInitialising(false);
       setErrorKind('camera_unavailable');
-      setErrorMsg('Your camera may be open in another tab or app. Please close it and try again.');
+      setErrorMsg('Your camera may be open in another tab or app. Please close it and refresh.');
       setStatus('error');
     };
     const tier = enforceTier ? tsCameraTierRef.current : null;
@@ -853,7 +853,7 @@ const TSScanPage = () => {
         activeTrackRef.current = null;
         setCameraInitialising(false);
         setErrorKind('camera_unavailable');
-        setErrorMsg('Your camera may be open in another tab or app. Please close it and try again.');
+        setErrorMsg('Your camera may be open in another tab or app. Please close it and refresh.');
         setStatus('error');
       }, STREAM_START_TIMEOUT_MS);
       video.onloadedmetadata = () => {
@@ -879,7 +879,7 @@ const TSScanPage = () => {
       const name = e instanceof Error ? e.name : '';
       if (name === 'NotReadableError' || name === 'NotAllowedError' || name === 'TrackStartError') {
         setErrorKind('camera_unavailable');
-        setErrorMsg('Your camera may be open in another tab or app. Please close it and try again.');
+        setErrorMsg('Your camera may be open in another tab or app. Please close it and refresh.');
       } else {
         setErrorKind('generic');
         setErrorMsg('Unable to start the camera. Please try again.');
@@ -1345,7 +1345,7 @@ const TSScanPage = () => {
         activeTrackRef.current = null; // see fail()'s comment — forces a real reopen on "Scan Again"
         video.srcObject = null;
         setErrorKind('camera_unavailable');
-        setErrorMsg('Your camera may be open in another tab or app. Please close it and try again.');
+        setErrorMsg('Your camera may be open in another tab or app. Please close it and refresh.');
         setStatus('error');
         return;
       }
@@ -1733,7 +1733,7 @@ const TSScanPage = () => {
             >
               {/* eslint-disable-next-line @next/next/no-img-element */}
               <img src="/camera.png" alt="" width={20} height={20} />
-              Scan Witomark
+              Scan Dense Code
             </button>
           </div>
 
@@ -1846,7 +1846,7 @@ const TSScanPage = () => {
             </div>
           )}
 
-          {zoomRange.max > zoomRange.min && status !== 'done' && status !== 'error' && (
+          {isDebug && zoomRange.max > zoomRange.min && status !== 'done' && status !== 'error' && (
             <div className="mt-3 px-1">
               <div className="flex items-center gap-3">
                 <span className="text-xs text-gray-500 w-10">Zoom</span>
@@ -1942,8 +1942,10 @@ const TSScanPage = () => {
               actually ran (bad decode, network, etc). */}
           {status === 'error' && (errorKind === 'camera_unavailable' || errorKind === 'device_unsupported') && (
             <div className="relative w-96 h-96 mx-auto rounded-2xl overflow-hidden bg-[#f2f2f2] shadow-lg flex flex-col items-center justify-center gap-3 p-6 text-center">
-              {/* eslint-disable-next-line @next/next/no-img-element */}
-              <img src="/Result Error.png" alt="" className="w-12 h-12" />
+              {errorKind === 'device_unsupported' && (
+                // eslint-disable-next-line @next/next/no-img-element
+                <img src="/Result Error.png" alt="" className="w-12 h-12" />
+              )}
               <div>
                 <h4 className="text-h2 font-bold text-black">
                   {errorKind === 'device_unsupported' ? 'Device not supported' : 'Camera In Use'}
@@ -1951,7 +1953,7 @@ const TSScanPage = () => {
                 <p className="text-body text-black mt-1">
                   {errorKind === 'device_unsupported'
                     ? "This device's camera is not compatible with scanning. Please try a different device."
-                    : 'Your camera may be open in another tab or app. Please close it and try again.'}
+                    : 'Your camera may be open in another tab or app. Please close it and refresh.'}
                 </p>
               </div>
             </div>
@@ -1980,7 +1982,7 @@ const TSScanPage = () => {
           {(status === 'done' || status === 'error') && (
             <button onClick={reset}
               className="mt-4 px-12 mx-auto py-4 flex justify-center items-center gap-2 text-btn font-medium bg-black text-white rounded-full hover:bg-gray-900 transition-colors">
-              Scan Again
+              {errorKind === 'camera_unavailable' && status === 'error' ? 'Refresh' : 'Scan Again'}
             </button>
           )}
 
