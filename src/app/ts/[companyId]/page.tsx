@@ -242,6 +242,17 @@ const GRID_FRAMES       = 20;
 // detection.
 const LOST_TRACKING_MS = 2000;
 
+// Watchdog for a camera that "starts" (getUserMedia resolves, video plays)
+// but never actually delivers a real image — the OS/browser silently handed
+// back a live-looking track while another app holds the sensor, instead of
+// throwing. A near-zero mean brightness held continuously this long is
+// treated as no real signal. Threshold is intentionally very low (~2% of
+// full scale) so a legitimately dim room — which still has SOME ambient
+// light hitting the lens — doesn't false-positive; true sensor lockout tends
+// to read as flat/uniform black, not just dark.
+const BLANK_FRAME_BRIGHTNESS = 6; // out of 255
+const BLANK_FRAME_MS = 5000;
+
 // ─── Border-ring probe (uniqueness gate) ─────────────────────────────────────
 // The nested 1:7 inner-square check ALONE cannot tell our marker apart from a
 // QR code (QR V8's finder/total is exactly 1/7). What actually distinguishes
@@ -436,7 +447,7 @@ const TSCompanyScanPage = () => {
   // Classifies the current status==='error' card into one of the branded
   // error variants (Invalid Dense Code / Unstable Internet / Something went
   // wrong / ...) — set alongside each setErrorMsg call.
-  const [errorKind, setErrorKind] = useState<"invalid" | "network" | "generic" | "device_unsupported" | "company_mismatch" | "company_not_found">("generic");
+  const [errorKind, setErrorKind] = useState<"invalid" | "network" | "generic" | "device_unsupported" | "company_mismatch" | "company_not_found" | "camera_unavailable">("generic");
 
   // Shown as a sub-banner under the "Verifying…" card when stage 3
   // (authenticating) is taking unusually long.
@@ -476,6 +487,11 @@ const TSCompanyScanPage = () => {
   const [lastRequestJson, setLastRequestJson] = useState<string | null>(null);
 
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  // True from the moment startCamera() is called until onVideoReady's checks
+  // pass (or fail) — guards the guide reticle from showing over a black box
+  // during permission-prompt/enumeration/tier-selection, which can take a
+  // couple seconds. Mirrors the same pattern in src/app/[slug]/page.tsx.
+  const [cameraInitialising, setCameraInitialising] = useState(true);
   const locationRef = useRef<Coordinates | null>(null);
 
   // Shared logging/debug plumbing (same context QR/DM/CM use) — logging is
@@ -528,6 +544,9 @@ const TSCompanyScanPage = () => {
   // rate, unrelated to how often detection actually needs to run.
   const DETECT_INTERVAL_MS = 120;
   const lastDetectAtRef = useRef(0);
+  // Timestamp the current run of near-black frames started, or null if the
+  // last-seen frame wasn't near-black. See BLANK_FRAME_MS/BLANK_FRAME_BRIGHTNESS.
+  const blankSinceRef = useRef<number | null>(null);
   const animationFrameId   = useRef<number|null>(null);
   const referenceCanvasRef = useRef<HTMLCanvasElement|null>(null);
   const refGrayNormRef     = useRef<Float32Array|null>(null);
@@ -726,12 +745,35 @@ const TSCompanyScanPage = () => {
 
     const track = stream.getVideoTracks()[0];
     activeTrackRef.current = track;
+    // Fires when the OS/browser force-stops the track — most commonly
+    // another app taking exclusive hold of the camera mid-session. Ignore it
+    // if we're not actively running: we call stream.getTracks().forEach(t =>
+    // t.stop()) ourselves on camera switch/scan completion, which triggers
+    // this same event as an expected side effect, not a failure.
+    track.onended = () => {
+      if (!isRunning.current) return;
+      log('camera track ended unexpectedly — likely lost to another app');
+      isRunning.current = false;
+      if (animationFrameId.current) cancelAnimationFrame(animationFrameId.current);
+      video.srcObject = null;
+      activeTrackRef.current = null; // see fail()'s comment — forces a real reopen on "Scan Again"
+      setCameraInitialising(false);
+      setErrorKind('camera_unavailable');
+      setErrorMsg('Unable to start the camera. Make sure no other app is using it.');
+      setStatus('error');
+    };
     const tier = enforceTier ? tsCameraTierRef.current : null;
 
     const fail = () => {
       isRunning.current = false;
       stream.getTracks().forEach(t => t.stop());
       video.srcObject = null;
+      // Must null this out — the rescan effect (see its comment above) treats
+      // a non-null activeTrackRef as "stream still good, just reuse it",
+      // which would silently reattach a dead track on "Scan Again" instead
+      // of reopening the camera.
+      activeTrackRef.current = null;
+      setCameraInitialising(false);
       setErrorKind('device_unsupported');
       setErrorMsg("This device's camera is not compatible with scanning. Please try a different device.");
       setStatus('error');
@@ -774,11 +816,13 @@ const TSCompanyScanPage = () => {
       if (mode) await track.applyConstraints({ advanced:[{focusMode:mode} as any] }).catch(()=>{});
     }
     isRunning.current = true;
+    setCameraInitialising(false);
     if (animationFrameId.current) cancelAnimationFrame(animationFrameId.current);
     animationFrameId.current = requestAnimationFrame(loop);
   };
 
   const startCamera = async () => {
+    setCameraInitialising(true);
     try {
       log('requesting camera permission…');
       const initial = await navigator.mediaDevices.getUserMedia({ video: { facingMode:'environment', width:{ideal:cameraIdealPxRef.current}, height:{ideal:cameraIdealPxRef.current} } });
@@ -800,6 +844,7 @@ const TSCompanyScanPage = () => {
         (message) => { log(message); },
       );
       if (!result.deviceId || !result.tier) {
+        setCameraInitialising(false);
         setErrorKind('device_unsupported');
         setErrorMsg("This device's camera is not compatible with scanning. Please try a different device.");
         setStatus('error');
@@ -825,7 +870,25 @@ const TSCompanyScanPage = () => {
       const msg = e instanceof Error ? `${e.name}: ${e.message}` : String(e);
       log(`startCamera threw: ${msg}`);
       console.error('Camera error:', e);
-      setErrorKind('generic');
+      // Defensive — activeTrackRef could still hold a stale non-null value
+      // from an earlier successful call if this retry's negotiation failed;
+      // must be null so the rescan effect reopens the camera instead of
+      // reusing whatever it pointed at before.
+      activeTrackRef.current = null;
+      // NotReadableError: OS/browser granted permission but couldn't start
+      // the hardware — almost always another app holding the camera.
+      // NotAllowedError: permission denied (first-time prompt dismissed, or
+      // blocked in site settings). Both get the same branded card since the
+      // fix on the user's end ("free up the camera / check permissions") is
+      // effectively the same instruction either way — everything else stays
+      // in the generic bucket.
+      const name = e instanceof Error ? e.name : '';
+      if (name === 'NotReadableError' || name === 'NotAllowedError' || name === 'TrackStartError') {
+        setErrorKind('camera_unavailable');
+      } else {
+        setErrorKind('generic');
+      }
+      setCameraInitialising(false);
       setErrorMsg('Unable to start the camera. Make sure no other app is using it.');
       setStatus('error');
     }
@@ -1266,6 +1329,35 @@ const TSCompanyScanPage = () => {
     dctx.drawImage(video, 0, 0, detW, detH);
     const imageData = dctx.getImageData(0, 0, detW, detH);
 
+    // Blank-camera watchdog — covers getUserMedia resolving successfully
+    // (no thrown error, video plays) while the actual sensor is locked by
+    // another app, so frames never carry real content. Sampled sparsely
+    // (every 8th pixel's red byte) since this runs every detection tick —
+    // only needs to distinguish "flat black" from "literally anything else",
+    // not compute real luminance. Only fires before any frame has been
+    // captured — a mid-scan flash of black is LOST_TRACKING_MS's job, not this.
+    let blankBrightnessSum = 0, blankSamples = 0;
+    const pixelData = imageData.data;
+    for (let i = 0; i < pixelData.length; i += 32) { blankBrightnessSum += pixelData[i]; blankSamples++; }
+    const meanBrightness = blankSamples > 0 ? blankBrightnessSum / blankSamples : 255;
+    if (meanBrightness < BLANK_FRAME_BRIGHTNESS && capturedFramesRef.current.length === 0) {
+      if (blankSinceRef.current === null) {
+        blankSinceRef.current = nowMs;
+      } else if (nowMs - blankSinceRef.current > BLANK_FRAME_MS) {
+        log(`camera feed near-black for >${BLANK_FRAME_MS}ms (mean ${meanBrightness.toFixed(1)}/255) — treating as inaccessible`);
+        isRunning.current = false;
+        activeTrackRef.current?.stop();
+        activeTrackRef.current = null; // see fail()'s comment — forces a real reopen on "Scan Again"
+        video.srcObject = null;
+        setErrorKind('camera_unavailable');
+        setErrorMsg('Unable to start the camera. Make sure no other app is using it.');
+        setStatus('error');
+        return;
+      }
+    } else {
+      blankSinceRef.current = null;
+    }
+
     try {
       const detectT0 = performance.now();
       const detection = detectMarker(imageData);
@@ -1606,6 +1698,7 @@ const TSCompanyScanPage = () => {
     setLastRequestJson(null);
     setErrorKind('generic');
     setProductExpanded(false);
+    blankSinceRef.current = null;
     if (slowNetworkTimerRef.current) { clearTimeout(slowNetworkTimerRef.current); slowNetworkTimerRef.current = null; }
     setSlowNetwork(false);
     setStatus('capturing');
@@ -1761,7 +1854,12 @@ const TSCompanyScanPage = () => {
               <video ref={videoRef} className="w-96 h-96 object-cover" autoPlay playsInline muted />
               <canvas ref={overlayRef} className="absolute top-0 left-0 w-full h-full pointer-events-none z-20" />
               <canvas ref={canvasRef} className="hidden" />
-              {status === 'capturing' && (
+              {status === 'capturing' && cameraInitialising && (
+                <div className="absolute inset-0 z-10 flex items-center justify-center bg-[#f2f2f2]">
+                  <p className="text-gray-400 text-body">Initialising camera...</p>
+                </div>
+              )}
+              {status === 'capturing' && !cameraInitialising && (
                 <div className="absolute top-1/2 left-1/2 pointer-events-none z-10"
                   style={{ width:`${guideSizePx}px`, height:`${guideSizePx}px`, transform:'translate(-50%,-50%)' }}>
                   {/* Green corner-bracket reticle */}
@@ -1885,6 +1983,7 @@ const TSCompanyScanPage = () => {
                 else if (errorKind === 'device_unsupported') { heading = 'Device not supported'; subtext = "This device's camera is not compatible with scanning. Please try a different device."; }
                 else if (errorKind === 'company_mismatch') { heading = 'Wrong Company'; subtext = 'This Dense Code is not registered to this company.'; }
                 else if (errorKind === 'company_not_found') { heading = 'Company Not Found'; subtext = 'This company code is not recognized.'; }
+                else if (errorKind === 'camera_unavailable') { heading = 'Camera Not Accessible'; subtext = 'Make sure no other app is using your camera, then try again.'; }
                 return (
                   <div className="flex items-center gap-4">
                     {/* eslint-disable-next-line @next/next/no-img-element */}
