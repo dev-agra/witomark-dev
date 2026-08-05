@@ -707,22 +707,52 @@ const TSCompanyScanPage = () => {
   }, [status]);
 
   // Locking the screen, switching apps, or otherwise backgrounding the tab
-  // can silently reset the camera hardware's zoom back to 1x on resume even
-  // though it's the SAME track object the whole time — the OS/browser tears
-  // down and re-establishes the capture session without restoring
-  // constraints. This only needs to run on RESUME (not the rescan-effect
-  // path above), since it can happen while just sitting on the live camera
-  // view, with no "Scan Again" click involved at all. Reads everything via
-  // refs so it works regardless of the empty dependency array / render it
-  // was registered in.
+  // silently resets the camera hardware's zoom back to 1x on resume, even
+  // though it's the SAME track object the whole time (no 'ended' event, no
+  // error). This is DOCUMENTED BROWSER BEHAVIOR, not a bug we're working
+  // around: per the W3C mediacapture-image PTZ explainer, browsers are
+  // spec-permitted to reset pan/tilt/zoom to default every time the capture
+  // session restarts internally (Android reclaims/suspends the camera
+  // resource while backgrounded, then Chrome quietly recreates the session
+  // on resume) — and applyConstraints() for zoom specifically can reject
+  // with SecurityError if called before the page is FULLY visible again per
+  // the browser's own internal check, which can lag slightly behind our
+  // `document.visibilityState === 'visible'` read. A single fire-and-forget
+  // reapply can lose that race silently (caught and swallowed). So this
+  // retries on a short poll, confirming success by reading back
+  // track.getSettings().zoom rather than trusting the applyConstraints
+  // promise resolving — that's what actually failed before.
+  const reassertZoomAfterResume = () => {
+    const track = activeTrackRef.current;
+    if (!track) return;
+    const caps = track.getCapabilities?.() as any;
+    if (!caps?.zoom || caps.zoom.max <= caps.zoom.min) return;
+    const target = zoomLatestRef.current;
+    let attempt = 0;
+    const MAX_ATTEMPTS = 8;
+    const RETRY_MS = 300;
+    const tryApply = () => {
+      attempt++;
+      const current = (track.getSettings() as unknown as { zoom?: number }).zoom;
+      if (current !== undefined && Math.abs(current - target) < 0.05) {
+        log(`zoom re-assert confirmed at ${current}x after resume (attempt ${attempt})`);
+        return;
+      }
+      track.applyConstraints({ advanced: [{ zoom: target } as any] })
+        .catch((e) => log(`zoom re-assert attempt ${attempt} failed: ${e instanceof Error ? e.message : String(e)}`))
+        .finally(() => { if (attempt < MAX_ATTEMPTS) setTimeout(tryApply, RETRY_MS); });
+    };
+    tryApply();
+  };
+
+  // This only needs to run on RESUME (not the rescan-effect path above),
+  // since the reset can happen while just sitting on the live camera view,
+  // with no "Scan Again" click involved at all.
   useEffect(() => {
     const handleVisibility = () => {
       if (document.visibilityState !== 'visible') return;
-      if (!activeTrackRef.current) return;
-      const caps = activeTrackRef.current.getCapabilities?.() as any;
-      if (!caps?.zoom || caps.zoom.max <= caps.zoom.min) return;
-      log(`page visible again — re-asserting zoom ${zoomLatestRef.current}x in case the camera session was silently reset`);
-      activeTrackRef.current.applyConstraints({ advanced: [{ zoom: zoomLatestRef.current } as any] }).catch(() => {});
+      log('page visible again — re-asserting zoom in case the camera session was silently reset');
+      reassertZoomAfterResume();
     };
     document.addEventListener('visibilitychange', handleVisibility);
     return () => document.removeEventListener('visibilitychange', handleVisibility);
@@ -797,6 +827,17 @@ const TSCompanyScanPage = () => {
       setErrorKind('camera_unavailable');
       setErrorMsg('Your camera may be open in another tab or app. Please close it and refresh.');
       setStatus('error');
+    };
+    // Supplementary signal alongside the visibilitychange listener above —
+    // onunmute is the spec-intended low-level event for "the camera hardware
+    // just became available again after being suspended" (see
+    // reassertZoomAfterResume's comment), though empirically it isn't
+    // guaranteed to fire for every getUserMedia suspend/resume on every
+    // browser. Cheap and harmless to also listen for it; whichever of the
+    // two fires first (or both) just re-runs the same idempotent retry.
+    track.onunmute = () => {
+      log('camera track unmuted — re-asserting zoom in case the camera session was silently reset');
+      reassertZoomAfterResume();
     };
     const tier = enforceTier ? tsCameraTierRef.current : null;
 
