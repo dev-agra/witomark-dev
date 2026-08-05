@@ -686,19 +686,43 @@ const TSScanPage = () => {
     const caps = track.getCapabilities?.() as any;
     if (!caps?.zoom || caps.zoom.max <= caps.zoom.min) return;
     const target = zoomLatestRef.current;
+    const capMin = caps.zoom.min ?? 1;
+    const capMax = caps.zoom.max ?? target;
+    // The nudge value — any in-range value GUARANTEED different from target.
+    const step = typeof caps.zoom.step === 'number' && caps.zoom.step > 0 ? caps.zoom.step : 0.1;
+    const nudge = target - step >= capMin ? target - step : Math.min(target + step, capMax);
+
     let attempt = 0;
-    const MAX_ATTEMPTS = 8;
-    const RETRY_MS = 300;
-    const tryApply = () => {
+    const MAX_ATTEMPTS = 3;
+    const RETRY_MS = 500;
+    const tryApply = async () => {
       attempt++;
-      const current = (track.getSettings() as unknown as { zoom?: number }).zoom;
-      if (current !== undefined && Math.abs(current - target) < 0.05) {
-        log(`zoom re-assert confirmed at ${current}x after resume (attempt ${attempt})`);
-        return;
+      try {
+        // Two-step apply, and NO getSettings() gate. Both matter:
+        //
+        // getSettings().zoom reports the browser's own bookkeeping of the
+        // last constraint it accepted — it still says 5 after a resume even
+        // though the hardware physically reset to 1x. Gating on it meant the
+        // first attempt saw "already 5, confirmed" and returned having done
+        // nothing, which is why the previous version silently no-opped.
+        //
+        // For the same reason, applyConstraints({zoom: target}) alone can be
+        // dropped as a no-op ("already 5, nothing to do"). Applying a
+        // DIFFERENT value first forces the pipeline to actually re-program
+        // the hardware, so the follow-up to target genuinely takes effect.
+        if (nudge !== target) {
+          await track.applyConstraints({ advanced: [{ zoom: nudge } as any] });
+        }
+        await track.applyConstraints({ advanced: [{ zoom: target } as any] });
+        log(`zoom re-assert: applied ${nudge}x → ${target}x (attempt ${attempt})`);
+      } catch (e) {
+        // SecurityError here means the page wasn't "fully visible" yet by the
+        // browser's own check — the retry below is what covers that.
+        log(`zoom re-assert attempt ${attempt} failed: ${e instanceof Error ? e.message : String(e)}`);
       }
-      track.applyConstraints({ advanced: [{ zoom: target } as any] })
-        .catch((e) => log(`zoom re-assert attempt ${attempt} failed: ${e instanceof Error ? e.message : String(e)}`))
-        .finally(() => { if (attempt < MAX_ATTEMPTS) setTimeout(tryApply, RETRY_MS); });
+      // Retry a couple more times regardless: the camera pipeline's internal
+      // restart can land AFTER our first reapply and clobber it.
+      if (attempt < MAX_ATTEMPTS) setTimeout(tryApply, RETRY_MS);
     };
     tryApply();
   };
