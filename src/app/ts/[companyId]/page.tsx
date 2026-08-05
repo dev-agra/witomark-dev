@@ -251,7 +251,7 @@ const LOST_TRACKING_MS = 2000;
 // light hitting the lens — doesn't false-positive; true sensor lockout tends
 // to read as flat/uniform black, not just dark.
 const BLANK_FRAME_BRIGHTNESS = 6; // out of 255
-const BLANK_FRAME_MS = 5000;
+const BLANK_FRAME_MS = 3000;
 
 // ─── Border-ring probe (uniqueness gate) ─────────────────────────────────────
 // The nested 1:7 inner-square check ALONE cannot tell our marker apart from a
@@ -458,7 +458,7 @@ const TSCompanyScanPage = () => {
   // handed back) while another tab/app holds the actual hardware, and the
   // video element's loadedmetadata simply never fires — no error anywhere,
   // onVideoReady never runs, cameraInitialising never clears. See startCamera.
-  const STREAM_START_TIMEOUT_MS = 6000;
+  const STREAM_START_TIMEOUT_MS = 3000;
   const streamStartTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   // "READ MORE" toggle for the real product description card on a genuine result.
@@ -2007,16 +2007,36 @@ const TSCompanyScanPage = () => {
             </div>
           )}
 
-          {status === 'error' && (
+          {/* Camera-related failures (never got a working feed at all) render
+              INSIDE a frame matching the camera box's size/position — same
+              treatment as "Initialising camera...", not the white result card
+              below, which is reserved for failures that happen AFTER a scan
+              actually ran (bad decode, network, company mismatch, etc). */}
+          {status === 'error' && (errorKind === 'camera_unavailable' || errorKind === 'device_unsupported') && (
+            <div className="relative w-96 h-96 mx-auto rounded-2xl overflow-hidden bg-[#f2f2f2] shadow-lg flex flex-col items-center justify-center gap-3 p-6 text-center">
+              {/* eslint-disable-next-line @next/next/no-img-element */}
+              <img src="/Result Error.png" alt="" className="w-12 h-12" />
+              <div>
+                <h4 className="text-h2 font-bold text-black">
+                  {errorKind === 'device_unsupported' ? 'Device not supported' : 'Camera In Use'}
+                </h4>
+                <p className="text-body text-black mt-1">
+                  {errorKind === 'device_unsupported'
+                    ? "This device's camera is not compatible with scanning. Please try a different device."
+                    : 'Your camera may be open in another tab or app. Please close it and try again.'}
+                </p>
+              </div>
+            </div>
+          )}
+
+          {status === 'error' && errorKind !== 'camera_unavailable' && errorKind !== 'device_unsupported' && (
             <div className="bg-white mt-5 border border-gray-300 rounded-2xl p-4">
               {(() => {
                 let heading = 'Something went wrong', subtext = 'Please scan again';
                 if (errorKind === 'invalid') { heading = 'Invalid Dense Code'; subtext = 'Please scan a valid Dense Code'; }
                 else if (errorKind === 'network') { heading = 'Unstable Internet'; subtext = 'Please scan with better connection'; }
-                else if (errorKind === 'device_unsupported') { heading = 'Device not supported'; subtext = "This device's camera is not compatible with scanning. Please try a different device."; }
                 else if (errorKind === 'company_mismatch') { heading = 'Wrong Company'; subtext = 'This Dense Code is not registered to this company.'; }
                 else if (errorKind === 'company_not_found') { heading = 'Company Not Found'; subtext = 'This company code is not recognized.'; }
-                else if (errorKind === 'camera_unavailable') { heading = 'Camera In Use'; subtext = 'Your camera may be open in another tab or app. Please close it and try again.'; }
                 return (
                   <div className="flex items-center gap-4">
                     {/* eslint-disable-next-line @next/next/no-img-element */}
