@@ -663,6 +663,14 @@ const TSScanPage = () => {
         if (canvasRef.current)  { canvasRef.current.width  = settings.width; canvasRef.current.height  = settings.height; }
         if (overlayRef.current) { overlayRef.current.width = settings.width; overlayRef.current.height = settings.height; }
       }
+      // Locking the screen (or otherwise backgrounding the tab) can make the
+      // browser silently release and re-establish the camera hardware
+      // session for this SAME track object while resuming — resetting zoom
+      // back to 1x even though nothing here ever stopped the track. Normal
+      // "Scan Again" (no backgrounding in between) never needs this, since
+      // the hardware session never actually dropped. Cheap to always re-
+      // assert; a no-op if the zoom was never actually lost.
+      if (zoomRange.max > zoomRange.min) handleZoomChange(zoomLevel);
     }
     // Location fires in PARALLEL with camera start (matching QR), not 300ms
     // after — the mount-time prefetch above already covers the common case,
