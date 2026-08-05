@@ -242,17 +242,6 @@ const GRID_FRAMES       = 20;
 // detection.
 const LOST_TRACKING_MS = 2000;
 
-// Watchdog for a camera that "starts" (getUserMedia resolves, video plays)
-// but never actually delivers a real image — the OS/browser silently handed
-// back a live-looking track while another app holds the sensor, instead of
-// throwing. A near-zero mean brightness held continuously this long is
-// treated as no real signal. Threshold is intentionally very low (~2% of
-// full scale) so a legitimately dim room — which still has SOME ambient
-// light hitting the lens — doesn't false-positive; true sensor lockout tends
-// to read as flat/uniform black, not just dark.
-const BLANK_FRAME_BRIGHTNESS = 6; // out of 255
-const BLANK_FRAME_MS = 3000;
-
 // ─── Border-ring probe (uniqueness gate) ─────────────────────────────────────
 // The nested 1:7 inner-square check ALONE cannot tell our marker apart from a
 // QR code (QR V8's finder/total is exactly 1/7). What actually distinguishes
@@ -555,9 +544,6 @@ const TSCompanyScanPage = () => {
   // rate, unrelated to how often detection actually needs to run.
   const DETECT_INTERVAL_MS = 120;
   const lastDetectAtRef = useRef(0);
-  // Timestamp the current run of near-black frames started, or null if the
-  // last-seen frame wasn't near-black. See BLANK_FRAME_MS/BLANK_FRAME_BRIGHTNESS.
-  const blankSinceRef = useRef<number | null>(null);
   const animationFrameId   = useRef<number|null>(null);
   const referenceCanvasRef = useRef<HTMLCanvasElement|null>(null);
   const refGrayNormRef     = useRef<Float32Array|null>(null);
@@ -719,6 +705,29 @@ const TSCompanyScanPage = () => {
     // this re-fires so a scan started well after mount still gets a fresh fix.
     initLocation();
   }, [status]);
+
+  // Locking the screen, switching apps, or otherwise backgrounding the tab
+  // can silently reset the camera hardware's zoom back to 1x on resume even
+  // though it's the SAME track object the whole time — the OS/browser tears
+  // down and re-establishes the capture session without restoring
+  // constraints. This only needs to run on RESUME (not the rescan-effect
+  // path above), since it can happen while just sitting on the live camera
+  // view, with no "Scan Again" click involved at all. Reads everything via
+  // refs so it works regardless of the empty dependency array / render it
+  // was registered in.
+  useEffect(() => {
+    const handleVisibility = () => {
+      if (document.visibilityState !== 'visible') return;
+      if (!activeTrackRef.current) return;
+      const caps = activeTrackRef.current.getCapabilities?.() as any;
+      if (!caps?.zoom || caps.zoom.max <= caps.zoom.min) return;
+      log(`page visible again — re-asserting zoom ${zoomLatestRef.current}x in case the camera session was silently reset`);
+      activeTrackRef.current.applyConstraints({ advanced: [{ zoom: zoomLatestRef.current } as any] }).catch(() => {});
+    };
+    document.addEventListener('visibilitychange', handleVisibility);
+    return () => document.removeEventListener('visibilitychange', handleVisibility);
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- refs only, mount-once by design
+  }, []);
 
   const handleScanClick = () => {
     log('Scan tapped');
@@ -1374,35 +1383,6 @@ const TSCompanyScanPage = () => {
     dctx.drawImage(video, 0, 0, detW, detH);
     const imageData = dctx.getImageData(0, 0, detW, detH);
 
-    // Blank-camera watchdog — covers getUserMedia resolving successfully
-    // (no thrown error, video plays) while the actual sensor is locked by
-    // another app, so frames never carry real content. Sampled sparsely
-    // (every 8th pixel's red byte) since this runs every detection tick —
-    // only needs to distinguish "flat black" from "literally anything else",
-    // not compute real luminance. Only fires before any frame has been
-    // captured — a mid-scan flash of black is LOST_TRACKING_MS's job, not this.
-    let blankBrightnessSum = 0, blankSamples = 0;
-    const pixelData = imageData.data;
-    for (let i = 0; i < pixelData.length; i += 32) { blankBrightnessSum += pixelData[i]; blankSamples++; }
-    const meanBrightness = blankSamples > 0 ? blankBrightnessSum / blankSamples : 255;
-    if (meanBrightness < BLANK_FRAME_BRIGHTNESS && capturedFramesRef.current.length === 0) {
-      if (blankSinceRef.current === null) {
-        blankSinceRef.current = nowMs;
-      } else if (nowMs - blankSinceRef.current > BLANK_FRAME_MS) {
-        log(`camera feed near-black for >${BLANK_FRAME_MS}ms (mean ${meanBrightness.toFixed(1)}/255) — treating as inaccessible`);
-        isRunning.current = false;
-        activeTrackRef.current?.stop();
-        activeTrackRef.current = null; // see fail()'s comment — forces a real reopen on "Scan Again"
-        video.srcObject = null;
-        setErrorKind('camera_unavailable');
-        setErrorMsg('Your camera may be open in another tab or app. Please close it and refresh.');
-        setStatus('error');
-        return;
-      }
-    } else {
-      blankSinceRef.current = null;
-    }
-
     try {
       const detectT0 = performance.now();
       const detection = detectMarker(imageData);
@@ -1743,7 +1723,6 @@ const TSCompanyScanPage = () => {
     setLastRequestJson(null);
     setErrorKind('generic');
     setProductExpanded(false);
-    blankSinceRef.current = null;
     if (slowNetworkTimerRef.current) { clearTimeout(slowNetworkTimerRef.current); slowNetworkTimerRef.current = null; }
     setSlowNetwork(false);
     setStatus('capturing');
