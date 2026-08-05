@@ -415,6 +415,13 @@ const TSScanPage = () => {
   // (authenticating) is taking unusually long.
   const [slowNetwork, setSlowNetwork] = useState(false);
   const slowNetworkTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  // Covers a distinct failure mode from getUserMedia throwing: the browser
+  // can resolve getUserMedia successfully (permission granted, MediaStream
+  // handed back) while another tab/app holds the actual hardware, and the
+  // video element's loadedmetadata simply never fires — no error anywhere,
+  // onVideoReady never runs, cameraInitialising never clears. See startCamera.
+  const STREAM_START_TIMEOUT_MS = 6000;
+  const streamStartTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   // "READ MORE" toggle for the real product description card on a genuine result.
   const [productExpanded, setProductExpanded] = useState(false);
@@ -707,6 +714,14 @@ const TSScanPage = () => {
 
     const track = stream.getVideoTracks()[0];
     activeTrackRef.current = track;
+    // Set true here, not after the checks below — the onended handler
+    // registered next relies on isRunning.current to tell "unexpected end"
+    // from "we stopped it ourselves" apart, and the resolution/zoom checks
+    // below both await track.applyConstraints(); a track that dies during
+    // that window must still be caught, not silently ignored because the
+    // flag hadn't flipped yet. fail() flips it back to false on a hard
+    // check failure, same as before.
+    isRunning.current = true;
     // Fires when the OS/browser force-stops the track — most commonly
     // another app taking exclusive hold of the camera mid-session. Ignore it
     // if we're not actively running: we call stream.getTracks().forEach(t =>
@@ -721,7 +736,7 @@ const TSScanPage = () => {
       activeTrackRef.current = null; // see fail()'s comment — forces a real reopen on "Scan Again"
       setCameraInitialising(false);
       setErrorKind('camera_unavailable');
-      setErrorMsg('Unable to start the camera. Make sure no other app is using it.');
+      setErrorMsg('Your camera may be open in another tab or app. Please close it and try again.');
       setStatus('error');
     };
     const tier = enforceTier ? tsCameraTierRef.current : null;
@@ -777,7 +792,8 @@ const TSScanPage = () => {
       const mode = modes.includes('continuous')?'continuous':modes.includes('auto')?'auto':null;
       if (mode) await track.applyConstraints({ advanced:[{focusMode:mode} as any] }).catch(()=>{});
     }
-    isRunning.current = true;
+    // isRunning.current already true — set above, right after the onended
+    // handler was registered.
     setCameraInitialising(false);
     if (animationFrameId.current) cancelAnimationFrame(animationFrameId.current);
     animationFrameId.current = requestAnimationFrame(loop);
@@ -827,7 +843,23 @@ const TSScanPage = () => {
       // Location no longer fetched here — it's already firing in parallel
       // with startCamera() (see the status==='capturing' effect above), so
       // waiting for video-ready would only make it slower, not more reliable.
-      video.onloadedmetadata = () => { onVideoReady(video, stream); };
+      if (streamStartTimeoutRef.current) clearTimeout(streamStartTimeoutRef.current);
+      streamStartTimeoutRef.current = setTimeout(() => {
+        streamStartTimeoutRef.current = null;
+        log(`no video metadata within ${STREAM_START_TIMEOUT_MS}ms of stream attach — treating camera as inaccessible (likely open in another tab)`);
+        stream.getTracks().forEach(t => t.stop());
+        video.onloadedmetadata = null;
+        video.srcObject = null;
+        activeTrackRef.current = null;
+        setCameraInitialising(false);
+        setErrorKind('camera_unavailable');
+        setErrorMsg('Your camera may be open in another tab or app. Please close it and try again.');
+        setStatus('error');
+      }, STREAM_START_TIMEOUT_MS);
+      video.onloadedmetadata = () => {
+        if (streamStartTimeoutRef.current) { clearTimeout(streamStartTimeoutRef.current); streamStartTimeoutRef.current = null; }
+        onVideoReady(video, stream);
+      };
     } catch(e) {
       const msg = e instanceof Error ? `${e.name}: ${e.message}` : String(e);
       log(`startCamera threw: ${msg}`);
@@ -847,11 +879,12 @@ const TSScanPage = () => {
       const name = e instanceof Error ? e.name : '';
       if (name === 'NotReadableError' || name === 'NotAllowedError' || name === 'TrackStartError') {
         setErrorKind('camera_unavailable');
+        setErrorMsg('Your camera may be open in another tab or app. Please close it and try again.');
       } else {
         setErrorKind('generic');
+        setErrorMsg('Unable to start the camera. Please try again.');
       }
       setCameraInitialising(false);
-      setErrorMsg('Unable to start the camera. Make sure no other app is using it.');
       setStatus('error');
     }
   };
@@ -1312,7 +1345,7 @@ const TSScanPage = () => {
         activeTrackRef.current = null; // see fail()'s comment — forces a real reopen on "Scan Again"
         video.srcObject = null;
         setErrorKind('camera_unavailable');
-        setErrorMsg('Unable to start the camera. Make sure no other app is using it.');
+        setErrorMsg('Your camera may be open in another tab or app. Please close it and try again.');
         setStatus('error');
         return;
       }
@@ -1909,7 +1942,7 @@ const TSScanPage = () => {
                 if (errorKind === 'invalid') { heading = 'Invalid Dense Code'; subtext = 'Please scan a valid Dense Code'; }
                 else if (errorKind === 'network') { heading = 'Unstable Internet'; subtext = 'Please scan with better connection'; }
                 else if (errorKind === 'device_unsupported') { heading = 'Device not supported'; subtext = "This device's camera is not compatible with scanning. Please try a different device."; }
-                else if (errorKind === 'camera_unavailable') { heading = 'Camera Not Accessible'; subtext = 'Make sure no other app is using your camera, then try again.'; }
+                else if (errorKind === 'camera_unavailable') { heading = 'Camera In Use'; subtext = 'Your camera may be open in another tab or app. Please close it and try again.'; }
                 return (
                   <div className="flex items-center gap-4">
                     {/* eslint-disable-next-line @next/next/no-img-element */}
