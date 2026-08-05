@@ -843,6 +843,14 @@ const TSScanPage = () => {
       }
       const init = tier ? tier.zoom : Math.min(4.8, max);
       setZoomLevel(init);
+      // zoomLatestRef is the single source of truth for "what zoom SHOULD be
+      // applied right now" — it must be updated here too, not just by the
+      // slider's handleZoomChange. Missing this meant it stayed at its
+      // useRef(1) initial value for every user who never touched the slider
+      // (which is everyone, now that the slider is debug-gated), so
+      // reassertZoomAfterResume would "restore" zoom to 1x after every
+      // background/resume — causing the exact zoom-reset bug it exists to fix.
+      zoomLatestRef.current = init;
       await track.applyConstraints({ advanced:[{zoom:init} as any] }).catch(()=>{});
     }
     if (caps?.focusMode) {
