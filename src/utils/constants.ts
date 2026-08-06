@@ -11,8 +11,10 @@
 export const baseURL =
   process.env.NEXT_PUBLIC_API_BASE_URL ?? "https://api.witomark.com/api";
 
-// The TS Fingerprint backend (ts-authentication, self-decoding marker family —
-// see TS_FRONTEND_API.md) is new and, as of this writing, only confirmed
-// reachable at this staging-api host. Switch to `baseURL` once ts-authentication
-// ships to production.
-export const TS_BASE_URL = "https://staging-api.witomark.com/api";
+// NOTE: TS Fingerprint (ts-authentication) used to have its own TS_BASE_URL
+// hardcoded to staging-api, because that backend only existed there at first.
+// It has since shipped to production, so TS now uses `baseURL` like every
+// other API call and the separate constant is gone. Don't reintroduce one:
+// the hardcode made PROD authenticate TS scans against the STAGING backend,
+// and left /ts/[companyId] split-brained — pulling company branding from one
+// environment while authenticating against another.

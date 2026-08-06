@@ -1,4 +1,4 @@
-import { TS_BASE_URL } from "@/utils/constants";
+import { baseURL } from "@/utils/constants";
 import { packBits, bytesToBase64 } from "@/lib/frame-encoding";
 import type { Coordinates } from "@/utils/location";
 
@@ -106,7 +106,7 @@ export function buildTSRequestBody(
 // NOT an HTTP error — per the spec, only malformed requests and blocked-status
 // markers are 4xx). Throws on network failure, a non-JSON body, or a 4xx/5xx status.
 export async function sendTSRequestBody(body: Record<string, unknown>): Promise<TSAuthResponse> {
-  const resp = await fetch(`${TS_BASE_URL}/fingerprints/ts-authentication/`, {
+  const resp = await fetch(`${baseURL}/fingerprints/ts-authentication/`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body),

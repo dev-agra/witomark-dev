@@ -46,7 +46,7 @@ import Image from "next/image";
 import { Loader } from "lucide-react";
 import { useParams } from "next/navigation";
 import { getUserLocation, checkLocationPermission, Coordinates } from "@/utils/location";
-import { baseURL, TS_BASE_URL } from "@/utils/constants";
+import { baseURL } from "@/utils/constants";
 import { MARKER_SIZE_MAP as CM_MARKER_SIZE_MAP } from "@/constants/cm";
 import { sampleTwoCopies, lookupCode, passesParityGate, majorityVoteBinary, drawCornerBlocks, DEFAULT_GEOM, exactCornerCells, hasEvenParity } from "@/lib/cm-corner-code";
 import { buildTSRequestBody, sendTSRequestBody, computeTSFrameMetadata, TSAuthApiError, type TSAuthResponse } from "@/lib/ts-frame-api";
@@ -1794,7 +1794,7 @@ const TSCompanyScanPage = () => {
     }
 
     setProcessingStage('authenticating');
-    log(`stage 3: POSTing to ${TS_BASE_URL}/fingerprints/ts-authentication/ — ${allBinaryArrays.length} frames × ${n} bits`);
+    log(`stage 3: POSTing to ${baseURL}/fingerprints/ts-authentication/ — ${allBinaryArrays.length} frames × ${n} bits`);
     // Shows the "Slow internet connection" sub-banner if this stage runs long.
     setSlowNetwork(false);
     slowNetworkTimerRef.current = setTimeout(() => setSlowNetwork(true), 4000);
@@ -1821,7 +1821,7 @@ const TSCompanyScanPage = () => {
       // a different, more specific message from sendTSBatch's !resp.ok branch).
       const isNetworkLevelFailure = e instanceof TypeError;
       const msg = e instanceof Error ? `${e.name}: ${e.message}` : String(e);
-      log(`stage 3: FAILED — ${msg}${isNetworkLevelFailure ? ' (network-level failure — request never completed; check CORS/DNS/reachability of ' + TS_BASE_URL + ', not an HTTP error status)' : ''}`);
+      log(`stage 3: FAILED — ${msg}${isNetworkLevelFailure ? ' (network-level failure — request never completed; check CORS/DNS/reachability of ' + baseURL + ', not an HTTP error status)' : ''}`);
       console.error('[TS auth]', e);
       // company_id validation failures (403 company_mismatch, 404 company not
       // found) get their own branded copy instead of the generic fallback —
@@ -2256,7 +2256,7 @@ const TSCompanyScanPage = () => {
                   Location: {locationRef.current ? `${locationRef.current.latitude.toFixed(4)}, ${locationRef.current.longitude.toFixed(4)}` : 'pending'}
                 </p>
                 <p className="text-xs font-medium text-black">
-                  TS API: <span className="font-mono">{TS_BASE_URL}/fingerprints/ts-authentication/</span>
+                  TS API: <span className="font-mono">{baseURL}/fingerprints/ts-authentication/</span>
                 </p>
                 {status === 'error' && errorMsg && (
                   <p className="text-xs font-medium text-red-600">Error detail: {errorMsg}</p>
