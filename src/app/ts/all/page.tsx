@@ -398,7 +398,7 @@ const TSScanPage = () => {
   // Classifies the current status==='error' card into one of the 3 branded
   // error variants (Invalid Dense Code / Unstable Internet / Something went
   // wrong) — set alongside each setErrorMsg call.
-  const [errorKind, setErrorKind] = useState<"invalid" | "network" | "generic" | "device_unsupported" | "camera_unavailable">("generic");
+  const [errorKind, setErrorKind] = useState<"invalid" | "network" | "generic" | "device_unsupported" | "camera_unavailable" | "zoom_unavailable">("generic");
 
   // Shown as a sub-banner under the "Verifying…" card when stage 3
   // (authenticating) is taking unusually long.
@@ -507,6 +507,10 @@ const TSScanPage = () => {
   const refGrayNormRef     = useRef<Float32Array|null>(null);
   const zoomPendingRef     = useRef(false);
   const zoomLatestRef      = useRef(1);
+  // The focusMode we want held for the lifetime of the stream. Kept in a ref
+  // (not a local in onVideoReady) because EVERY applyConstraints call has to
+  // re-send it — see applyDesiredConstraints.
+  const desiredFocusModeRef = useRef<string | null>(null);
   const minPxRef           = useRef(0);
   const maxPxRef           = useRef(0);
 
@@ -664,22 +668,45 @@ const TSScanPage = () => {
     initLocation();
   }, [status]);
 
-  // Locking the screen, switching apps, or otherwise backgrounding the tab
-  // silently resets the camera hardware's zoom back to 1x on resume, even
-  // though it's the SAME track object the whole time (no 'ended' event, no
-  // error). This is DOCUMENTED BROWSER BEHAVIOR, not a bug we're working
-  // around: per the W3C mediacapture-image PTZ explainer, browsers are
-  // spec-permitted to reset pan/tilt/zoom to default every time the capture
-  // session restarts internally (Android reclaims/suspends the camera
-  // resource while backgrounded, then Chrome quietly recreates the session
-  // on resume) — and applyConstraints() for zoom specifically can reject
-  // with SecurityError if called before the page is FULLY visible again per
-  // the browser's own internal check, which can lag slightly behind our
-  // `document.visibilityState === 'visible'` read. A single fire-and-forget
-  // reapply can lose that race silently (caught and swallowed). So this
-  // retries on a short poll, confirming success by reading back
-  // track.getSettings().zoom rather than trusting the applyConstraints
-  // promise resolving — that's what actually failed before.
+  // THE fix for zoom not surviving a screen lock — everything else here is
+  // belt-and-braces on top of it.
+  //
+  // applyConstraints() REPLACES the track's whole constraint set, it doesn't
+  // merge into it. So doing `applyConstraints({zoom})` and then
+  // `applyConstraints({focusMode})` as two calls leaves the track's stored
+  // set as {focusMode} ALONE — zoom is gone from it. The hardware stays
+  // zoomed for the moment (nothing actively drags it back), which is why
+  // this looked fine right up until the camera session restarted.
+  //
+  // And it does restart: per the W3C mediacapture-image PTZ explainer,
+  // browsers are spec-permitted to reset pan/tilt/zoom to default whenever
+  // the capture session restarts internally, which is exactly what Android
+  // does when it reclaims the camera on lock and Chrome quietly recreates
+  // the session on unlock. On that restart the browser re-applies the
+  // track's STORED constraint set — which no longer mentions zoom — so zoom
+  // lands on its default 1x. Re-applying zoom after the fact was always
+  // going to be a losing race against that.
+  //
+  // So: every applyConstraints call sends the FULL desired set (zoom AND
+  // focusMode together), keeping zoom permanently in the stored set. Then
+  // the browser's own restore puts zoom back for us, with no timing games.
+  const applyDesiredConstraints = (track: MediaStreamTrack, zoomOverride?: number) => {
+    const caps = track.getCapabilities?.() as any;
+    const set: any = {};
+    if (caps?.zoom && caps.zoom.max > caps.zoom.min) {
+      set.zoom = zoomOverride ?? zoomLatestRef.current;
+    }
+    if (desiredFocusModeRef.current) set.focusMode = desiredFocusModeRef.current;
+    if (Object.keys(set).length === 0) return Promise.resolve();
+    return track.applyConstraints({ advanced: [set] });
+  };
+
+  // Belt-and-braces on top of the constraint-set fix above, for devices
+  // whose restore doesn't reinstate zoom even with it in the stored set.
+  // applyConstraints() for zoom can also reject with SecurityError if called
+  // before the page is FULLY visible by the browser's own internal check,
+  // which can lag our `document.visibilityState === 'visible'` read — hence
+  // the retries rather than a single fire-and-forget call.
   const reassertZoomAfterResume = () => {
     const track = activeTrackRef.current;
     if (!track) return;
@@ -693,36 +720,66 @@ const TSScanPage = () => {
     const nudge = target - step >= capMin ? target - step : Math.min(target + step, capMax);
 
     let attempt = 0;
+    let anySucceeded = false;
+    let lastError: string | null = null;
     const MAX_ATTEMPTS = 3;
     const RETRY_MS = 500;
+
+    // Last line of defence. Scanning at 1x when the device needs its tier
+    // zoom simply never resolves a marker — the user would sit there
+    // scanning forever with no idea why, which is far worse than an honest
+    // "please refresh". Only fires on POSITIVE evidence of failure (every
+    // apply threw, or settings report a zoom clearly off target) so a device
+    // that just doesn't report zoom in getSettings() is never false-alarmed.
+    const verifyOrPromptRefresh = () => {
+      const current = (track.getSettings() as unknown as { zoom?: number }).zoom;
+      const tolerance = Math.max(step, 0.2);
+      const clearlyWrong = current !== undefined && Math.abs(current - target) > tolerance;
+      if (anySucceeded && !clearlyWrong) return;
+      // isRunning is the "actively scanning" gate — if the scan already
+      // finished or errored while these retries were in flight, there's
+      // nothing to interrupt and no reason to hijack that screen. Checked
+      // via ref, not state: this closure was captured on an early render.
+      if (!isRunning.current) return;
+      log(`zoom could NOT be restored to ${target}x (settings report ${current ?? 'unknown'}${lastError ? `; last error: ${lastError}` : ''}) — prompting refresh`);
+      isRunning.current = false;
+      if (animationFrameId.current) cancelAnimationFrame(animationFrameId.current);
+      setErrorKind('zoom_unavailable');
+      setErrorMsg(`Camera zoom could not be restored to ${target}x. Please refresh the page.`);
+      setStatus('error');
+    };
+
     const tryApply = async () => {
       attempt++;
       try {
         // Two-step apply, and NO getSettings() gate. Both matter:
         //
         // getSettings().zoom reports the browser's own bookkeeping of the
-        // last constraint it accepted — it still says 5 after a resume even
-        // though the hardware physically reset to 1x. Gating on it meant the
-        // first attempt saw "already 5, confirmed" and returned having done
-        // nothing, which is why the previous version silently no-opped.
+        // last constraint it accepted — it can still say 5 after a resume
+        // even though the hardware physically reset to 1x. Gating on it meant
+        // the first attempt saw "already 5, confirmed" and returned having
+        // done nothing, which is why an earlier version silently no-opped.
         //
         // For the same reason, applyConstraints({zoom: target}) alone can be
         // dropped as a no-op ("already 5, nothing to do"). Applying a
         // DIFFERENT value first forces the pipeline to actually re-program
         // the hardware, so the follow-up to target genuinely takes effect.
         if (nudge !== target) {
-          await track.applyConstraints({ advanced: [{ zoom: nudge } as any] });
+          await applyDesiredConstraints(track, nudge);
         }
-        await track.applyConstraints({ advanced: [{ zoom: target } as any] });
+        await applyDesiredConstraints(track, target);
+        anySucceeded = true;
         log(`zoom re-assert: applied ${nudge}x → ${target}x (attempt ${attempt})`);
       } catch (e) {
         // SecurityError here means the page wasn't "fully visible" yet by the
         // browser's own check — the retry below is what covers that.
-        log(`zoom re-assert attempt ${attempt} failed: ${e instanceof Error ? e.message : String(e)}`);
+        lastError = e instanceof Error ? `${e.name}: ${e.message}` : String(e);
+        log(`zoom re-assert attempt ${attempt} failed: ${lastError}`);
       }
       // Retry a couple more times regardless: the camera pipeline's internal
       // restart can land AFTER our first reapply and clobber it.
-      if (attempt < MAX_ATTEMPTS) setTimeout(tryApply, RETRY_MS);
+      if (attempt < MAX_ATTEMPTS) { setTimeout(tryApply, RETRY_MS); return; }
+      verifyOrPromptRefresh();
     };
     tryApply();
   };
@@ -853,6 +910,15 @@ const TSScanPage = () => {
     }
 
     const caps = track.getCapabilities?.() as any;
+    // Resolved BEFORE the zoom block so both can go out in the single
+    // applyConstraints call below — see applyDesiredConstraints for why
+    // splitting them into two calls is what broke zoom across screen locks.
+    if (caps?.focusMode) {
+      const modes: string[] = caps.focusMode;
+      desiredFocusModeRef.current = modes.includes('continuous') ? 'continuous' : modes.includes('auto') ? 'auto' : null;
+    } else {
+      desiredFocusModeRef.current = null;
+    }
     if (caps?.zoom) {
       const min = caps.zoom.min??1, max = caps.zoom.max??8;
       setZoomRange({ min, max });
@@ -875,13 +941,11 @@ const TSScanPage = () => {
       // reassertZoomAfterResume would "restore" zoom to 1x after every
       // background/resume — causing the exact zoom-reset bug it exists to fix.
       zoomLatestRef.current = init;
-      await track.applyConstraints({ advanced:[{zoom:init} as any] }).catch(()=>{});
     }
-    if (caps?.focusMode) {
-      const modes: string[] = caps.focusMode;
-      const mode = modes.includes('continuous')?'continuous':modes.includes('auto')?'auto':null;
-      if (mode) await track.applyConstraints({ advanced:[{focusMode:mode} as any] }).catch(()=>{});
-    }
+    // ONE call carrying zoom AND focusMode together — never two, which would
+    // leave whichever went second as the track's entire stored constraint
+    // set. See applyDesiredConstraints.
+    await applyDesiredConstraints(track).catch(()=>{});
     // isRunning.current already true — set above, right after the onended
     // handler was registered.
     setCameraInitialising(false);
@@ -1005,7 +1069,8 @@ const TSScanPage = () => {
       const track = activeTrackRef.current;
       if (!track) { zoomPendingRef.current = false; return; }
       zoomPendingRef.current = true;
-      track.applyConstraints({ advanced:[{zoom:v} as any] }).catch(()=>{}).finally(() => {
+      // Full set, not zoom alone — see applyDesiredConstraints.
+      applyDesiredConstraints(track, v).catch(()=>{}).finally(() => {
         zoomPendingRef.current = false;
         if (zoomLatestRef.current !== v) applyZoom(zoomLatestRef.current);
       });
@@ -1755,6 +1820,15 @@ const TSScanPage = () => {
   const guideDimen  = videoDimensions ? Math.min(videoDimensions.width, videoDimensions.height) : 3000;
   const guideSizePx = (idealPxOverride / guideDimen) * 384;
 
+  // Failures where the camera never became usable — shown in-frame (see the
+  // render below) rather than as a post-scan result card.
+  const isCameraErrorKind = errorKind === 'camera_unavailable' || errorKind === 'device_unsupported' || errorKind === 'zoom_unavailable';
+  // ...and of those, the ones a page reload can actually recover from.
+  // device_unsupported deliberately isn't one: reloading won't change what
+  // the hardware is capable of, so offering "Refresh" there would just loop
+  // the user through the same failure.
+  const needsPageRefresh = status === 'error' && (errorKind === 'camera_unavailable' || errorKind === 'zoom_unavailable');
+
   return (
     <div className="relative w-full min-h-screen overflow-hidden bg-white">
       {/* Landing page — Witomark logo is a placeholder; the real per-company
@@ -1995,31 +2069,45 @@ const TSScanPage = () => {
             </div>
           )}
 
-          {/* Camera-related failures (never got a working feed at all) render
-              INSIDE a frame matching the camera box's size/position — same
-              treatment as "Initialising camera...", not the white result card
-              below, which is reserved for failures that happen AFTER a scan
+          {/* Camera-related failures (never got a working feed at all, or
+              lost a capability the scan depends on) render INSIDE a frame
+              matching the camera box's size/position — same treatment as
+              "Initialising camera...", not the white result card below,
+              which is reserved for failures that happen AFTER a scan
               actually ran (bad decode, network, etc). */}
-          {status === 'error' && (errorKind === 'camera_unavailable' || errorKind === 'device_unsupported') && (
-            <div className="relative w-96 h-96 mx-auto rounded-2xl overflow-hidden bg-[#f2f2f2] shadow-lg flex flex-col items-center justify-center gap-3 p-6 text-center">
-              {errorKind === 'device_unsupported' && (
-                // eslint-disable-next-line @next/next/no-img-element
-                <img src="/Result Error.png" alt="" className="w-12 h-12" />
-              )}
-              <div>
-                <h4 className="text-h2 font-bold text-black">
-                  {errorKind === 'device_unsupported' ? 'Device not supported' : 'Camera In Use'}
-                </h4>
-                <p className="text-body text-black mt-1">
-                  {errorKind === 'device_unsupported'
-                    ? "This device's camera is not compatible with scanning. Please try a different device."
-                    : 'Your camera may be open in another tab or app. Please close it and refresh.'}
-                </p>
+          {status === 'error' && isCameraErrorKind && (() => {
+            const copy = {
+              device_unsupported: {
+                heading: 'Device not supported',
+                subtext: "This device's camera is not compatible with scanning. Please try a different device.",
+                showIcon: true,
+              },
+              camera_unavailable: {
+                heading: 'Camera In Use',
+                subtext: 'Your camera may be open in another tab or app. Please close it and refresh.',
+                showIcon: false,
+              },
+              zoom_unavailable: {
+                heading: 'Refresh Needed',
+                subtext: 'Please refresh the page to continue scanning.',
+                showIcon: false,
+              },
+            }[errorKind as 'device_unsupported' | 'camera_unavailable' | 'zoom_unavailable'];
+            return (
+              <div className="relative w-96 h-96 mx-auto rounded-2xl overflow-hidden bg-[#f2f2f2] shadow-lg flex flex-col items-center justify-center gap-3 p-6 text-center">
+                {copy.showIcon && (
+                  // eslint-disable-next-line @next/next/no-img-element
+                  <img src="/Result Error.png" alt="" className="w-12 h-12" />
+                )}
+                <div>
+                  <h4 className="text-h2 font-bold text-black">{copy.heading}</h4>
+                  <p className="text-body text-black mt-1">{copy.subtext}</p>
+                </div>
               </div>
-            </div>
-          )}
+            );
+          })()}
 
-          {status === 'error' && errorKind !== 'camera_unavailable' && errorKind !== 'device_unsupported' && (
+          {status === 'error' && !isCameraErrorKind && (
             <div className="bg-white mt-5 border border-gray-300 rounded-2xl p-4">
               {(() => {
                 let heading = 'Something went wrong', subtext = 'Please scan again';
@@ -2040,9 +2128,13 @@ const TSScanPage = () => {
           )}
 
           {(status === 'done' || status === 'error') && (
-            <button onClick={reset}
+            // For the refresh-recoverable camera failures this does a REAL
+            // page reload, not reset() — reset() only restarts the scan loop
+            // and would leave the same broken camera session in place, so a
+            // button labelled "Refresh" that called it would be a lie.
+            <button onClick={needsPageRefresh ? () => window.location.reload() : reset}
               className="mt-4 px-12 mx-auto py-4 flex justify-center items-center gap-2 text-btn font-medium bg-black text-white rounded-full hover:bg-gray-900 transition-colors">
-              {errorKind === 'camera_unavailable' && status === 'error' ? 'Refresh' : 'Scan Again'}
+              {needsPageRefresh ? 'Refresh' : 'Scan Again'}
             </button>
           )}
 
