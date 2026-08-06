@@ -12,6 +12,7 @@ import ActiveQRLandingPage from "@/components/ActiveQRLandingPage";
 import InActiveQRLandingPage from "@/components/InActiveQRLandingPage";
 import {
   selectBestCamera as selectBestCameraShared,
+  zoomForFocusDistance,
   type CameraCapabilityResult,
 } from "@/lib/camera";
 import { drawGuideMessage as drawGuideMessageShared } from "@/lib/scanner-ui";
@@ -147,9 +148,10 @@ const QRScanner = () => {
   const [showMaintenance, setShowMaintenance] = useState<boolean>(false);
   const [cameraInitialising, setCameraInitialising] = useState<boolean>(true);
   const [cameraResolutionTooLow, setCameraResolutionTooLow] = useState<boolean>(false);
+  const [deviceNotSupported, setDeviceNotSupported] = useState<boolean>(false);
   const [showRetryButton, setShowRetryButton] = useState<boolean>(false);
 
-  const { isDebug, setExtractionImages, qrSizeRangeRef, addLog, qaSettings } = useDebug();
+  const { isDebug, setExtractionImages, setBinaryFrames, qrSizeRangeRef, addLog, qaSettings } = useDebug();
 
   const params = useParams();
 
@@ -293,22 +295,18 @@ const QRScanner = () => {
       openCVInit();
       zxingWasmInit();
 
+      // Start camera immediately — location permission only blocks at send time,
+      // not at camera open time. Running them in parallel hides the GPS timeout
+      // (up to 5s on cold start) from the user entirely.
+      setupCamera();
+      location.prefetch(addLog);
+      if (canvasRef.current) canvasContext.current = canvasRef.current.getContext("2d");
+      if (overlayCanvasRef.current) overlayContextRef.current = overlayCanvasRef.current.getContext("2d");
+
+      // Parallel permission check — if location is denied, tear down the camera
+      // that just started; the denied overlay will render from state.
       ensureLocationPermission().then((hasLocation) => {
-        if (!hasLocation) {
-          console.error("Cannot proceed without location permission");
-          return;
-        }
-
-        setupCamera();
-        location.prefetch(addLog);
-
-        if (canvasRef.current) {
-          canvasContext.current = canvasRef.current.getContext("2d");
-        }
-
-        if (overlayCanvasRef.current) {
-          overlayContextRef.current = overlayCanvasRef.current.getContext("2d");
-        }
+        if (!hasLocation) cleanup();
       });
     } else {
       cleanup();
@@ -442,7 +440,10 @@ const QRScanner = () => {
           })),
         );
       },
-      (message, reason) => handleError(message, reason),
+      (message, reason) => {
+        if (reason === "camera_focus_unsupported") setDeviceNotSupported(true);
+        handleError(message, reason);
+      },
     );
     if (result.deviceId) {
       if (result.maxResolution !== null) {
@@ -453,6 +454,9 @@ const QRScanner = () => {
   };
 
   const setupCamera = async () => {
+    const t0 = performance.now();
+    const ms = () => `+${Math.round(performance.now() - t0)}ms`;
+    addLog(`[INIT] setupCamera start`);
     setCameraInitialising(true);
     try {
       const initialConstraints = {
@@ -464,6 +468,7 @@ const QRScanner = () => {
       };
 
       const mediaStream = await navigator.mediaDevices.getUserMedia(initialConstraints);
+      addLog(`[INIT] getUserMedia ${ms()}`);
 
       const mediaDevices = await navigator.mediaDevices.enumerateDevices();
       const filteredDevices = mediaDevices.filter(
@@ -471,6 +476,7 @@ const QRScanner = () => {
           device.kind === "videoinput" &&
           device.label.toLowerCase().includes("back"),
       );
+      addLog(`[INIT] enumerate ${ms()} → ${filteredDevices.length} back cam(s)`);
 
       setBackCameraDevices(filteredDevices);
 
@@ -478,32 +484,70 @@ const QRScanner = () => {
       let zoomToApply = savedZoomLevel;
 
       if (filteredDevices.length > 0) {
-        mediaStream.getTracks().forEach((track) => track.stop());
+        if (filteredDevices.length === 1) {
+          // Single back camera — reuse the initial stream directly instead of
+          // closing it and opening a new one. Saves one full getUserMedia
+          // round-trip (~300-800 ms on low-end Android).
+          addLog(`[INIT] single-cam fast path ${ms()}`);
+          const initTrack = mediaStream.getVideoTracks()[0];
+          // eslint-disable-next-line @typescript-eslint/no-explicit-any
+          const initCaps = initTrack.getCapabilities() as any;
+          const minFocus = initCaps.focusDistance?.min ?? 0;
 
-        try {
-          const { deviceId: bestId, zoomOverride } = await selectBestCamera(filteredDevices);
-          if (!bestId) return;
-          deviceId = bestId;
-          if (zoomOverride !== null) {
-            zoomToApply = zoomOverride;
+          if (minFocus > 0.25) {
+            mediaStream.getTracks().forEach((t) => t.stop());
+            setDeviceNotSupported(true);
+            return;
           }
-        } catch (capabilityError) {
-          console.error("Error fetching camera capabilities:", capabilityError);
+
+          const initSettings = initTrack.getSettings();
+          const initW = initSettings.width;
+          const initH = initSettings.height;
+          if (
+            initW !== undefined &&
+            initH !== undefined &&
+            Math.min(initW, initH) < (qaSettings.forceResolutionTooLow ? 999999 : MIN_CAMERA_RESOLUTION)
+          ) {
+            mediaStream.getTracks().forEach((t) => t.stop());
+            setCameraResolutionTooLow(true);
+            return;
+          }
+
+          zoomToApply = zoomForFocusDistance(minFocus, initCaps.zoom?.max);
           deviceId = filteredDevices[0].deviceId;
-        }
+          if (videoRef.current) videoRef.current.srcObject = mediaStream;
+          addLog(`[INIT] stream assigned ${ms()} minFocus=${minFocus} zoom=${zoomToApply}x`);
+        } else {
+          // Multiple back cameras — probe each to select the best one, then
+          // open a new stream on the winner.
+          addLog(`[INIT] probing ${filteredDevices.length} cameras ${ms()}`);
+          mediaStream.getTracks().forEach((track) => track.stop());
 
-        const constraints = {
-          video: {
-            deviceId: { exact: deviceId as string },
-            width: { ideal: idealResolutionRef.current },
-            height: { ideal: idealResolutionRef.current },
-          },
-        };
+          try {
+            const { deviceId: bestId, zoomOverride } = await selectBestCamera(filteredDevices);
+            addLog(`[INIT] selectBestCamera ${ms()} → ${bestId?.slice(0, 8)}`);
+            if (!bestId) return;
+            deviceId = bestId;
+            if (zoomOverride !== null) {
+              zoomToApply = zoomOverride;
+            }
+          } catch (capabilityError) {
+            console.error("Error fetching camera capabilities:", capabilityError);
+            deviceId = filteredDevices[0].deviceId;
+          }
 
-        const newStream = await navigator.mediaDevices.getUserMedia(constraints);
+          const newStream = await navigator.mediaDevices.getUserMedia({
+            video: {
+              deviceId: { exact: deviceId as string },
+              width: { ideal: idealResolutionRef.current },
+              height: { ideal: idealResolutionRef.current },
+            },
+          });
+          addLog(`[INIT] final stream open ${ms()} zoom=${zoomToApply}x`);
 
-        if (videoRef.current) {
-          videoRef.current.srcObject = newStream;
+          if (videoRef.current) {
+            videoRef.current.srcObject = newStream;
+          }
         }
       } else {
         if (videoRef.current) {
@@ -517,6 +561,7 @@ const QRScanner = () => {
       // Defer capability reads until the video is playing — on iOS/Safari,
       // getCapabilities() returns empty until the track is active.
       video.onloadedmetadata = async () => {
+        addLog(`[INIT] onloadedmetadata — camera live ${ms()}`);
         video.play().catch(() => {});
 
         const activeStream = video.srcObject as MediaStream;
@@ -1398,12 +1443,15 @@ const QRScanner = () => {
       const allBinaryArrays: number[][] = [];
       const totalFrames = storedFramesRef.current.length;
       for (let i = 0; i < totalFrames; i++) {
-        await new Promise((r) => requestAnimationFrame(r));
         setPostScanStatus({
           stage: "Analysing QR Fingerprint...",
           progress: 50 + Math.round((i / totalFrames) * 25),
           isProcessing: true,
         });
+        // Yield to the browser so the state update above actually paints
+        // (spinner tick, progress bar) before the heavy synchronous WASM
+        // work below blocks the main thread again.
+        await new Promise((r) => requestAnimationFrame(r));
 
         const stored = storedFramesRef.current[i];
         const frameLog = (msg: string) => addLog(`[WARN] frame[${i}] ${msg}`);
@@ -1416,7 +1464,14 @@ const QRScanner = () => {
         stored.canvas.remove();
         if (!croppedQR) { continue; }
 
+        // ECC alignment (cv.findTransformECC) is the single most expensive step
+        // per frame — an iterative gradient-descent optimisation that can take
+        // 100-300ms+ on low-end Android. Yield immediately before and after it
+        // so the spinner gets a paint tick on either side instead of freezing.
+        await new Promise((r) => requestAnimationFrame(r));
         const alignedQR = eccAlignFullQR(referenceQRRef.current!, croppedQR, undefined, frameLog);
+        await new Promise((r) => requestAnimationFrame(r));
+
         const noise324 = extractNoise324(alignedQR);
         const noise324Bin = binarizeCanvas(noise324);
 
@@ -1446,6 +1501,7 @@ const QRScanner = () => {
       }
       storedFramesRef.current = [];
       addLog(`[PROC] frames collected=${totalFrames} passed=${allBinaryArrays.length} dropped=${totalFrames - allBinaryArrays.length}`);
+      if (isDebug) setBinaryFrames(allBinaryArrays);
 
       if (allBinaryArrays.length === 0) {
         addLog("[ERROR] no_binary_arrays: all frames failed processing");
@@ -1735,13 +1791,14 @@ const QRScanner = () => {
               videoRef={videoRef}
               overlayCanvasRef={overlayCanvasRef}
               guideSizePx={guideSizePx}
-              showGuide={!cameraInitialising && !showScanAgain && !cameraPermissionDenied && !locationPermissionDenied && !cameraResolutionTooLow}
+              showGuide={!cameraInitialising && !showScanAgain && !cameraPermissionDenied && !locationPermissionDenied && !cameraResolutionTooLow && !deviceNotSupported}
               cameraPermissionDenied={cameraPermissionDenied}
               locationPermissionDenied={locationPermissionDenied}
               cameraResolutionTooLow={cameraResolutionTooLow}
+              deviceNotSupported={deviceNotSupported}
             >
               {/* Camera initialising */}
-              {cameraInitialising && !cameraPermissionDenied && !locationPermissionDenied && !cameraResolutionTooLow && (
+              {cameraInitialising && !cameraPermissionDenied && !locationPermissionDenied && !cameraResolutionTooLow && !deviceNotSupported && (
                 <div className="absolute inset-0 z-10 flex items-center justify-center bg-[#f2f2f2]">
                   <p className="text-gray-400 text-body">Initialising camera...</p>
                 </div>
@@ -1845,7 +1902,7 @@ const QRScanner = () => {
             </CameraView>
 
             {/* Retry button — shown below the frame for permission/interruption errors */}
-            {(cameraPermissionDenied || locationPermissionDenied || showRetryButton) && !cameraResolutionTooLow && (
+            {(cameraPermissionDenied || locationPermissionDenied || showRetryButton) && !cameraResolutionTooLow && !deviceNotSupported && (
               <div className="mt-4 text-center">
                 <button
                   onClick={handleRetry}

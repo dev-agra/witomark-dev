@@ -10,6 +10,7 @@ interface Props {
   cameraPermissionDenied?: boolean;
   locationPermissionDenied?: boolean;
   cameraResolutionTooLow?: boolean;
+  deviceNotSupported?: boolean;
   /** Extra content rendered inside the camera box (e.g. processing/result overlays) */
   children?: React.ReactNode;
 }
@@ -22,6 +23,7 @@ export default function CameraView({
   cameraPermissionDenied,
   locationPermissionDenied,
   cameraResolutionTooLow,
+  deviceNotSupported,
   children,
 }: Props) {
   return (
@@ -60,8 +62,16 @@ export default function CameraView({
         </div>
       )}
 
+      {/* Device not supported (camera focus distance > 0.25) */}
+      {deviceNotSupported && (
+        <div className="absolute inset-0 z-50 flex flex-col items-center justify-center gap-2 p-6 text-center">
+          <p className="font-bold text-h2 text-black">Device not supported</p>
+          <p className="text-body text-black">This device&apos;s camera is not compatible with scanning. Please try a different device.</p>
+        </div>
+      )}
+
       {/* Camera resolution too low */}
-      {cameraResolutionTooLow && (
+      {!deviceNotSupported && cameraResolutionTooLow && (
         <div className="absolute inset-0 z-50 flex flex-col items-center justify-center gap-2 p-6 text-center">
           <p className="font-bold text-h2 text-black">Camera resolution too low</p>
           <p className="text-body text-black">Please try a different device</p>
@@ -69,7 +79,7 @@ export default function CameraView({
       )}
 
       {/* Permission denied: camera and/or location */}
-      {!cameraResolutionTooLow && (cameraPermissionDenied || locationPermissionDenied) && (
+      {!deviceNotSupported && !cameraResolutionTooLow && (cameraPermissionDenied || locationPermissionDenied) && (
         <div className="absolute inset-0 z-50 flex flex-col items-center justify-center gap-6 px-5 py-6">
           {cameraPermissionDenied && (
             <div className="flex items-start gap-4">

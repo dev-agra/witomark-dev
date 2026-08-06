@@ -21,16 +21,32 @@ export type CameraErrorReason =
 
 const MIN_RES = 3000;
 
+// Returns the correct zoom level for a camera given its minimum focus distance.
+// Mirrors the tier table in selectBestCamera — export so pages can apply the
+// same tiers when they read capabilities from an already-open stream.
+export function zoomForFocusDistance(
+  minFocus: number,
+  cameraMaxZoom: number | undefined,
+): number {
+  if (minFocus >= 0.18) return Math.min(4, cameraMaxZoom ?? 4);
+  if (minFocus >= 0.14) return Math.min(3, cameraMaxZoom ?? 3);
+  if (minFocus >= 0.10) return Math.min(2.5, cameraMaxZoom ?? 2.5);
+  return 2; // <0.10 — close-focus, default 2x
+}
+
 export const fetchCameraCapabilities = async (
   deviceId: string,
   label: string,
 ): Promise<CameraCapabilityResult> => {
   try {
+    // Use a low resolution for the probe — capabilities are reported identically
+    // regardless of stream resolution, and a 640×480 stream negotiates much
+    // faster than 4096×4096 on low-end Android (saves ~200-500ms per camera).
     const stream = await navigator.mediaDevices.getUserMedia({
       video: {
         deviceId: { exact: deviceId },
-        width: { ideal: 4096 },
-        height: { ideal: 4096 },
+        width: { ideal: 640 },
+        height: { ideal: 480 },
       },
     });
     const track = stream.getVideoTracks()[0];
@@ -48,9 +64,9 @@ export const fetchCameraCapabilities = async (
 // Select the best back camera using a deterministic 5-step filter:
 // 1. All back cameras
 // 2. Eliminate those below 3000px min resolution
-// 3. Eliminate those with focusDistance.min > 0.20 (telephoto)
+// 3. Eliminate those with focusDistance.min > 0.25 (telephoto)
 // 4. Pick highest focus range; if max unavailable use label heuristic
-// 5. If selected camera's minFocus > 0.15, bump zoom to 3.2x
+// 5. Tiered zoom by minFocus: <0.10 → 2x (default), 0.10–<0.14 → 2.5x, 0.14–<0.18 → 3x, ≥0.18 → 4x
 export const selectBestCamera = async (
   devices: MediaDeviceInfo[],
   onResults: (results: CameraCapabilityResult[]) => void,
@@ -62,7 +78,6 @@ export const selectBestCamera = async (
   for (const device of devices) {
     const result = await fetchCameraCapabilities(device.deviceId, device.label);
     results.push(result);
-    await new Promise((resolve) => setTimeout(resolve, 100));
   }
 
   onResults(results);
@@ -87,7 +102,7 @@ export const selectBestCamera = async (
   const focusResults = highResResults.filter((r) => {
     const focusMin = (r.capabilities as unknown as { focusDistance?: { min?: number } }).focusDistance?.min;
     if (focusMin === undefined) return false;
-    return focusMin <= 0.2;
+    return focusMin <= 0.25;
   });
 
   if (focusResults.length === 0) {
@@ -138,14 +153,9 @@ export const selectBestCamera = async (
     zoom?: { max?: number };
   };
   const minFocus = selectedCaps.focusDistance?.min ?? 0;
-  let zoomOverride: number | null = null;
-  if (minFocus > 0.15) {
-    const maxZoom = selectedCaps.zoom?.max ?? 3.2;
-    zoomOverride = Math.min(3.2, maxZoom);
-    console.log(
-      `[Camera] minFocus=${minFocus} > 0.15, bumping zoom to ${zoomOverride}x`,
-    );
-  }
+  const targetZoom = zoomForFocusDistance(minFocus, selectedCaps.zoom?.max);
+  const zoomOverride: number | null = targetZoom !== 2 ? targetZoom : null;
+  console.log(`[Camera] minFocus=${minFocus} → zoom=${targetZoom}x`);
 
   const maxW = (selected.capabilities as unknown as { width?: { max?: number } }).width?.max;
   const maxH = (selected.capabilities as unknown as { height?: { max?: number } }).height?.max;
@@ -156,3 +166,137 @@ export const selectBestCamera = async (
 };
 
 export const MIN_CAMERA_RESOLUTION = MIN_RES;
+
+// ─── TS-specific camera selection ────────────────────────────────────────────
+// Per the colleague-supplied spec ("Camera setting setup for TS Fingerprints").
+// Deliberately SEPARATE from selectBestCamera/zoomForFocusDistance above (not a
+// modification of them) — those stay exactly as they are for QR/CM, which have
+// their own different tier table and must not be affected by this.
+//
+// Three minFocusDistance bands, tried in order; the FIRST band with any
+// matching back camera wins (bands do not merge/fall back to each other's
+// settings). No camera in ANY of the three bands → the caller should show a
+// hard "Device not supported" error, not silently degrade.
+export interface TSCameraTier { cameraIdealPx: number; zoom: number }
+export interface TSCameraSelection { deviceId: string; tier: TSCameraTier | null }
+
+const TS_FOCUS_BANDS: Array<{ min: number; max: number; tier: TSCameraTier }> = [
+  { min: 0.01, max: 0.11, tier: { cameraIdealPx: 1080, zoom: 5 } },
+  { min: 0.11, max: 0.16, tier: { cameraIdealPx: 3000, zoom: 4 } },
+  { min: 0.16, max: 0.21, tier: { cameraIdealPx: 3000, zoom: 5.6 } },
+];
+
+function isIOSDevice(): boolean {
+  if (typeof navigator === "undefined") return false;
+  return /iPhone|iPad|iPod/i.test(navigator.userAgent);
+}
+
+// Picks the best candidate from an already-band-filtered list — same tie-break
+// selectBestCamera uses: widest focusDistance range if any candidate reports a
+// max, else exact "Back Camera" label excluding Ultra Wide/Wide/Dual
+// Wide/Telephoto, else the first candidate in original order.
+function pickBestInBand(results: CameraCapabilityResult[]): CameraCapabilityResult {
+  const hasMaxFocus = results.some((r) => {
+    const caps = r.capabilities as unknown as { focusDistance?: { max?: number } };
+    return caps.focusDistance?.max !== undefined;
+  });
+
+  if (hasMaxFocus) {
+    return results.reduce((best, r) => {
+      const rCaps = r.capabilities as unknown as { focusDistance?: { min?: number; max?: number } };
+      const bCaps = best.capabilities as unknown as { focusDistance?: { min?: number; max?: number } };
+      const rMax = rCaps.focusDistance?.max;
+      const rMin = rCaps.focusDistance?.min ?? 0;
+      const rRange = rMax !== undefined ? rMax - rMin : -1;
+      const bMax = bCaps.focusDistance?.max;
+      const bMin = bCaps.focusDistance?.min ?? 0;
+      const bRange = bMax !== undefined ? bMax - bMin : -1;
+      return rRange > bRange ? r : best;
+    });
+  }
+
+  const excluded = ["ultra wide", "wide", "dual wide", "telephoto"];
+  const isClean = (label: string) => !excluded.some((e) => label.toLowerCase().includes(e));
+  const backCamera = results.find((r) => r.label.toLowerCase() === "back camera");
+  const cleanCamera = results.find((r) => isClean(r.label));
+  return backCamera ?? cleanCamera ?? results[0];
+}
+
+export const selectCameraForTS = async (
+  devices: MediaDeviceInfo[],
+  onError: (message: string) => void,
+  // Optional — reports the RAW capabilities read for every candidate before
+  // band filtering. Added specifically to diagnose field reports of a device
+  // landing in the wrong tier (e.g. an iPhone with a spec-sheet
+  // minFocusDistance of 0.20 instead selecting the 0.01-0.11 tier) — without
+  // this, there's no way to see what a given browser/OS actually reports for
+  // focusDistance/zoom short of remote-debugging the device directly.
+  // `focusDistance` itself is a NON-STANDARD MediaTrackCapabilities field
+  // (Chrome/Android-originated); Safari/iOS's support for it is unconfirmed
+  // and may differ in units, range, or presence entirely — this is how we
+  // find out, from real devices, instead of guessing.
+  onCandidate?: (message: string) => void,
+): Promise<TSCameraSelection> => {
+  if (devices.length === 0) {
+    onError("Device not supported");
+    return { deviceId: "", tier: null };
+  }
+
+  // iOS exposes the same physical lenses twice over: real single-lens
+  // devices ("Back Camera", "Back Ultra Wide Camera", "Back Telephoto
+  // Camera") AND virtual multi-lens "combo" devices ("Back Triple Camera",
+  // "Back Dual Wide Camera", "Back Dual Camera") that can seamlessly switch
+  // lenses. A combo device reports the CLOSEST-focusing constituent lens's
+  // minFocusDistance — e.g. "Back Triple Camera" inherits the ultra-wide
+  // lens's 0.02 — even though that lens is never actually used at TS's zoom
+  // levels. That pre-empted the true main lens ("Back Camera", 0.2) from
+  // ever being reached, landing devices in the wrong tier. Confirmed with a
+  // colleague (who owns this spec, and tested it live): "Back Camera" is the
+  // intentionally correct choice even when its minFocusDistance is higher,
+  // because the other lenses introduce noise/distortion artifacts at this
+  // zoom. iOS's device naming is consistent, so go straight for "Back
+  // Camera" and skip probing the combo devices entirely, rather than
+  // enumerating all of them and filtering after the fact.
+  let candidateDevices = devices;
+  if (isIOSDevice()) {
+    const backCameraOnly = devices.filter((d) => d.label.trim().toLowerCase() === "back camera");
+    if (backCameraOnly.length > 0) candidateDevices = backCameraOnly;
+  }
+
+  const results: CameraCapabilityResult[] = [];
+  for (const device of candidateDevices) {
+    results.push(await fetchCameraCapabilities(device.deviceId, device.label));
+  }
+
+  if (onCandidate) {
+    for (const r of results) {
+      const caps = r.capabilities as unknown as { focusDistance?: { min?: number; max?: number }; zoom?: { min?: number; max?: number } } | null;
+      onCandidate(
+        `[Camera/TS] candidate "${r.label || '(no label)'}" (${r.deviceId.slice(0, 8)}…): ` +
+        (caps
+          ? `focusDistance min=${caps.focusDistance?.min ?? 'undefined'} max=${caps.focusDistance?.max ?? 'undefined'} · zoom max=${caps.zoom?.max ?? 'undefined'}`
+          : `capabilities unavailable (${r.error ?? 'unknown error'})`),
+      );
+    }
+  }
+
+  const validResults = results.filter((r) => r.capabilities !== null);
+
+  for (const band of TS_FOCUS_BANDS) {
+    const inBand = validResults.filter((r) => {
+      const focusMin = (r.capabilities as unknown as { focusDistance?: { min?: number } }).focusDistance?.min;
+      if (focusMin === undefined) return false;
+      return focusMin >= band.min && focusMin < band.max;
+    });
+    if (inBand.length === 0) continue;
+
+    const selected = pickBestInBand(inBand);
+    console.log(
+      `[Camera/TS] Selected: "${selected.label}" (deviceId: ${selected.deviceId}) → tier ${band.tier.cameraIdealPx}px/${band.tier.zoom}x`,
+    );
+    return { deviceId: selected.deviceId, tier: band.tier };
+  }
+
+  onError("Device not supported");
+  return { deviceId: "", tier: null };
+};

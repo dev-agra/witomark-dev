@@ -19,7 +19,11 @@ export type FrameEncoding = "json" | "base64" | "hex";
 export const FRAME_ENCODING: FrameEncoding = "base64";
 
 // Pack a 0/1 array into bytes, MSB-first (bit 0 → high bit of byte 0).
-function packBits(frame: number[]): Uint8Array {
+// Exported — src/lib/ts-frame-api.ts reuses this exact packing (its own
+// frame_encoding/bits_per_frame field conventions differ slightly from
+// encodeFrames() below, e.g. it never sends frame_encoding:"json", so it can't
+// reuse encodeFrames() itself, but the underlying bit-packing must stay identical).
+export function packBits(frame: number[]): Uint8Array {
   const bytes = new Uint8Array(Math.ceil(frame.length / 8));
   for (let i = 0; i < frame.length; i++) {
     if (frame[i]) bytes[i >> 3] |= 1 << (7 - (i & 7));
@@ -27,7 +31,7 @@ function packBits(frame: number[]): Uint8Array {
   return bytes;
 }
 
-function bytesToBase64(bytes: Uint8Array): string {
+export function bytesToBase64(bytes: Uint8Array): string {
   let bin = "";
   for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
   return btoa(bin);
