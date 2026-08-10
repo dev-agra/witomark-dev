@@ -491,13 +491,15 @@ const QRScanner = () => {
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const caps = track.getCapabilities() as any;
     if (!caps?.zoom || caps.zoom.max <= caps.zoom.min) {
-      applyDesiredConstraints(track).catch(() => {});
+      addLog(`[RESUME] no usable zoom range (caps.zoom=${JSON.stringify(caps?.zoom)}) — applying focusMode/torch only`);
+      applyDesiredConstraints(track).catch((e) => addLog(`[RESUME] applyDesiredConstraints (no-zoom path) failed: ${e instanceof Error ? e.message : String(e)}`));
       return;
     }
     const target = Math.min(zoomLatestRef.current, caps.zoom.max ?? zoomLatestRef.current);
     const capMin = caps.zoom.min ?? 1;
     const step = typeof caps.zoom.step === 'number' && caps.zoom.step > 0 ? caps.zoom.step : 0.1;
     const nudge = target - step >= capMin ? target - step : Math.min(target + step, caps.zoom.max ?? target);
+    addLog(`[RESUME] reasserting zoom: target=${target}x nudge=${nudge}x (zoomLatestRef=${zoomLatestRef.current}, caps.zoom=${JSON.stringify(caps.zoom)})`);
 
     let attempt = 0;
     const MAX_ATTEMPTS = 3;
@@ -507,7 +509,12 @@ const QRScanner = () => {
       try {
         if (nudge !== target) await applyDesiredConstraints(track, nudge);
         await applyDesiredConstraints(track, target);
-      } catch { /* SecurityError if the page wasn't "fully visible" yet by the browser's own check — the retry covers it */ }
+        const settled = (track.getSettings() as unknown as { zoom?: number }).zoom;
+        addLog(`[RESUME] attempt ${attempt}: applied ${nudge}x → ${target}x, track.getSettings().zoom now reports ${settled}`);
+      } catch (e) {
+        // SecurityError if the page wasn't "fully visible" yet by the browser's own check — the retry covers it
+        addLog(`[RESUME] attempt ${attempt} threw: ${e instanceof Error ? `${e.name}: ${e.message}` : String(e)}`);
+      }
       if (attempt < MAX_ATTEMPTS) setTimeout(tryApply, RETRY_MS);
     };
     tryApply();
@@ -526,21 +533,48 @@ const QRScanner = () => {
   const MUTE_GRACE_MS = 2500;
   const attachInterruptionHandlers = (track: MediaStreamTrack, onHardFail: () => void) => {
     track.onmute = () => {
+      addLog(`[TRACK] onmute fired (muted=${track.muted}) — grace timer ${muteGraceTimerRef.current ? 'already running' : `starting (${MUTE_GRACE_MS}ms)`}`);
       if (muteGraceTimerRef.current) return; // already waiting on a prior mute
       muteGraceTimerRef.current = setTimeout(() => {
+        addLog(`[TRACK] grace period expired without unmute — treating as real interruption`);
         muteGraceTimerRef.current = null;
         onHardFail();
       }, MUTE_GRACE_MS);
     };
     track.onunmute = () => {
+      addLog(`[TRACK] onunmute fired (muted=${track.muted}) — reasserting constraints`);
       if (muteGraceTimerRef.current) { clearTimeout(muteGraceTimerRef.current); muteGraceTimerRef.current = null; }
       reassertConstraintsAfterResume(track);
     };
     track.onended = () => {
+      addLog(`[TRACK] onended fired (readyState=${track.readyState})`);
       if (muteGraceTimerRef.current) { clearTimeout(muteGraceTimerRef.current); muteGraceTimerRef.current = null; }
       onHardFail();
     };
   };
+
+  // Second, independent "we're back" signal, mirroring TS Fingerprint's
+  // fix — track.onunmute above is the spec-intended signal, but per the W3C
+  // mediacapture-image PTZ explainer's own caveat, mute/unmute firing is
+  // empirically unreliable across browsers. document.visibilitychange is
+  // universally supported and catches a resume even when onunmute never
+  // fires at all — without this, an unfired onunmute would leave the
+  // mute-grace-timer running until it expires and shows the hard "Camera
+  // unavailable" error for what was actually just a brief interruption.
+  useEffect(() => {
+    const handleVisibilityChange = () => {
+      if (document.visibilityState !== 'visible') return;
+      const stream = videoRef.current?.srcObject as MediaStream | null;
+      const track = stream?.getVideoTracks()[0];
+      if (!track) return;
+      addLog(`[VISIBILITY] page visible again (track.muted=${track.muted}, readyState=${track.readyState}) — clearing any pending grace timer and reasserting`);
+      if (muteGraceTimerRef.current) { clearTimeout(muteGraceTimerRef.current); muteGraceTimerRef.current = null; }
+      reassertConstraintsAfterResume(track);
+    };
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    return () => document.removeEventListener('visibilitychange', handleVisibilityChange);
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- reads refs/addLog only, mount-once by design
+  }, []);
 
   const setupCamera = async () => {
     try {
@@ -646,6 +680,7 @@ const QRScanner = () => {
         if ("zoom" in capabilities) {
           zoomLatestRef.current = Math.min(zoomToApply, maxZoom);
           setZoomLevel(Math.min(zoomToApply, maxZoom));
+          addLog(`[INIT] zoomLatestRef set to ${zoomLatestRef.current}x (zoomToApply=${zoomToApply}, maxZoom=${maxZoom})`);
         }
         // eslint-disable-next-line @typescript-eslint/no-explicit-any -- focusMode is a vendor extension
         if ((capabilities as any).focusMode) {
@@ -664,8 +699,11 @@ const QRScanner = () => {
           await applyDesiredConstraints(track);
           // eslint-disable-next-line @typescript-eslint/no-explicit-any -- torch is a vendor extension
           if ((capabilities as any).torch) setIsFlashOn(false);
+          const settledZoom = (track.getSettings() as unknown as { zoom?: number }).zoom;
+          addLog(`[INIT] constraints applied — track.getSettings().zoom now reports ${settledZoom}, focusMode desired=${desiredFocusModeRef.current}`);
         } catch (err) {
           console.error("Failed to apply camera constraints:", err);
+          addLog(`[INIT] applyDesiredConstraints threw: ${err instanceof Error ? err.message : String(err)}`);
         }
 
         const settings = track.getSettings();
