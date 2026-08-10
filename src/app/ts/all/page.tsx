@@ -450,6 +450,13 @@ const TSScanPage = () => {
   // during permission-prompt/enumeration/tier-selection, which can take a
   // couple seconds. Mirrors the same pattern in src/app/[slug]/page.tsx.
   const [cameraInitialising, setCameraInitialising] = useState(true);
+  // Permission denials get an in-frame treatment rather than the error card,
+  // mirroring QR (see components/CameraView.tsx): the user hasn't hit a dead
+  // end, they just need to grant access and retry, so the camera box stays on
+  // screen with the instruction inside it. Deliberately NOT folded into
+  // errorKind — that union is for terminal states that end the scan.
+  const [cameraPermissionDenied, setCameraPermissionDenied] = useState(false);
+  const [locationPermissionDenied, setLocationPermissionDenied] = useState(false);
   const locationRef = useRef<Coordinates | null>(null);
 
   // Shared logging/debug plumbing (same context QR/DM/CM use) — logging is
@@ -590,7 +597,11 @@ const TSScanPage = () => {
   // already live (sequential: camera time + location time, no head start).
   useEffect(() => {
     (async () => {
-      const hasAccess = await checkLocationPermission();
+      // Sets the denied flags too, but nothing renders them until the camera
+      // box exists (capturing/processing) — and ensureLocationPermission
+      // clears them again if access is granted before then, so an early
+      // check can't leave a stale warning on screen.
+      const hasAccess = await ensureLocationPermission();
       if (hasAccess) initLocation();
     })();
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -664,8 +675,10 @@ const TSScanPage = () => {
     }
     // Location fires in PARALLEL with camera start (matching QR), not 300ms
     // after — the mount-time prefetch above already covers the common case,
-    // this re-fires so a scan started well after mount still gets a fresh fix.
-    initLocation();
+    // this re-fires so a scan started well after mount still gets a fresh fix,
+    // and re-checks permission in case it changed since mount (granted in
+    // settings, or revoked) now that there's a camera box to show it in.
+    (async () => { if (await ensureLocationPermission()) initLocation(); })();
   }, [status]);
 
   // THE fix for zoom not surviving a screen lock — everything else here is
@@ -811,6 +824,26 @@ const TSScanPage = () => {
     const loc = await getUserLocation();
     if (loc) { locationRef.current = loc; log(`location acquired: ${loc.latitude.toFixed(4)}, ${loc.longitude.toFixed(4)}`); }
     else log('location NOT acquired (denied or unavailable)');
+  };
+
+  // Mirrors QR's ensureLocationPermission ([slug]/page.tsx). On a location
+  // denial it ALSO probes the camera permission, so both instructions can be
+  // shown at once instead of the user granting one, retrying, and only then
+  // discovering the other was missing too.
+  //
+  // Worth checking up front rather than at submit time: TS cannot
+  // authenticate without a location, so a scan that only discovers this after
+  // capturing 20 frames throws away the whole capture.
+  const ensureLocationPermission = async (): Promise<boolean> => {
+    const hasAccess = await checkLocationPermission();
+    if (hasAccess) { setLocationPermissionDenied(false); return true; }
+    log('location permission denied');
+    setLocationPermissionDenied(true);
+    try {
+      const camPerm = await navigator.permissions.query({ name: 'camera' as PermissionName });
+      if (camPerm.state === 'denied') { log('camera permission also denied'); setCameraPermissionDenied(true); }
+    } catch { /* permissions API unavailable (Safari) — startCamera's catch covers it */ }
+    return false;
   };
 
   // ─── Camera ──────────────────────────────────────────────────────────────
@@ -1023,15 +1056,22 @@ const TSScanPage = () => {
       // must be null so the rescan effect reopens the camera instead of
       // reusing whatever it pointed at before.
       activeTrackRef.current = null;
-      // NotReadableError: OS/browser granted permission but couldn't start
-      // the hardware — almost always another app holding the camera.
-      // NotAllowedError: permission denied (first-time prompt dismissed, or
-      // blocked in site settings). Both get the same branded card since the
-      // fix on the user's end ("free up the camera / check permissions") is
-      // effectively the same instruction either way — everything else stays
-      // in the generic bucket.
       const name = e instanceof Error ? e.name : '';
-      if (name === 'NotReadableError' || name === 'NotAllowedError' || name === 'TrackStartError') {
+      // NotAllowedError = permission denied (prompt dismissed, or blocked in
+      // site settings). This is NOT a terminal error and must not go to the
+      // error card — it previously showed "your camera may be open in another
+      // tab", which is simply the wrong instruction for a denied permission.
+      // It stays in 'capturing' so the camera box remains on screen with the
+      // grant-access message inside it, exactly as QR does.
+      if (name === 'NotAllowedError' || name === 'PermissionDeniedError') {
+        log('camera permission denied');
+        setCameraPermissionDenied(true);
+        setCameraInitialising(false);
+        return;
+      }
+      // NotReadableError / TrackStartError: permission was granted but the
+      // hardware wouldn't start — almost always another app or tab holding it.
+      if (name === 'NotReadableError' || name === 'TrackStartError') {
         setErrorKind('camera_unavailable');
         setErrorMsg('Your camera may be open in another tab or app. Please close it and refresh.');
       } else {
@@ -1808,6 +1848,11 @@ const TSScanPage = () => {
     setLastRequestJson(null);
     setErrorKind('generic');
     setProductExpanded(false);
+    // Cleared so a rescan re-checks rather than showing a stale warning: the
+    // capturing effect re-runs ensureLocationPermission and startCamera can
+    // re-set these if access is still missing.
+    setCameraPermissionDenied(false);
+    setLocationPermissionDenied(false);
     if (slowNetworkTimerRef.current) { clearTimeout(slowNetworkTimerRef.current); slowNetworkTimerRef.current = null; }
     setSlowNetwork(false);
     setStatus('capturing');
@@ -1819,6 +1864,10 @@ const TSScanPage = () => {
 
   const guideDimen  = videoDimensions ? Math.min(videoDimensions.width, videoDimensions.height) : 3000;
   const guideSizePx = (idealPxOverride / guideDimen) * 384;
+
+  // Recoverable permission denial — takes over the camera box while the scan
+  // is still live, instead of ending it with an error card.
+  const permissionDenied = cameraPermissionDenied || locationPermissionDenied;
 
   // Failures where the camera never became usable — shown in-frame (see the
   // render below) rather than as a post-scan result card.
@@ -1949,12 +1998,38 @@ const TSScanPage = () => {
               <video ref={videoRef} className="w-96 h-96 object-cover" autoPlay playsInline muted />
               <canvas ref={overlayRef} className="absolute top-0 left-0 w-full h-full pointer-events-none z-20" />
               <canvas ref={canvasRef} className="hidden" />
-              {status === 'capturing' && cameraInitialising && (
+              {/* Permission prompt — outranks both the initialising message
+                  and the guide reticle, since neither means anything until
+                  access is granted. Copy and icons match QR's CameraView
+                  verbatim so the two products read identically. */}
+              {status === 'capturing' && permissionDenied && (
+                <div className="absolute inset-0 z-40 flex flex-col items-center justify-center gap-6 px-5 py-6 bg-[#f2f2f2]">
+                  {cameraPermissionDenied && (
+                    <div className="flex items-start gap-4">
+                      {/* eslint-disable-next-line @next/next/no-img-element */}
+                      <img src="/Camera_Black.png" alt="Camera" width={40} height={40} className="shrink-0 w-10 h-10 object-contain" />
+                      <p className="text-body text-black leading-snug">
+                        Camera access required. Please allow camera access in your browser or device settings, then tap &apos;Retry&apos;
+                      </p>
+                    </div>
+                  )}
+                  {locationPermissionDenied && (
+                    <div className="flex items-start gap-4">
+                      {/* eslint-disable-next-line @next/next/no-img-element */}
+                      <img src="/location.png" alt="Location" width={40} height={40} className="shrink-0 w-10 h-10 object-contain" />
+                      <p className="text-body text-black leading-snug">
+                        Location access required. Please allow location access in your browser or device settings, then tap &apos;Retry&apos;
+                      </p>
+                    </div>
+                  )}
+                </div>
+              )}
+              {status === 'capturing' && cameraInitialising && !permissionDenied && (
                 <div className="absolute inset-0 z-10 flex items-center justify-center bg-[#f2f2f2]">
                   <p className="text-gray-400 text-body">Initialising camera...</p>
                 </div>
               )}
-              {status === 'capturing' && !cameraInitialising && (
+              {status === 'capturing' && !cameraInitialising && !permissionDenied && (
                 <div className="absolute top-1/2 left-1/2 pointer-events-none z-10"
                   style={{ width:`${guideSizePx}px`, height:`${guideSizePx}px`, transform:'translate(-50%,-50%)' }}>
                   {/* Green corner-bracket reticle */}
@@ -1977,6 +2052,21 @@ const TSScanPage = () => {
                   )}
                 </div>
               )}
+            </div>
+          )}
+
+          {/* Retry — a full reload, matching QR's handleRetry. A soft retry
+              wouldn't help: once a permission is denied the browser won't
+              re-prompt for it in the same page context, so the user has to
+              change it in settings and have the page ask again from scratch. */}
+          {status === 'capturing' && permissionDenied && (
+            <div className="mt-4 text-center">
+              <button
+                onClick={() => window.location.reload()}
+                className="px-8 py-3 bg-black text-white rounded-full text-btn font-medium"
+              >
+                Retry
+              </button>
             </div>
           )}
 

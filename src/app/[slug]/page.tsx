@@ -75,6 +75,16 @@ const QRScanner = () => {
 
   const [zoomLevel, setZoomLevel] = useState(() => SETTINGS.INITIAL_ZOOM_LEVEL);
   const savedZoomLevel = zoomLevel;
+  // Single source of truth for "what zoom/focusMode SHOULD be applied right
+  // now" — read by applyDesiredConstraints and by the mute/resume reassert
+  // logic below. Kept in a ref (not just zoomLevel state) so a timer callback
+  // registered well before a resume always reads the CURRENT desired value,
+  // not whatever was captured in its closure when it was scheduled.
+  const zoomLatestRef = useRef(SETTINGS.INITIAL_ZOOM_LEVEL);
+  const desiredFocusModeRef = useRef<string | null>(null);
+  // Debounces track.onmute — see applyDesiredConstraints's comment for why
+  // mute alone must not be treated as a hard failure.
+  const muteGraceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const zxingWasmLib = useRef<typeof window.ZXingWASM | null>(null);
   const openCVLoadedRef = useRef(false);
@@ -453,6 +463,107 @@ const QRScanner = () => {
     return { deviceId: result.deviceId, zoomOverride: result.zoomOverride };
   };
 
+  // THE fix for zoom not surviving a screen lock (same root cause found and
+  // fixed on TS Fingerprint — see src/app/ts/all/page.tsx for the full
+  // writeup this is ported from).
+  //
+  // applyConstraints() REPLACES the track's whole constraint set, it doesn't
+  // merge into it. Applying zoom, then focusMode, then torch as THREE
+  // separate calls (as this file did before) leaves the track's stored set
+  // as {torch: false} alone — zoom and focusMode are gone from it. The
+  // hardware stays correctly configured for the moment (nothing actively
+  // drags it back), which is why this looked fine right up until the camera
+  // session restarted.
+  //
+  // And it does restart: browsers are spec-permitted to reset zoom/focus to
+  // default whenever the capture session restarts internally, which is
+  // exactly what happens when the OS reclaims the camera on screen lock and
+  // the browser quietly recreates the session on unlock. On that restart the
+  // browser re-applies the track's STORED constraint set — which no longer
+  // mentions zoom or focusMode — so both land back on their defaults.
+  //
+  // So: every applyConstraints call sends the FULL desired set (zoom,
+  // focusMode, and torch together), keeping zoom permanently in the stored
+  // set. Then the browser's own restore puts it back for us, with no timing
+  // games needed.
+  const applyDesiredConstraints = (track: MediaStreamTrack, zoomOverride?: number) => {
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any -- vendor extensions (zoom/focusMode/torch) aren't in the standard MediaTrackCapabilities type
+    const caps = track.getCapabilities() as any;
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const set: any = {};
+    if (caps?.zoom) {
+      const target = zoomOverride ?? zoomLatestRef.current;
+      set.zoom = Math.min(target, caps.zoom.max ?? target);
+    }
+    if (desiredFocusModeRef.current) set.focusMode = desiredFocusModeRef.current;
+    if (caps?.torch) set.torch = false;
+    if (Object.keys(set).length === 0) return Promise.resolve();
+    return track.applyConstraints({ advanced: [set] });
+  };
+
+  // Belt-and-braces on top of the constraint-set fix above, for devices whose
+  // restore doesn't reinstate zoom/focus even with them in the stored set.
+  // Two-step apply: a plain re-apply of the SAME value the browser already
+  // believes is set can be silently treated as a no-op, so this nudges to a
+  // different value first to force the pipeline to actually re-program the
+  // hardware, then applies the real target. Retries a couple of times since
+  // the camera pipeline's internal restart can land AFTER the first attempt
+  // and clobber it.
+  const reassertConstraintsAfterResume = (track: MediaStreamTrack) => {
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const caps = track.getCapabilities() as any;
+    if (!caps?.zoom || caps.zoom.max <= caps.zoom.min) {
+      applyDesiredConstraints(track).catch(() => {});
+      return;
+    }
+    const target = Math.min(zoomLatestRef.current, caps.zoom.max ?? zoomLatestRef.current);
+    const capMin = caps.zoom.min ?? 1;
+    const step = typeof caps.zoom.step === 'number' && caps.zoom.step > 0 ? caps.zoom.step : 0.1;
+    const nudge = target - step >= capMin ? target - step : Math.min(target + step, caps.zoom.max ?? target);
+
+    let attempt = 0;
+    const MAX_ATTEMPTS = 3;
+    const RETRY_MS = 500;
+    const tryApply = async () => {
+      attempt++;
+      try {
+        if (nudge !== target) await applyDesiredConstraints(track, nudge);
+        await applyDesiredConstraints(track, target);
+      } catch { /* SecurityError if the page wasn't "fully visible" yet by the browser's own check — the retry covers it */ }
+      if (attempt < MAX_ATTEMPTS) setTimeout(tryApply, RETRY_MS);
+    };
+    tryApply();
+  };
+
+  // Debounces track.onmute. `mute` fires on ANY capture suspend — including a
+  // one-second app-switcher glance or a notification peek, not just a real
+  // screen lock — and this is a short scan flow (point phone at a marker for
+  // a few seconds), not a long-running session with state worth protecting.
+  // So: brief interruptions recover silently (reassert constraints, keep
+  // scanning, no error shown); only an interruption that outlasts the grace
+  // window falls through to the existing hard "tap Retry" flow, which does a
+  // full clean camera reopen — reliably correct since it's the exact same
+  // path as the very first scan, so no separate verify-and-fallback UI is
+  // needed the way TS's silent-recovery approach required.
+  const MUTE_GRACE_MS = 2500;
+  const attachInterruptionHandlers = (track: MediaStreamTrack, onHardFail: () => void) => {
+    track.onmute = () => {
+      if (muteGraceTimerRef.current) return; // already waiting on a prior mute
+      muteGraceTimerRef.current = setTimeout(() => {
+        muteGraceTimerRef.current = null;
+        onHardFail();
+      }, MUTE_GRACE_MS);
+    };
+    track.onunmute = () => {
+      if (muteGraceTimerRef.current) { clearTimeout(muteGraceTimerRef.current); muteGraceTimerRef.current = null; }
+      reassertConstraintsAfterResume(track);
+    };
+    track.onended = () => {
+      if (muteGraceTimerRef.current) { clearTimeout(muteGraceTimerRef.current); muteGraceTimerRef.current = null; }
+      onHardFail();
+    };
+  };
+
   const setupCamera = async () => {
     const t0 = performance.now();
     const ms = () => `+${Math.round(performance.now() - t0)}ms`;
@@ -575,8 +686,7 @@ const QRScanner = () => {
           setShowRetryButton(true);
           handleError("Camera unavailable. Please close other apps using the camera and tap Retry.", "camera_interrupted");
         };
-        track.onmute = onTrackInterrupted;
-        track.onended = onTrackInterrupted;
+        attachInterruptionHandlers(track, onTrackInterrupted);
 
         const capabilities = track.getCapabilities();
 
@@ -608,47 +718,28 @@ const QRScanner = () => {
         // eslint-disable-next-line @typescript-eslint/no-explicit-any -- zoom is a vendor extension not in the standard MediaTrackCapabilities type
         const maxZoom = (capabilities as any).zoom?.max ?? zoomToApply;
         if ("zoom" in capabilities) {
-          await track
-            .applyConstraints({
-              // eslint-disable-next-line @typescript-eslint/no-explicit-any -- zoom constraint is a vendor extension
-              advanced: [{ zoom: Math.min(zoomToApply, maxZoom) } as any],
-            })
-            .catch(() => {});
+          zoomLatestRef.current = Math.min(zoomToApply, maxZoom);
           setZoomLevel(Math.min(zoomToApply, maxZoom));
         }
-
         // eslint-disable-next-line @typescript-eslint/no-explicit-any -- focusMode is a vendor extension
         if ((capabilities as any).focusMode) {
-          try {
-            // eslint-disable-next-line @typescript-eslint/no-explicit-any
-            const focusModes = (capabilities as any).focusMode;
-            if (focusModes.includes("continuous")) {
-              await track.applyConstraints({
-                // eslint-disable-next-line @typescript-eslint/no-explicit-any
-                advanced: [{ focusMode: "continuous" } as any],
-              });
-            } else if (focusModes.includes("single-shot")) {
-              await track.applyConstraints({
-                // eslint-disable-next-line @typescript-eslint/no-explicit-any
-                advanced: [{ focusMode: "single-shot" } as any],
-              });
-            }
-          } catch (err) {
-            console.error("Failed to apply focus mode:", err);
-          }
+          // eslint-disable-next-line @typescript-eslint/no-explicit-any
+          const focusModes: string[] = (capabilities as any).focusMode;
+          desiredFocusModeRef.current = focusModes.includes("continuous")
+            ? "continuous"
+            : focusModes.includes("single-shot") ? "single-shot" : null;
+        } else {
+          desiredFocusModeRef.current = null;
         }
-
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any -- torch is a vendor extension
-        if ((capabilities as any).torch) {
-          try {
-            await track.applyConstraints({
-              // eslint-disable-next-line @typescript-eslint/no-explicit-any
-              advanced: [{ torch: false } as any],
-            });
-            setIsFlashOn(false);
-          } catch (err) {
-            console.error("Failed to set flash default:", err);
-          }
+        // ONE call carrying zoom, focusMode, AND torch together — never
+        // separate calls, which would leave whichever went last as the
+        // track's entire stored constraint set. See applyDesiredConstraints.
+        try {
+          await applyDesiredConstraints(track);
+          // eslint-disable-next-line @typescript-eslint/no-explicit-any -- torch is a vendor extension
+          if ((capabilities as any).torch) setIsFlashOn(false);
+        } catch (err) {
+          console.error("Failed to apply camera constraints:", err);
         }
 
         const settings = track.getSettings();
@@ -727,52 +818,38 @@ const QRScanner = () => {
         video.play().catch(() => {});
 
         const track = mediaStream.getVideoTracks()[0];
+        attachInterruptionHandlers(track, () => {
+          if (!shouldContinueProcessing.current) return;
+          shouldContinueProcessing.current = false;
+          setShowRetryButton(true);
+          handleError("Camera unavailable. Please close other apps using the camera and tap Retry.", "camera_interrupted");
+        });
         const capabilities = track.getCapabilities();
         // eslint-disable-next-line @typescript-eslint/no-explicit-any
         const maxZoom = (capabilities as any).zoom?.max ?? savedZoomLevel;
 
         if ("zoom" in capabilities) {
-          await track
-            .applyConstraints({
-              // eslint-disable-next-line @typescript-eslint/no-explicit-any
-              advanced: [{ zoom: Math.min(savedZoomLevel, maxZoom) } as any],
-            })
-            .catch(() => {});
+          zoomLatestRef.current = Math.min(savedZoomLevel, maxZoom);
           setZoomLevel(Math.min(savedZoomLevel, maxZoom));
         }
-
         // eslint-disable-next-line @typescript-eslint/no-explicit-any
         if ((capabilities as any).focusMode) {
-          try {
-            // eslint-disable-next-line @typescript-eslint/no-explicit-any
-            const focusModes = (capabilities as any).focusMode;
-            if (focusModes.includes("continuous")) {
-              await track.applyConstraints({
-                // eslint-disable-next-line @typescript-eslint/no-explicit-any
-                advanced: [{ focusMode: "continuous" } as any],
-              });
-            } else if (focusModes.includes("single-shot")) {
-              await track.applyConstraints({
-                // eslint-disable-next-line @typescript-eslint/no-explicit-any
-                advanced: [{ focusMode: "single-shot" } as any],
-              });
-            }
-          } catch (err) {
-            console.error("[Camera Switch] Failed to apply focus mode:", err);
-          }
+          // eslint-disable-next-line @typescript-eslint/no-explicit-any
+          const focusModes: string[] = (capabilities as any).focusMode;
+          desiredFocusModeRef.current = focusModes.includes("continuous")
+            ? "continuous"
+            : focusModes.includes("single-shot") ? "single-shot" : null;
+        } else {
+          desiredFocusModeRef.current = null;
         }
-
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        if ((capabilities as any).torch) {
-          try {
-            await track.applyConstraints({
-              // eslint-disable-next-line @typescript-eslint/no-explicit-any
-              advanced: [{ torch: false } as any],
-            });
-            setIsFlashOn(false);
-          } catch (err) {
-            console.error("Failed to set flash after camera change:", err);
-          }
+        // ONE call carrying zoom, focusMode, AND torch together — see
+        // applyDesiredConstraints.
+        try {
+          await applyDesiredConstraints(track);
+          // eslint-disable-next-line @typescript-eslint/no-explicit-any
+          if ((capabilities as any).torch) setIsFlashOn(false);
+        } catch (err) {
+          console.error("[Camera Switch] Failed to apply camera constraints:", err);
         }
 
         const settings = track.getSettings();
@@ -838,6 +915,10 @@ const QRScanner = () => {
     if (animationFrameId.current) {
       cancelAnimationFrame(animationFrameId.current);
       animationFrameId.current = null;
+    }
+    if (muteGraceTimerRef.current) {
+      clearTimeout(muteGraceTimerRef.current);
+      muteGraceTimerRef.current = null;
     }
 
     if (isFlashOn && videoRef.current?.srcObject) {
@@ -1648,13 +1729,11 @@ const QRScanner = () => {
     if (!("zoom" in capabilities)) return;
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const maxZoom = (capabilities as any).zoom?.max ?? newZoom;
-    await track
-      .applyConstraints({
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        advanced: [{ zoom: Math.min(newZoom, maxZoom) } as any],
-      })
-      .catch(() => {});
-    setZoomLevel(Math.min(newZoom, maxZoom));
+    const target = Math.min(newZoom, maxZoom);
+    zoomLatestRef.current = target;
+    // Full desired set, not zoom alone — see applyDesiredConstraints.
+    await applyDesiredConstraints(track, target).catch(() => {});
+    setZoomLevel(target);
   };
 
   const handleError = (message: string, error_type: string) => {

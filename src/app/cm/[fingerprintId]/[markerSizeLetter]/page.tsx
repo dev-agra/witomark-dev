@@ -290,6 +290,9 @@ const CMPage = ({ params }: { params: Promise<{ fingerprintId: string; markerSiz
   const refGrayNormRef     = useRef<Float32Array|null>(null);
   const zoomPendingRef     = useRef(false);
   const zoomLatestRef      = useRef(1);
+  // Debounces track.onmute — see applyDesiredConstraints's comment for why
+  // mute alone must not be treated as a hard failure.
+  const muteGraceTimerRef  = useRef<ReturnType<typeof setTimeout> | null>(null);
   const minPxRef           = useRef(0);
   const maxPxRef           = useRef(0);
 
@@ -463,23 +466,123 @@ const CMPage = ({ params }: { params: Promise<{ fingerprintId: string; markerSiz
     return { deviceId: result.deviceId, zoomOverride: result.zoomOverride };
   };
 
+  // THE fix for zoom not surviving a screen lock (same root cause found and
+  // fixed on TS Fingerprint — see src/app/ts/all/page.tsx for the full
+  // writeup this is ported from).
+  //
+  // applyConstraints() REPLACES the track's whole constraint set, it doesn't
+  // merge into it. applyTrackTuning applied zoom, then focusMode, then torch
+  // as THREE separate calls (below), which left the track's stored set as
+  // {torch: false} alone — zoom and focusMode were gone from it. The
+  // hardware stayed correctly configured for the moment (nothing actively
+  // drags it back), which is why this looked fine right up until the camera
+  // session restarted.
+  //
+  // And it does restart: browsers are spec-permitted to reset zoom/focus to
+  // default whenever the capture session restarts internally, which is
+  // exactly what happens when the OS reclaims the camera on screen lock and
+  // the browser quietly recreates the session on unlock. On that restart the
+  // browser re-applies the track's STORED constraint set — which no longer
+  // mentions zoom or focusMode — so both land back on their defaults.
+  //
+  // So: every applyConstraints call sends the FULL desired set (zoom,
+  // focusMode, and torch together), keeping zoom permanently in the stored
+  // set. Then the browser's own restore puts it back for us, with no timing
+  // games needed. This is a pure "talk to the browser" primitive — no state
+  // updates — so the mute/resume reassert logic below can call it without
+  // visibly flickering the zoom slider between a nudge value and the target.
+  const applyDesiredConstraints = (track: MediaStreamTrack, zoomOverride?: number) => {
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any -- vendor extensions (zoom/focusMode/torch) aren't in the standard MediaTrackCapabilities type
+    const caps = track.getCapabilities() as any;
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const set: any = {};
+    if (caps?.zoom) {
+      const target = zoomOverride ?? zoomLatestRef.current;
+      set.zoom = Math.min(target, caps.zoom.max ?? target);
+    }
+    const modes: string[] = caps?.focusMode ?? [];
+    const mode = modes.includes('continuous') ? 'continuous' : modes.includes('auto') ? 'auto' : null;
+    if (mode) set.focusMode = mode;
+    if (caps?.torch) set.torch = false;
+    if (Object.keys(set).length === 0) return Promise.resolve();
+    return track.applyConstraints({ advanced: [set] });
+  };
+
+  // Belt-and-braces on top of the constraint-set fix above, for devices whose
+  // restore doesn't reinstate zoom/focus even with them in the stored set.
+  // Two-step apply: a plain re-apply of the SAME value the browser already
+  // believes is set can be silently treated as a no-op, so this nudges to a
+  // different value first to force the pipeline to actually re-program the
+  // hardware, then applies the real target. Retries a couple of times since
+  // the camera pipeline's internal restart can land AFTER the first attempt
+  // and clobber it.
+  const reassertConstraintsAfterResume = (track: MediaStreamTrack) => {
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const caps = track.getCapabilities() as any;
+    if (!caps?.zoom || caps.zoom.max <= caps.zoom.min) {
+      applyDesiredConstraints(track).catch(() => {});
+      return;
+    }
+    const target = Math.min(zoomLatestRef.current, caps.zoom.max ?? zoomLatestRef.current);
+    const capMin = caps.zoom.min ?? 1;
+    const step = typeof caps.zoom.step === 'number' && caps.zoom.step > 0 ? caps.zoom.step : 0.1;
+    const nudge = target - step >= capMin ? target - step : Math.min(target + step, caps.zoom.max ?? target);
+
+    let attempt = 0;
+    const MAX_ATTEMPTS = 3;
+    const RETRY_MS = 500;
+    const tryApply = async () => {
+      attempt++;
+      try {
+        if (nudge !== target) await applyDesiredConstraints(track, nudge);
+        await applyDesiredConstraints(track, target);
+      } catch { /* SecurityError if the page wasn't "fully visible" yet by the browser's own check — the retry covers it */ }
+      if (attempt < MAX_ATTEMPTS) setTimeout(tryApply, RETRY_MS);
+    };
+    tryApply();
+  };
+
+  // Debounces track.onmute. `mute` fires on ANY capture suspend — including a
+  // one-second app-switcher glance or a notification peek, not just a real
+  // screen lock — and this is a short scan flow (point phone at a marker for
+  // a few seconds), not a long-running session with state worth protecting.
+  // So: brief interruptions recover silently (reassert constraints, keep
+  // scanning, no error shown); only an interruption that outlasts the grace
+  // window falls through to the existing hard "tap Retry" flow, which does a
+  // full clean camera reopen — reliably correct since it's the exact same
+  // path as the very first scan, so no separate verify-and-fallback UI is
+  // needed the way TS's silent-recovery approach required.
+  const MUTE_GRACE_MS = 2500;
+  const attachInterruptionHandlers = (track: MediaStreamTrack, onHardFail: () => void) => {
+    track.onmute = () => {
+      if (muteGraceTimerRef.current) return; // already waiting on a prior mute
+      muteGraceTimerRef.current = setTimeout(() => {
+        muteGraceTimerRef.current = null;
+        onHardFail();
+      }, MUTE_GRACE_MS);
+    };
+    track.onunmute = () => {
+      if (muteGraceTimerRef.current) { clearTimeout(muteGraceTimerRef.current); muteGraceTimerRef.current = null; }
+      reassertConstraintsAfterResume(track);
+    };
+    track.onended = () => {
+      if (muteGraceTimerRef.current) { clearTimeout(muteGraceTimerRef.current); muteGraceTimerRef.current = null; }
+      onHardFail();
+    };
+  };
+
   const applyTrackTuning = async (
     track: MediaStreamTrack,
     zoomTarget: number,
   ) => {
     const capabilities = track.getCapabilities();
-    if ("zoom" in capabilities) {
-      await track.applyConstraints({ advanced: [{ zoom: zoomTarget } as any] }).catch(() => {});
-      setZoomLevel(zoomTarget);
-      zoomLatestRef.current = zoomTarget;
-    }
-    const modes: string[] = (capabilities as any).focusMode ?? [];
-    const mode = modes.includes('continuous') ? 'continuous' : modes.includes('auto') ? 'auto' : null;
-    if (mode) await track.applyConstraints({ advanced: [{ focusMode: mode } as any] }).catch(() => {});
-    if ((capabilities as any).torch) {
-      await track.applyConstraints({ advanced: [{ torch: false } as any] }).catch(() => {});
-      setIsFlashOn(false);
-    }
+    if ("zoom" in capabilities) zoomLatestRef.current = zoomTarget;
+    // ONE call carrying zoom, focusMode, AND torch together — never separate
+    // calls, which would leave whichever went last as the track's entire
+    // stored constraint set.
+    await applyDesiredConstraints(track, zoomTarget).catch(() => {});
+    if ("zoom" in capabilities) setZoomLevel(zoomTarget);
+    if ((capabilities as any).torch) setIsFlashOn(false);
     const zoomCap = (capabilities as any).zoom;
     if (zoomCap) {
       setZoomRange({ min: zoomCap.min ?? 1, max: zoomCap.max ?? 8 });
@@ -551,8 +654,7 @@ const CMPage = ({ params }: { params: Promise<{ fingerprintId: string; markerSiz
         );
         setStatus('error');
       };
-      track.onmute = onTrackInterrupted;
-      track.onended = onTrackInterrupted;
+      attachInterruptionHandlers(track, onTrackInterrupted);
 
       if (chosenId) setUiSelectedDeviceId(chosenId);
 
@@ -631,8 +733,7 @@ const CMPage = ({ params }: { params: Promise<{ fingerprintId: string; markerSiz
         );
         setStatus('error');
       };
-      track.onmute = onTrackInterrupted;
-      track.onended = onTrackInterrupted;
+      attachInterruptionHandlers(track, onTrackInterrupted);
 
       await applyTrackTuning(track, zoomLatestRef.current || 4.8);
 
@@ -655,7 +756,8 @@ const CMPage = ({ params }: { params: Promise<{ fingerprintId: string; markerSiz
       const track = activeTrackRef.current;
       if (!track) { zoomPendingRef.current = false; return; }
       zoomPendingRef.current = true;
-      track.applyConstraints({ advanced: [{ zoom: v } as any] }).catch(() => {}).finally(() => {
+      // Full set, not zoom alone — see applyDesiredConstraints.
+      applyDesiredConstraints(track, v).catch(() => {}).finally(() => {
         zoomPendingRef.current = false;
         if (zoomLatestRef.current !== v) applyZoom(zoomLatestRef.current);
       });
