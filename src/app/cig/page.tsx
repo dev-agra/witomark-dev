@@ -474,7 +474,7 @@ function extractGridFromCapture(
 
 type Status = "setup" | "capturing" | "processing" | "done" | "error";
 
-type FrameResult = { ok: boolean; ber?: number; mismatches?: number; compared?: number; message: string };
+type FrameResult = { ok: boolean; ber?: number; mismatches?: number; compared?: number; message: string; previewUrl?: string };
 
 export default function CigarettePocPage() {
   const videoRef = useRef<HTMLVideoElement>(null);
@@ -507,7 +507,6 @@ export default function CigarettePocPage() {
   const [pastedBits, setPastedBits] = useState("");
   const [frameResults, setFrameResults] = useState<FrameResult[]>([]);
   const [avgBer, setAvgBer] = useState<number | null>(null);
-  const [previewUrl, setPreviewUrl] = useState<string | null>(null);
 
   // OpenCV loads once, unconditionally, in the background — same pattern as
   // TS — so it's ready by the time the first capture batch finishes, without
@@ -578,7 +577,6 @@ export default function CigarettePocPage() {
     setCapturedCount(0);
     setFrameResults([]);
     setAvgBer(null);
-    setPreviewUrl(null);
     // Set immediately (not left to startCamera's own later setStatus call)
     // so the camera box — and its "Initialising camera..." overlay — is
     // visible right away, instead of showing nothing during the negotiation
@@ -609,21 +607,20 @@ export default function CigarettePocPage() {
     addLog(`[CIG] processing ${capturedFramesRef.current.length} captured frames, setting=${setting.id}, ground-truth length=${ground.length || '(none pasted)'}`);
 
     const results: FrameResult[] = [];
-    let firstPreviewUrl: string | null = null;
     let berSum = 0, berCount = 0;
 
     for (let i = 0; i < capturedFramesRef.current.length; i++) {
       const { canvas, corners } = capturedFramesRef.current[i];
       const r = extractGridFromCapture(cv, canvas, corners, setting);
-      if (r.previewCanvas && !firstPreviewUrl) firstPreviewUrl = r.previewCanvas.toDataURL();
+      const previewUrlForFrame = r.previewCanvas?.toDataURL();
 
       if (!r.ok || !r.bits) {
-        results.push({ ok: false, message: r.message });
+        results.push({ ok: false, message: r.message, previewUrl: previewUrlForFrame });
         addLog(`[CIG] frame ${i + 1}: FAILED — ${r.message}`);
         continue;
       }
       if (!ground) {
-        results.push({ ok: true, message: `extracted ${r.bits.length} bits (no ground truth pasted)` });
+        results.push({ ok: true, message: `extracted ${r.bits.length} bits (no ground truth pasted)`, previewUrl: previewUrlForFrame });
         continue;
       }
       const compared = Math.min(r.bits.length, ground.length);
@@ -632,12 +629,11 @@ export default function CigarettePocPage() {
       const ber = (mismatches / compared) * 100;
       berSum += ber; berCount++;
       const lengthNote = r.bits.length !== ground.length ? ` (length mismatch: extracted ${r.bits.length}, pasted ${ground.length})` : '';
-      results.push({ ok: true, ber, mismatches, compared, message: `BER ${ber.toFixed(2)}%${lengthNote}` });
+      results.push({ ok: true, ber, mismatches, compared, message: `BER ${ber.toFixed(2)}%${lengthNote}`, previewUrl: previewUrlForFrame });
       addLog(`[CIG] frame ${i + 1}: BER=${ber.toFixed(2)}% (${mismatches}/${compared})${lengthNote}`);
     }
 
     setFrameResults(results);
-    setPreviewUrl(firstPreviewUrl);
     setAvgBer(berCount > 0 ? berSum / berCount : null);
     setStatus('done');
   };
@@ -873,13 +869,29 @@ export default function CigarettePocPage() {
               )}
             </div>
 
-            {previewUrl && (
-              <div className="bg-white rounded-xl p-3 shadow-sm border border-gray-200">
-                <p className="text-xs font-bold text-gray-500 mb-2">Extracted grid preview (frame 1)</p>
-                {/* eslint-disable-next-line @next/next/no-img-element */}
-                <img src={previewUrl} alt="extracted grid" className="w-full border border-gray-100 rounded" style={{ imageRendering: 'pixelated' }} />
+            <div className="bg-white rounded-xl p-3 shadow-sm border border-gray-200">
+              <p className="text-xs font-bold text-gray-500 mb-2">Extracted grid previews (all {frameResults.length} frames)</p>
+              <div className="grid grid-cols-4 gap-2">
+                {frameResults.map((r, i) => (
+                  <div key={i} className="space-y-1">
+                    {r.previewUrl ? (
+                      // eslint-disable-next-line @next/next/no-img-element
+                      <img
+                        src={r.previewUrl}
+                        alt={`extracted grid frame ${i + 1}`}
+                        className={`w-full border rounded ${r.ok ? 'border-gray-200' : 'border-red-400'}`}
+                        style={{ imageRendering: 'pixelated' }}
+                      />
+                    ) : (
+                      <div className="w-full aspect-[1/2] bg-gray-100 border border-gray-200 rounded flex items-center justify-center">
+                        <span className="text-[8px] text-gray-400">no preview</span>
+                      </div>
+                    )}
+                    <p className="text-[9px] text-center text-gray-500">#{i + 1}</p>
+                  </div>
+                ))}
               </div>
-            )}
+            </div>
 
             <div className="bg-white rounded-xl p-3 shadow-sm border border-gray-200">
               <p className="text-xs font-bold text-gray-500 mb-2">Per-frame results</p>
