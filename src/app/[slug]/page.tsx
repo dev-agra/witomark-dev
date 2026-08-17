@@ -656,17 +656,39 @@ const QRScanner = () => {
           let streamToUse = mediaStream;
 
           if (!qaSettings.forceResolutionTooLow && !meetsMin(initW, initH)) {
-            // The generic facingMode-negotiated stream came up short — some
-            // single-back-camera Android devices (seen on Vivo/Oppo) hand back
-            // a lower resolution here than the SAME camera will negotiate when
-            // asked for by its exact deviceId, same ideal size. The
-            // multi-camera branch below already does this targeted retry as a
-            // matter of course; single-camera devices were never getting it,
-            // so a device that could do 3000px was being told "resolution too
-            // low" after only the generic attempt. Retry once, targeted, before
-            // giving up.
-            addLog(`[INIT] single-cam initial ${initW}x${initH} below min — retrying via exact deviceId ${ms()}`);
+            // The generic facingMode-negotiated stream came up short. This is
+            // NOT fixed by re-asking via exact deviceId with the same ideal —
+            // confirmed on a real device, re-asking for the same ideal:3000
+            // landed on the byte-identical 2448x3000 both times. The actual
+            // cause: idealResolutionRef.current stays at its flat default
+            // (3000) for this path, because only the multi-camera branch's
+            // selectBestCamera() ever reads the camera's OWN declared max
+            // capability and bumps idealResolutionRef.current up to it before
+            // asking again (src/lib/camera.ts maxResolution, consumed above at
+            // "if (result.maxResolution !== null)"). A camera capable of e.g.
+            // 4000x3000 asked for an ideal of exactly 3000 may land on a
+            // discrete capture mode with a short side well under 3000 —
+            // Chrome/Android's mode picker isn't guaranteed to round up. So:
+            // read this camera's own capability ceiling and ask for THAT,
+            // exactly mirroring what selectBestCamera does for multi-camera
+            // devices, before deciding whether a retry can even help.
+            const capMaxW = initCaps.width?.max;
+            const capMaxH = initCaps.height?.max;
+            const capMaxRes = capMaxW !== undefined && capMaxH !== undefined ? Math.min(capMaxW, capMaxH) : undefined;
+
+            if (capMaxRes === undefined || capMaxRes < MIN_CAMERA_RESOLUTION) {
+              // The camera itself can't do it, no matter how we ask — same
+              // elimination selectBestCamera already applies to multi-camera
+              // devices. Retrying would just waste a round-trip.
+              addLog(`[INIT] single-cam capability max=${capMaxRes ?? 'unknown'} below min — no retry possible ${ms()}`);
+              mediaStream.getTracks().forEach((t) => t.stop());
+              setCameraResolutionTooLow(true);
+              return;
+            }
+
+            addLog(`[INIT] single-cam initial ${initW}x${initH} below min, capability max=${capMaxRes} — retrying at that ideal ${ms()}`);
             mediaStream.getTracks().forEach((t) => t.stop());
+            idealResolutionRef.current = capMaxRes;
             try {
               streamToUse = await navigator.mediaDevices.getUserMedia({
                 video: {
