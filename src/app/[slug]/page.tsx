@@ -648,19 +648,50 @@ const QRScanner = () => {
           const initSettings = initTrack.getSettings();
           const initW = initSettings.width;
           const initH = initSettings.height;
-          if (
-            initW !== undefined &&
-            initH !== undefined &&
-            Math.min(initW, initH) < (qaSettings.forceResolutionTooLow ? 999999 : MIN_CAMERA_RESOLUTION)
-          ) {
+          const meetsMin = (w?: number, h?: number) =>
+            w !== undefined && h !== undefined && Math.min(w, h) >= MIN_CAMERA_RESOLUTION;
+
+          deviceId = filteredDevices[0].deviceId;
+          zoomToApply = zoomForFocusDistance(minFocus, initCaps.zoom?.max);
+          let streamToUse = mediaStream;
+
+          if (!qaSettings.forceResolutionTooLow && !meetsMin(initW, initH)) {
+            // The generic facingMode-negotiated stream came up short — some
+            // single-back-camera Android devices (seen on Vivo/Oppo) hand back
+            // a lower resolution here than the SAME camera will negotiate when
+            // asked for by its exact deviceId, same ideal size. The
+            // multi-camera branch below already does this targeted retry as a
+            // matter of course; single-camera devices were never getting it,
+            // so a device that could do 3000px was being told "resolution too
+            // low" after only the generic attempt. Retry once, targeted, before
+            // giving up.
+            addLog(`[INIT] single-cam initial ${initW}x${initH} below min — retrying via exact deviceId ${ms()}`);
             mediaStream.getTracks().forEach((t) => t.stop());
+            try {
+              streamToUse = await navigator.mediaDevices.getUserMedia({
+                video: {
+                  deviceId: { exact: deviceId },
+                  width: { ideal: idealResolutionRef.current },
+                  height: { ideal: idealResolutionRef.current },
+                },
+              });
+              const retrySettings = streamToUse.getVideoTracks()[0].getSettings();
+              addLog(`[INIT] retry negotiated ${retrySettings.width}x${retrySettings.height} ${ms()}`);
+            } catch (retryError) {
+              console.error("Targeted resolution retry failed:", retryError);
+              setCameraResolutionTooLow(true);
+              return;
+            }
+          }
+
+          const finalSettings = streamToUse.getVideoTracks()[0].getSettings();
+          if (qaSettings.forceResolutionTooLow || !meetsMin(finalSettings.width, finalSettings.height)) {
+            streamToUse.getTracks().forEach((t) => t.stop());
             setCameraResolutionTooLow(true);
             return;
           }
 
-          zoomToApply = zoomForFocusDistance(minFocus, initCaps.zoom?.max);
-          deviceId = filteredDevices[0].deviceId;
-          if (videoRef.current) videoRef.current.srcObject = mediaStream;
+          if (videoRef.current) videoRef.current.srcObject = streamToUse;
           addLog(`[INIT] stream assigned ${ms()} minFocus=${minFocus} zoom=${zoomToApply}x`);
         } else {
           // Multiple back cameras — probe each to select the best one, then
