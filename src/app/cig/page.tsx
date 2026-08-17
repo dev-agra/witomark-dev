@@ -694,7 +694,11 @@ export default function CigarettePocPage() {
       };
       drawQuad(result.match.outer);
       drawQuad(result.match.inner);
-      addLog(`[CIG] MATCH — outer aspect=${result.match.outerAspect.toFixed(2)} inner ratio=${result.match.innerRatio.toFixed(2)}`);
+      const matchedOuter = result.match.outer;
+      const shortSideDetPx = Math.min(dist(matchedOuter.tl, matchedOuter.tr), dist(matchedOuter.tr, matchedOuter.br));
+      const shortSideFullPx = shortSideDetPx * scaleUp;
+      const gridW = CIG_SETTINGS.find((s) => s.id === selectedLetter)?.finalW || 1;
+      addLog(`[CIG] MATCH — outer aspect=${result.match.outerAspect.toFixed(2)} inner ratio=${result.match.innerRatio.toFixed(2)} shortSide=${shortSideFullPx.toFixed(0)}px(full-res) → ${(shortSideFullPx / gridW).toFixed(2)}px/cell (grid is ${gridW} cells wide)`);
 
       if (capturedFramesRef.current.length < GRID_FRAMES) {
         // Snapshot the FULL video frame now — the pixel content has to be
@@ -702,7 +706,7 @@ export default function CigarettePocPage() {
         const snap = document.createElement('canvas');
         snap.width = video.videoWidth; snap.height = video.videoHeight;
         snap.getContext('2d')!.drawImage(video, 0, 0);
-        const o = result.match.outer;
+        const o = matchedOuter;
         capturedFramesRef.current.push({
           canvas: snap,
           corners: {
