@@ -1,16 +1,12 @@
 "use client";
 
-// CIGARETTE-BUTT FINGERPRINT — DETECTION POC ONLY.
+// CIGARETTE-BUTT FINGERPRINT — DETECTION + EXTRACTION POC ONLY.
 //
-// Not a real product route: no backend call, no location, no capture/batch
-// flow, no decode step. The proposed marker for this use case has NO encoded
-// payload (unlike TS/CM's Reed-Solomon corner code) — it's a pure geometry
-// fingerprint: a printed rectangle with LONG:SHORT side ratio 2:1, containing
-// a smaller solid square whose side is ~1/3 of the rectangle's SHORT side.
-// This page exists to answer one question: can a phone camera resolve and
-// detect that shape at its real physical scale (3.6mm x 7.2mm) on a curved
-// cigarette filter, at all — before any camera-tier calibration, false-
-// positive tuning, or backend integration is worth investing in.
+// Not a real product route: no backend call, no location. Flow mirrors TS
+// Fingerprint's actual scanning UX: pick the grid setting first (camera not
+// open yet), start scanning, auto-capture GRID_FRAMES full-res frames as the
+// marker is detected, then process all of them and show per-frame BER
+// against a pasted ground-truth bit stream.
 //
 // Deliberately kept SEPARATE from /ts, not folded into it — this format
 // likely needs its own camera profile (probably the macro/ultra-wide lens,
@@ -22,21 +18,23 @@
 // change.
 //
 // Reused as-is from src/app/ts/all/page.tsx: the vanilla-JS grayscale/Otsu/
-// connected-components pipeline (VanillaBuffers, ensureVanillaBuffers,
-// otsuFromHistogram, the flood-fill + 4-corner extraction) — this is pure,
-// marker-agnostic image processing, not TS-specific. What's DIFFERENT is the
-// shape validation: TS looks for a near-square ring with a border-darkness
-// probe and a 1/7–1/5 nested square; this looks for a 2:1 rectangle (no
-// border-ring uniqueness probe yet — deferred until real samples show
-// whether false-positives are even a problem at this scale) with a ~1/3
-// nested square.
+// connected-components pipeline, the 4-corner extraction, and the border-
+// ring darkness probe (construction-aware: the real marker's outer border is
+// a solid black FRAME, not a filled blob, so a fill-ratio gate would reject
+// real markers too — the border probe is what actually distinguishes "a real
+// printed frame" from "a random dark blob that happens to pass a loose
+// aspect-ratio check", which is what was drawing outlines on background
+// clutter before this rewrite). And the perspective-warp + Otsu-threshold +
+// grid-read pipeline (getPerspectiveTransform/warpPerspective/resize/
+// threshold via OpenCV.js), used here for extraction.
 //
-// All geometry constants below are FIRST-PASS GUESSES from the spec image
-// alone — real sheet values and generation logic are still to come. They're
-// written as named, generously-toleranced constants specifically so they're
-// easy to retune once real printed samples exist.
+// Geometry (CIG_* constants, buildCigSetting) is ported from the backend
+// team's verified generation notebook (cigarette_marker_pipeline(1).ipynb) —
+// verified against its own printed tables for settings 'a' and 't' (the two
+// extremes) before being wired in; every derived value matched exactly.
 
 import { useRef, useState, useEffect } from "react";
+import { Loader } from "lucide-react";
 import { useDebug } from "@/lib/debug-context";
 
 declare global {
@@ -99,12 +97,12 @@ type Component = {
   tl: Point; tr: Point; br: Point; bl: Point;
 };
 
-// Components smaller than this (in detection-canvas px) are ignored. NO real
-// data behind this number yet — TS's equivalent (40px) was tuned for a marker
-// that fills a much larger fraction of frame. This marker is ~20x smaller in
-// AREA at the same physical framing, so this starts far lower and should be
-// one of the first things retuned once real footage exists.
-const MIN_COMPONENT_PX = 6;
+// Raised from an earlier 6px after real-device testing showed tiny noise
+// specks (pointing the camera at a low-texture dark surface can produce
+// hundreds of sub-10px components) satisfying the loose aspect-ratio check
+// purely by chance. Still a guess, not calibrated against real footage of
+// the actual marker — retune once real samples exist.
+const MIN_COMPONENT_PX = 30;
 
 // Max dimension for the downscaled detection canvas (perf only, same as TS).
 const DETECTION_MAX = 600;
@@ -127,69 +125,29 @@ const INNER_RATIO_TARGET = 1 / 3;
 const INNER_RATIO_MIN = 0.22;
 const INNER_RATIO_MAX = 0.45;
 
+// ─── Border-ring probe (ported from TS — the actual fix for false positives
+// on background clutter) ──────────────────────────────────────────────────
+// The real marker's outer border is a solid BLACK FRAME (see
+// generate_cig_marker: the whole canvas starts black, only the interior
+// grid gets painted), not a filled blob — its own fill ratio is naturally
+// LOW, so a "reject sparse shapes" gate would reject real markers too. What
+// actually distinguishes a genuine frame from a random dark blob that
+// happens to pass the aspect check is that a frame's EDGES are consistently
+// dark at a small inset all the way around — exactly what this checks.
+const BORDER_PROBE_INSET = 0.06; // slightly more generous than TS's 0.043 — untested at this marker's scale
+const BORDER_EDGE_DARK_MIN = 0.75;
+const BORDER_EDGES_REQUIRED = 3;
+const BORDER_SAMPLES_PER_EDGE = 10;
+
 function dist(a: Point, b: Point): number {
   return Math.hypot(a.x - b.x, a.y - b.y);
 }
 
-// ─── Marker geometry (ported from the backend team's verified generation
-// notebook — cigarette_marker_pipeline(1).ipynb) ────────────────────────────
-//
-// Physical size is FIXED across all 20 settings (letters a-t): 7.2mm tall,
-// exactly 2:1 aspect (3.6mm wide) — confirms the OUTER_ASPECT_TARGET=2.0
-// above is correct and doesn't need to vary per setting. Only per_px_mm
-// (print resolution) varies, which changes PIXEL dimensions, not physical
-// size. Verified against the notebook's own printed tables for settings 'a'
-// and 't' (the two extremes) — every derived value matched exactly.
-//
-// Layout: the "anchor square" (this page's inner-square detection target)
-// sits centered horizontally in a band flush at the TOP of the grid, full
-// width. Everything below that band, full width, is the noise/data region.
-const CIG_PREFERRED_HEIGHT_MM = 7.2;
-const CIG_ASPECT = 2.0;
-const CIG_OUTER_MM = 0.6;
-const CIG_WHITE_MM = 0.5;
-const CIG_ANCHOR_MM = 1.2;
-// 8 data bytes + 12 parity bytes = 160 bits/copy — used only to compute how
-// many repeats fit (informational, shown in the UI), NOT for decoding.
-const CIG_Z_BITS = (8 + 12) * 8;
-
-function roundHalfUp(x: number): number {
-  return Math.floor(x + 0.5);
-}
-
-type CigSetting = {
-  id: string;
-  perPxMm: number;
-  finalW: number; finalH: number;
-  outerBorder: number; whiteBorder: number; anchorSquare: number; anchorRegion: number;
-  noiseW: number; noiseH: number; cells: number; reps: number;
-};
-
-function buildCigSetting(id: string, perPxMm: number): CigSetting {
-  const widthMm = CIG_PREFERRED_HEIGHT_MM / CIG_ASPECT;
-  const widthPx = Math.floor(widthMm / perPxMm);
-  const heightPx = CIG_ASPECT * widthPx; // exact integer since CIG_ASPECT is 2
-  const outerBorder = roundHalfUp(CIG_OUTER_MM / perPxMm);
-  const whiteBorder = roundHalfUp(CIG_WHITE_MM / perPxMm);
-  const anchorSquare = roundHalfUp(CIG_ANCHOR_MM / perPxMm);
-  const anchorRegion = anchorSquare + 2 * whiteBorder;
-  const noiseW = widthPx - 2 * outerBorder;
-  const noiseH = heightPx - 2 * outerBorder - anchorRegion;
-  const cells = noiseW * noiseH;
-  const reps = Math.floor(cells / CIG_Z_BITS);
-  return { id, perPxMm, finalW: widthPx, finalH: heightPx, outerBorder, whiteBorder, anchorSquare, anchorRegion, noiseW, noiseH, cells, reps };
-}
-
-const CIG_LETTERS = "abcdefghijklmnopqrst".split("");
-// per_px_mm steps 0.046..0.084mm in 0.002mm increments, one per letter —
-// rounding to 3dp guards against float drift (0.046 + 0.002*13 etc.).
-const CIG_SETTINGS: CigSetting[] = CIG_LETTERS.map((letter, i) =>
-  buildCigSetting(letter, Math.round((0.046 + 0.002 * i) * 1000) / 1000),
-);
-
-// Diagnostics returned even when no full match is found — this is a tuning
-// tool first, a detector second. The "closest miss" tells you whether you're
-// near a match (fix the tolerance) or nowhere close (fix the camera/lighting).
+// Diagnostics returned even when no full match is found — useful for tuning
+// via the logs, even though the live overlay itself now only draws on a
+// confirmed match (an earlier version also drew a "closest candidate"
+// overlay, which is exactly what was drawing outlines on background
+// clutter — removed for that reason).
 type DetectionResult = {
   match: { outer: Component; inner: Component; outerAspect: number; innerRatio: number } | null;
   componentCount: number;
@@ -257,12 +215,7 @@ function detectMarker(imageData: ImageData, buffers: VanillaBuffers): DetectionR
     }
   }
 
-  // 4. Outer-rectangle search — no absolute size/position gate (no guide
-  // window, no min/max px range) since we don't have calibrated values yet.
-  // No border-ring uniqueness probe either — that's TS's defence against
-  // "this is actually a QR finder pattern", which may or may not even apply
-  // here; deferred until real photos show whether false positives are a
-  // problem at all.
+  // 4. Outer-rectangle search.
   comps.sort((a, b) => b.size - a.size);
   const outerCandidates = comps.slice(0, 20);
 
@@ -291,6 +244,36 @@ function detectMarker(imageData: ImageData, buffers: VanillaBuffers): DetectionR
       bestOuterCandidate = { outer, aspect };
     }
 
+    // Border-ring probe — bilinear-sample points along all 4 edges at a
+    // small inset, require most of them to be dark. This is what actually
+    // rejects "random dark blob that happens to have a ~2:1 bounding
+    // aspect" — the ACTUAL fix for false positives on background clutter,
+    // not a fill-ratio check (see the file-header comment for why fill
+    // ratio would reject real markers too).
+    const bq = [outer.tl, outer.tr, outer.br, outer.bl];
+    const bqPoint = (u: number, v: number) => ({
+      x: (1 - u) * (1 - v) * bq[0].x + u * (1 - v) * bq[1].x + u * v * bq[2].x + (1 - u) * v * bq[3].x,
+      y: (1 - u) * (1 - v) * bq[0].y + u * (1 - v) * bq[1].y + u * v * bq[2].y + (1 - u) * v * bq[3].y,
+    });
+    const edgeDarkFrac = (edge: 0 | 1 | 2 | 3) => {
+      let dark = 0, total = 0;
+      for (let s = 0; s < BORDER_SAMPLES_PER_EDGE; s++) {
+        const t = 0.1 + (0.8 * s) / (BORDER_SAMPLES_PER_EDGE - 1);
+        const p =
+          edge === 0 ? bqPoint(t, BORDER_PROBE_INSET) :
+          edge === 1 ? bqPoint(1 - BORDER_PROBE_INSET, t) :
+          edge === 2 ? bqPoint(t, 1 - BORDER_PROBE_INSET) :
+                       bqPoint(BORDER_PROBE_INSET, t);
+        const px = Math.round(p.x), py = Math.round(p.y);
+        if (px < 0 || px >= w || py < 0 || py >= h) continue;
+        total++;
+        if (gray[py * w + px] < threshold) dark++;
+      }
+      return total ? dark / total : 0;
+    };
+    const edgesPassed = [0, 1, 2, 3].filter((e) => edgeDarkFrac(e as 0 | 1 | 2 | 3) >= BORDER_EDGE_DARK_MIN).length;
+    if (edgesPassed < BORDER_EDGES_REQUIRED) continue;
+
     // Inner square — largest OTHER component centered inside this outer
     // candidate, with side ≈ short/3.
     for (const c of comps) {
@@ -313,7 +296,185 @@ function detectMarker(imageData: ImageData, buffers: VanillaBuffers): DetectionR
   return { match, componentCount: comps.length, bestOuterCandidate, bestInnerRatioTried };
 }
 
+// ─── Marker geometry (ported from the backend team's verified generation
+// notebook — cigarette_marker_pipeline(1).ipynb) ────────────────────────────
+//
+// Physical size is FIXED across all 20 settings (letters a-t): 7.2mm tall,
+// exactly 2:1 aspect (3.6mm wide) — confirms the OUTER_ASPECT_TARGET=2.0
+// above is correct and doesn't need to vary per setting. Only per_px_mm
+// (print resolution) varies, which changes PIXEL dimensions, not physical
+// size. Verified against the notebook's own printed tables for settings 'a'
+// and 't' (the two extremes) — every derived value matched exactly.
+//
+// Layout: the "anchor square" (this page's inner-square detection target)
+// sits centered horizontally in a band flush at the TOP of the grid, full
+// width. Everything below that band, full width, is the noise/data region.
+const CIG_PREFERRED_HEIGHT_MM = 7.2;
+const CIG_ASPECT = 2.0;
+const CIG_OUTER_MM = 0.6;
+const CIG_WHITE_MM = 0.5;
+const CIG_ANCHOR_MM = 1.2;
+// 8 data bytes + 12 parity bytes = 160 bits/copy — used only to compute how
+// many repeats fit (informational, shown in the UI), NOT for decoding.
+const CIG_Z_BITS = (8 + 12) * 8;
+
+function roundHalfUp(x: number): number {
+  return Math.floor(x + 0.5);
+}
+
+type CigSetting = {
+  id: string;
+  perPxMm: number;
+  finalW: number; finalH: number;
+  outerBorder: number; whiteBorder: number; anchorSquare: number; anchorRegion: number;
+  noiseW: number; noiseH: number; cells: number; reps: number;
+};
+
+function buildCigSetting(id: string, perPxMm: number): CigSetting {
+  const widthMm = CIG_PREFERRED_HEIGHT_MM / CIG_ASPECT;
+  const widthPx = Math.floor(widthMm / perPxMm);
+  const heightPx = CIG_ASPECT * widthPx; // exact integer since CIG_ASPECT is 2
+  const outerBorder = roundHalfUp(CIG_OUTER_MM / perPxMm);
+  const whiteBorder = roundHalfUp(CIG_WHITE_MM / perPxMm);
+  const anchorSquare = roundHalfUp(CIG_ANCHOR_MM / perPxMm);
+  const anchorRegion = anchorSquare + 2 * whiteBorder;
+  const noiseW = widthPx - 2 * outerBorder;
+  const noiseH = heightPx - 2 * outerBorder - anchorRegion;
+  const cells = noiseW * noiseH;
+  const reps = Math.floor(cells / CIG_Z_BITS);
+  return { id, perPxMm, finalW: widthPx, finalH: heightPx, outerBorder, whiteBorder, anchorSquare, anchorRegion, noiseW, noiseH, cells, reps };
+}
+
+const CIG_LETTERS = "abcdefghijklmnopqrst".split("");
+// per_px_mm steps 0.046..0.084mm in 0.002mm increments, one per letter —
+// rounding to 3dp guards against float drift (0.046 + 0.002*13 etc.).
+const CIG_SETTINGS: CigSetting[] = CIG_LETTERS.map((letter, i) =>
+  buildCigSetting(letter, Math.round((0.046 + 0.002 * i) * 1000) / 1000),
+);
+
+// How many frames to auto-capture per scan, matching TS's GRID_FRAMES.
+const GRID_FRAMES = 20;
+
+// ─── Extraction — warp a captured frame to the setting's exact grid, Otsu-
+// threshold it, resolve top/bottom orientation, read out the noise-region
+// bits. Pure function (no React state) so it can run in a loop over 20
+// captured frames without touching component state each time. ─────────────
+type ExtractResult = { ok: boolean; message: string; bits?: string; previewCanvas?: HTMLCanvasElement };
+
+function extractGridFromCapture(
+  cv: any, // eslint-disable-line @typescript-eslint/no-explicit-any -- OpenCV.js Mat/etc have no first-party types
+  frameCanvas: HTMLCanvasElement,
+  corners: { tl: Point; tr: Point; br: Point; bl: Point },
+  setting: CigSetting,
+): ExtractResult {
+  const { tl, tr, br, bl } = corners;
+  // Which quad edge is the SHORT (width) side vs the LONG (height) side —
+  // the 2:1 aspect itself disambiguates this regardless of how the marker
+  // happened to be rotated on screen. tl/tr/br/bl already trace the quad's
+  // perimeter in a fixed winding order, so this can only ever produce a
+  // correctly-handed warp or its 180° rotation — never a mirror image. The
+  // 180° case is resolved separately below via the anchor-band contrast test.
+  const tlTrIsWidth = dist(tl, tr) < dist(tl, bl);
+  // Warp to an integer multiple of the true grid size (not directly to
+  // final_w x final_h) so cv.resize's AREA interpolation downsamples
+  // properly — same reasoning as TS's applyPerspective + resize pattern.
+  const SCALE = 8;
+  const warpW = setting.finalW * SCALE, warpH = setting.finalH * SCALE;
+
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  let srcMat: any, srcPts: any, dstPts: any, M: any, warped: any, gray: any, small: any, bin: any;
+  try {
+    const imgData = frameCanvas.getContext('2d')!.getImageData(0, 0, frameCanvas.width, frameCanvas.height);
+    srcMat = cv.matFromImageData(imgData);
+    srcPts = cv.matFromArray(4, 1, cv.CV_32FC2, new Float32Array([tl.x, tl.y, tr.x, tr.y, br.x, br.y, bl.x, bl.y]));
+    const dst = tlTrIsWidth
+      ? [0, 0, warpW, 0, warpW, warpH, 0, warpH]
+      : [0, 0, 0, warpH, warpW, warpH, warpW, 0];
+    dstPts = cv.matFromArray(4, 1, cv.CV_32FC2, new Float32Array(dst));
+    M = cv.getPerspectiveTransform(srcPts, dstPts);
+    warped = new cv.Mat();
+    cv.warpPerspective(srcMat, warped, M, new cv.Size(warpW, warpH));
+
+    gray = new cv.Mat();
+    cv.cvtColor(warped, gray, cv.COLOR_RGBA2GRAY);
+    small = new cv.Mat();
+    cv.resize(gray, small, new cv.Size(setting.finalW, setting.finalH), 0, 0, cv.INTER_AREA);
+    bin = new cv.Mat();
+    // Plain global Otsu, matching the notebook's own decode (no adaptive
+    // thresholding) — see TS's binarizeAndExtract comment for why adaptive
+    // thresholding specifically hollows out solid squares like the anchor.
+    cv.threshold(small, bin, 0, 255, cv.THRESH_BINARY | cv.THRESH_OTSU);
+
+    let previewCanvas: HTMLCanvasElement | undefined;
+    try {
+      const pc = document.createElement('canvas');
+      pc.width = setting.finalW; pc.height = setting.finalH;
+      cv.imshow(pc, bin);
+      previewCanvas = pc;
+    } catch { /* preview is best-effort, never blocks extraction */ }
+
+    // Orientation: does the anchor square look like it's at the TOP or the
+    // BOTTOM of this (still ambiguous) warp? Hard-gated — a wrong 180° guess
+    // would shred every extracted bit and look identical to bad print
+    // quality, so an ambiguous read fails loudly instead of silently picking.
+    const sampleContrast = (bandStartRow: number) => {
+      const sq = setting.anchorSquare, wb = setting.whiteBorder;
+      const cx0 = Math.round((setting.finalW - sq) / 2), cx1 = cx0 + sq;
+      const cy0 = bandStartRow + wb, cy1 = cy0 + sq;
+      let centerSum = 0, centerN = 0;
+      for (let y = cy0; y < cy1; y++) for (let x = cx0; x < cx1; x++) { centerSum += bin.ucharAt(y, x); centerN++; }
+      const mx0 = Math.max(0, cx0 - wb), mx1 = Math.min(setting.finalW, cx1 + wb);
+      const my0 = Math.max(0, cy0 - wb), my1 = Math.min(setting.finalH, cy1 + wb);
+      let marginSum = 0, marginN = 0;
+      for (let y = my0; y < my1; y++) for (let x = mx0; x < mx1; x++) {
+        if (y >= cy0 && y < cy1 && x >= cx0 && x < cx1) continue;
+        marginSum += bin.ucharAt(y, x); marginN++;
+      }
+      const centerMean = centerN ? centerSum / centerN : 0;
+      const marginMean = marginN ? marginSum / marginN : 0;
+      // Large positive = dark center inside a light margin = looks like the anchor square.
+      return marginMean - centerMean;
+    };
+    const topContrast = sampleContrast(setting.outerBorder);
+    const bottomContrast = sampleContrast(setting.finalH - setting.outerBorder - setting.anchorRegion);
+
+    const CONTRAST_MIN = 40;        // out of 255 — must look genuinely square-like
+    const CONTRAST_RATIO_MIN = 1.5; // winner must clearly beat the loser
+    const winnerIsTop = topContrast >= bottomContrast;
+    const winner = winnerIsTop ? topContrast : bottomContrast;
+    const loser = winnerIsTop ? bottomContrast : topContrast;
+    if (winner < CONTRAST_MIN || winner / Math.max(loser, 1) < CONTRAST_RATIO_MIN) {
+      return { ok: false, message: `orientation ambiguous (top=${topContrast.toFixed(0)}, bottom=${bottomContrast.toFixed(0)})`, previewCanvas };
+    }
+    const flip = !winnerIsTop;
+
+    // Read the noise region, row-major, white=1/black=0 (the notebook's own
+    // convention). trueRow/trueCol are canonical coordinates (anchor always
+    // "at the top"); rawRow/rawCol map back into the actual warp, mirrored
+    // if the anchor turned out to be at the bottom.
+    const bits: string[] = [];
+    for (let ry = 0; ry < setting.noiseH; ry++) {
+      for (let rx = 0; rx < setting.noiseW; rx++) {
+        const trueRow = setting.outerBorder + setting.anchorRegion + ry;
+        const trueCol = setting.outerBorder + rx;
+        const rawRow = flip ? setting.finalH - 1 - trueRow : trueRow;
+        const rawCol = flip ? setting.finalW - 1 - trueCol : trueCol;
+        bits.push(bin.ucharAt(rawRow, rawCol) > 128 ? '1' : '0');
+      }
+    }
+    return { ok: true, message: 'extracted', bits: bits.join(''), previewCanvas };
+  } catch (e) {
+    return { ok: false, message: e instanceof Error ? e.message : String(e) };
+  } finally {
+    [srcMat, srcPts, dstPts, M, warped, gray, small, bin].forEach((m) => { try { m?.delete(); } catch { /* already freed */ } });
+  }
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
+
+type Status = "setup" | "capturing" | "processing" | "done" | "error";
+
+type FrameResult = { ok: boolean; ber?: number; mismatches?: number; compared?: number; message: string };
 
 export default function CigarettePocPage() {
   const videoRef = useRef<HTMLVideoElement>(null);
@@ -324,40 +485,33 @@ export default function CigarettePocPage() {
   const animationFrameId = useRef<number | null>(null);
   const isRunning = useRef(false);
   const lastDetectAtRef = useRef(0);
-  const detectTickRef = useRef(0);
   const activeTrackRef = useRef<MediaStreamTrack | null>(null);
-  // Full-VIDEO-resolution (not detection-canvas-scaled) corners of the most
-  // recent live match — captureAndExtract warps the CURRENT frame using
-  // whatever was found on the last tick that had a match, since "Capture &
-  // Extract" is a manual, user-timed action, not tied to a specific tick.
-  const lastMatchCornersRef = useRef<{ tl: Point; tr: Point; br: Point; bl: Point } | null>(null);
+  // Full-video-resolution snapshots + corners, captured as matches are found
+  // during 'capturing'. Processed all at once once GRID_FRAMES is reached.
+  const capturedFramesRef = useRef<Array<{ canvas: HTMLCanvasElement; corners: { tl: Point; tr: Point; br: Point; bl: Point } }>>([]);
 
   const { addLog, logs } = useDebug();
 
-  const [status, setStatus] = useState<"idle" | "capturing" | "error">("idle");
+  const [status, setStatus] = useState<Status>("setup");
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [zoomLevel, setZoomLevel] = useState(1);
   const [zoomRange, setZoomRange] = useState({ min: 1, max: 8 });
-  const [torchOn, setTorchOn] = useState(false);
-  const [torchSupported, setTorchSupported] = useState(false);
-  const [liveStats, setLiveStats] = useState<string>("waiting for first frame…");
   // Same pattern as TS: true from the moment startCamera() is called until
   // onloadedmetadata resolves — guards the guide reticle from showing over a
   // black box during permission-prompt/negotiation.
   const [cameraInitialising, setCameraInitialising] = useState(true);
-  const [hasLiveMatch, setHasLiveMatch] = useState(false);
+  const [capturedCount, setCapturedCount] = useState(0);
 
-  // ─── Extraction (grid read + BER against a pasted ground-truth stream) ────
   const [cvReady, setCvReady] = useState(false);
   const [selectedLetter, setSelectedLetter] = useState("t"); // only 't' is actually in use right now
   const [pastedBits, setPastedBits] = useState("");
-  const [extracting, setExtracting] = useState(false);
-  const [extractionResult, setExtractionResult] = useState<{
-    ok: boolean; message: string; extractedBits?: string; ber?: number;
-    mismatches?: number; comparedLength?: number; previewUrl?: string;
-  } | null>(null);
-  const extractionPreviewRef = useRef<HTMLCanvasElement>(null);
+  const [frameResults, setFrameResults] = useState<FrameResult[]>([]);
+  const [avgBer, setAvgBer] = useState<number | null>(null);
+  const [previewUrl, setPreviewUrl] = useState<string | null>(null);
 
+  // OpenCV loads once, unconditionally, in the background — same pattern as
+  // TS — so it's ready by the time the first capture batch finishes, without
+  // making the user wait for an ~8MB WASM load before the camera even opens.
   useEffect(() => {
     if (window.cv?.Mat) { setCvReady(true); addLog('[CIG] OpenCV already loaded'); return; }
     addLog('[CIG] loading OpenCV…');
@@ -377,6 +531,10 @@ export default function CigarettePocPage() {
   const startCamera = async () => {
     setErrorMsg(null);
     setCameraInitialising(true);
+    // Release any previous stream before opening a new one — matters for
+    // repeated Start/Scan-Again presses, otherwise the old stream never lets
+    // go of the hardware and the next getUserMedia can fail outright.
+    activeTrackRef.current?.stop();
     try {
       addLog('[CIG] requesting camera (1080x1080 ideal)…');
       const stream = await navigator.mediaDevices.getUserMedia({
@@ -395,8 +553,7 @@ export default function CigarettePocPage() {
           setZoomRange({ min: caps.zoom.min ?? 1, max: caps.zoom.max ?? 8 });
           setZoomLevel(caps.zoom.min ?? 1);
         }
-        setTorchSupported(!!caps?.torch);
-        addLog(`[CIG] video ready (${video.videoWidth}x${video.videoHeight}), zoom cap=${JSON.stringify(caps?.zoom)}, torch=${!!caps?.torch}`);
+        addLog(`[CIG] video ready (${video.videoWidth}x${video.videoHeight}), zoom cap=${JSON.stringify(caps?.zoom)}`);
         if (!detectionCanvasRef.current) {
           const dc = document.createElement('canvas');
           detectionCanvasRef.current = dc;
@@ -416,12 +573,19 @@ export default function CigarettePocPage() {
     }
   };
 
-  // Camera always on, per TS's pattern — no "Start Camera" gate. This page
-  // exists purely to test detection, so get straight to it on load.
-  useEffect(() => {
+  const handleStartScanning = () => {
+    capturedFramesRef.current = [];
+    setCapturedCount(0);
+    setFrameResults([]);
+    setAvgBer(null);
+    setPreviewUrl(null);
+    // Set immediately (not left to startCamera's own later setStatus call)
+    // so the camera box — and its "Initialising camera..." overlay — is
+    // visible right away, instead of showing nothing during the negotiation
+    // window while getUserMedia resolves.
+    setStatus('capturing');
     startCamera();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  };
 
   const handleZoomChange = (val: number) => {
     setZoomLevel(val);
@@ -430,168 +594,52 @@ export default function CigarettePocPage() {
     track.applyConstraints({ advanced: [{ zoom: val } as unknown as Record<string, unknown>] }).catch(() => {});
   };
 
-  const handleTorchToggle = () => {
-    const track = activeTrackRef.current;
-    if (!track) return;
-    const next = !torchOn;
-    track.applyConstraints({ advanced: [{ torch: next } as unknown as Record<string, unknown>] })
-      .then(() => setTorchOn(next))
-      .catch((e) => addLog(`[CIG] torch toggle failed: ${e instanceof Error ? e.message : String(e)}`));
-  };
-
-  // Manual, one-shot: warp the CURRENT frame using the last live match's
-  // corners, extract the noise-region bit grid, compare against the pasted
-  // ground truth. Deliberately not automatic-on-first-match — grabbing
-  // whatever frame happened to be live the instant a match first appears
-  // risks capturing a transiently blurry frame; letting the user time the
-  // press (once the green overlay looks stable) gives them control over
-  // focus/lighting/hold-steadiness instead.
-  const captureAndExtract = () => {
-    const video = videoRef.current;
-    const corners = lastMatchCornersRef.current;
+  // Runs once all GRID_FRAMES have been captured — warps + extracts each one
+  // independently and compares against the pasted ground truth, so per-frame
+  // variance (not just a single lucky/unlucky shot) is visible in the result.
+  const processCapturedFrames = async () => {
     const cv = window.cv;
-    if (!video || !corners || !cv?.Mat) {
-      setExtractionResult({ ok: false, message: 'No live match to capture, or OpenCV not ready yet.' });
+    const setting = CIG_SETTINGS.find((s) => s.id === selectedLetter);
+    const ground = pastedBits.replace(/[^01]/g, '');
+    if (!setting || !cv?.Mat) {
+      addLog('[CIG] cannot process — OpenCV not ready or setting missing');
+      setStatus('done');
       return;
     }
-    const setting = CIG_SETTINGS.find((s) => s.id === selectedLetter);
-    if (!setting) return;
-    setExtracting(true);
-    addLog(`[CIG] extracting setting ${setting.id}: final=${setting.finalW}x${setting.finalH}, anchorRegion=${setting.anchorRegion}, noise=${setting.noiseW}x${setting.noiseH}, expected bits=${setting.cells}`);
+    addLog(`[CIG] processing ${capturedFramesRef.current.length} captured frames, setting=${setting.id}, ground-truth length=${ground.length || '(none pasted)'}`);
 
-    const frameCanvas = document.createElement('canvas');
-    frameCanvas.width = video.videoWidth;
-    frameCanvas.height = video.videoHeight;
-    frameCanvas.getContext('2d')!.drawImage(video, 0, 0);
+    const results: FrameResult[] = [];
+    let firstPreviewUrl: string | null = null;
+    let berSum = 0, berCount = 0;
 
-    const { tl, tr, br, bl } = corners;
-    // Which quad edge is the SHORT (width) side vs the LONG (height) side —
-    // the 2:1 aspect itself disambiguates this regardless of how the marker
-    // happened to be rotated on screen. tl/tr/br/bl already trace the quad's
-    // perimeter in a fixed winding order (see the Component corner-extraction
-    // comment above), so this can only ever produce a correctly-handed warp
-    // or its 180° rotation — never a mirror image. The 180° case is resolved
-    // separately below via the anchor-band contrast test.
-    const tlTrIsWidth = dist(tl, tr) < dist(tl, bl);
-    // Warp to an integer multiple of the true grid size (not directly to
-    // final_w x final_h) so cv.resize's AREA interpolation downsamples
-    // properly — same reasoning as TS's applyPerspective + resize pattern.
-    const SCALE = 8;
-    const warpW = setting.finalW * SCALE, warpH = setting.finalH * SCALE;
+    for (let i = 0; i < capturedFramesRef.current.length; i++) {
+      const { canvas, corners } = capturedFramesRef.current[i];
+      const r = extractGridFromCapture(cv, canvas, corners, setting);
+      if (r.previewCanvas && !firstPreviewUrl) firstPreviewUrl = r.previewCanvas.toDataURL();
 
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any -- OpenCV.js Mat objects
-    let srcMat: any, srcPts: any, dstPts: any, M: any, warped: any, gray: any, small: any, bin: any;
-    try {
-      const imgData = frameCanvas.getContext('2d')!.getImageData(0, 0, frameCanvas.width, frameCanvas.height);
-      srcMat = cv.matFromImageData(imgData);
-      srcPts = cv.matFromArray(4, 1, cv.CV_32FC2, new Float32Array([tl.x, tl.y, tr.x, tr.y, br.x, br.y, bl.x, bl.y]));
-      const dst = tlTrIsWidth
-        ? [0, 0, warpW, 0, warpW, warpH, 0, warpH]
-        : [0, 0, 0, warpH, warpW, warpH, warpW, 0];
-      dstPts = cv.matFromArray(4, 1, cv.CV_32FC2, new Float32Array(dst));
-      M = cv.getPerspectiveTransform(srcPts, dstPts);
-      warped = new cv.Mat();
-      cv.warpPerspective(srcMat, warped, M, new cv.Size(warpW, warpH));
-
-      gray = new cv.Mat();
-      cv.cvtColor(warped, gray, cv.COLOR_RGBA2GRAY);
-      small = new cv.Mat();
-      cv.resize(gray, small, new cv.Size(setting.finalW, setting.finalH), 0, 0, cv.INTER_AREA);
-      bin = new cv.Mat();
-      // Plain global Otsu, matching the notebook's own decode (no adaptive
-      // thresholding) — see TS's binarizeAndExtract comment for why adaptive
-      // thresholding specifically hollows out solid squares like the anchor.
-      cv.threshold(small, bin, 0, 255, cv.THRESH_BINARY | cv.THRESH_OTSU);
-
-      if (extractionPreviewRef.current) {
-        extractionPreviewRef.current.width = setting.finalW;
-        extractionPreviewRef.current.height = setting.finalH;
-        cv.imshow(extractionPreviewRef.current, bin);
+      if (!r.ok || !r.bits) {
+        results.push({ ok: false, message: r.message });
+        addLog(`[CIG] frame ${i + 1}: FAILED — ${r.message}`);
+        continue;
       }
-
-      // Orientation: does the anchor square look like it's at the TOP or the
-      // BOTTOM of this (still ambiguous) warp? Hard-gated per the advisor's
-      // recommendation — a wrong 180° guess would shred every extracted bit
-      // and look exactly like "bad print quality" instead of an orientation
-      // bug, so an ambiguous read fails loudly instead of silently picking.
-      const sampleContrast = (bandStartRow: number) => {
-        const sq = setting.anchorSquare, wb = setting.whiteBorder;
-        const cx0 = Math.round((setting.finalW - sq) / 2), cx1 = cx0 + sq;
-        const cy0 = bandStartRow + wb, cy1 = cy0 + sq;
-        let centerSum = 0, centerN = 0;
-        for (let y = cy0; y < cy1; y++) for (let x = cx0; x < cx1; x++) { centerSum += bin.ucharAt(y, x); centerN++; }
-        const mx0 = Math.max(0, cx0 - wb), mx1 = Math.min(setting.finalW, cx1 + wb);
-        const my0 = Math.max(0, cy0 - wb), my1 = Math.min(setting.finalH, cy1 + wb);
-        let marginSum = 0, marginN = 0;
-        for (let y = my0; y < my1; y++) for (let x = mx0; x < mx1; x++) {
-          if (y >= cy0 && y < cy1 && x >= cx0 && x < cx1) continue;
-          marginSum += bin.ucharAt(y, x); marginN++;
-        }
-        const centerMean = centerN ? centerSum / centerN : 0;
-        const marginMean = marginN ? marginSum / marginN : 0;
-        // Large positive = dark center inside a light margin = looks like the anchor square.
-        return marginMean - centerMean;
-      };
-      const topContrast = sampleContrast(setting.outerBorder);
-      const bottomContrast = sampleContrast(setting.finalH - setting.outerBorder - setting.anchorRegion);
-
-      const CONTRAST_MIN = 40;      // out of 255 — must look genuinely square-like
-      const CONTRAST_RATIO_MIN = 1.5; // winner must clearly beat the loser
-      const winnerIsTop = topContrast >= bottomContrast;
-      const winner = winnerIsTop ? topContrast : bottomContrast;
-      const loser = winnerIsTop ? bottomContrast : topContrast;
-      if (winner < CONTRAST_MIN || winner / Math.max(loser, 1) < CONTRAST_RATIO_MIN) {
-        addLog(`[CIG] extraction FAILED: orientation ambiguous (top=${topContrast.toFixed(1)}, bottom=${bottomContrast.toFixed(1)})`);
-        setExtractionResult({ ok: false, message: `Orientation ambiguous (top contrast=${topContrast.toFixed(0)}, bottom contrast=${bottomContrast.toFixed(0)}). Recapture with the marker more clearly in frame.` });
-        return;
-      }
-      const flip = !winnerIsTop;
-      addLog(`[CIG] orientation: top=${topContrast.toFixed(1)} bottom=${bottomContrast.toFixed(1)} → ${flip ? 'flipping 180°' : 'no flip needed'}`);
-
-      // Read the noise region, row-major, white=1/black=0 (the notebook's own
-      // convention). trueRow/trueCol are canonical coordinates (anchor always
-      // "at the top"); rawRow/rawCol map back into the actual warp, mirrored
-      // if the anchor turned out to be at the bottom.
-      const bits: string[] = [];
-      for (let ry = 0; ry < setting.noiseH; ry++) {
-        for (let rx = 0; rx < setting.noiseW; rx++) {
-          const trueRow = setting.outerBorder + setting.anchorRegion + ry;
-          const trueCol = setting.outerBorder + rx;
-          const rawRow = flip ? setting.finalH - 1 - trueRow : trueRow;
-          const rawCol = flip ? setting.finalW - 1 - trueCol : trueCol;
-          const v = bin.ucharAt(rawRow, rawCol);
-          bits.push(v > 128 ? '1' : '0');
-        }
-      }
-      const extractedBits = bits.join('');
-
-      const ground = pastedBits.replace(/[^01]/g, '');
       if (!ground) {
-        addLog(`[CIG] extracted ${extractedBits.length} bits, no ground-truth stream pasted — showing extraction only`);
-        setExtractionResult({ ok: true, message: 'Extracted (no ground-truth pasted, so no BER).', extractedBits });
-        return;
+        results.push({ ok: true, message: `extracted ${r.bits.length} bits (no ground truth pasted)` });
+        continue;
       }
-      const comparedLength = Math.min(extractedBits.length, ground.length);
+      const compared = Math.min(r.bits.length, ground.length);
       let mismatches = 0;
-      for (let i = 0; i < comparedLength; i++) if (extractedBits[i] !== ground[i]) mismatches++;
-      const ber = (mismatches / comparedLength) * 100;
-      const lengthWarning = extractedBits.length !== ground.length
-        ? ` (LENGTH MISMATCH: extracted ${extractedBits.length}, pasted ${ground.length} — check the selected letter)`
-        : '';
-      addLog(`[CIG] BER=${ber.toFixed(2)}% (${mismatches}/${comparedLength} mismatched)${lengthWarning}`);
-      setExtractionResult({
-        ok: true,
-        message: `BER ${ber.toFixed(2)}% (${mismatches}/${comparedLength} bits mismatched)${lengthWarning}`,
-        extractedBits, ber, mismatches, comparedLength,
-      });
-    } catch (e) {
-      const msg = e instanceof Error ? e.message : String(e);
-      addLog(`[CIG] extraction threw: ${msg}`);
-      setExtractionResult({ ok: false, message: `Extraction failed: ${msg}` });
-    } finally {
-      [srcMat, srcPts, dstPts, M, warped, gray, small, bin].forEach((m) => { try { m?.delete(); } catch { /* already freed */ } });
-      setExtracting(false);
+      for (let b = 0; b < compared; b++) if (r.bits[b] !== ground[b]) mismatches++;
+      const ber = (mismatches / compared) * 100;
+      berSum += ber; berCount++;
+      const lengthNote = r.bits.length !== ground.length ? ` (length mismatch: extracted ${r.bits.length}, pasted ${ground.length})` : '';
+      results.push({ ok: true, ber, mismatches, compared, message: `BER ${ber.toFixed(2)}%${lengthNote}` });
+      addLog(`[CIG] frame ${i + 1}: BER=${ber.toFixed(2)}% (${mismatches}/${compared})${lengthNote}`);
     }
+
+    setFrameResults(results);
+    setPreviewUrl(firstPreviewUrl);
+    setAvgBer(berCount > 0 ? berSum / berCount : null);
+    setStatus('done');
   };
 
   const loop = () => {
@@ -620,9 +668,6 @@ export default function CigarettePocPage() {
     const buffers = ensureVanillaBuffers(vanillaBuffersRef, detW, detH);
     const result = detectMarker(imageData, buffers);
 
-    // Overlay: full match in green, best outer-aspect candidate (no inner
-    // match yet) in yellow — the yellow case is what tells you "getting
-    // close, tune the inner-ratio tolerance" vs "nowhere close at all".
     if (overlayCanvas.width !== video.videoWidth || overlayCanvas.height !== video.videoHeight) {
       overlayCanvas.width = video.videoWidth;
       overlayCanvas.height = video.videoHeight;
@@ -630,45 +675,53 @@ export default function CigarettePocPage() {
     const octx = overlayCanvas.getContext('2d')!;
     octx.clearRect(0, 0, overlayCanvas.width, overlayCanvas.height);
     const scaleUp = 1 / detScale;
-    const drawQuad = (c: Component, color: string) => {
-      octx.strokeStyle = color;
-      octx.lineWidth = 3;
-      octx.beginPath();
-      octx.moveTo(c.tl.x * scaleUp, c.tl.y * scaleUp);
-      octx.lineTo(c.tr.x * scaleUp, c.tr.y * scaleUp);
-      octx.lineTo(c.br.x * scaleUp, c.br.y * scaleUp);
-      octx.lineTo(c.bl.x * scaleUp, c.bl.y * scaleUp);
-      octx.closePath();
-      octx.stroke();
-    };
-    if (result.match) {
-      drawQuad(result.match.outer, '#1CE882');
-      drawQuad(result.match.inner, '#1CE882');
-      // Stored in FULL VIDEO-resolution space (scaleUp, not detection-canvas
-      // space) — captureAndExtract works against a fresh full-res capture of
-      // the CURRENT frame, not the (smaller) detection canvas.
-      const o = result.match.outer;
-      lastMatchCornersRef.current = {
-        tl: { x: o.tl.x * scaleUp, y: o.tl.y * scaleUp },
-        tr: { x: o.tr.x * scaleUp, y: o.tr.y * scaleUp },
-        br: { x: o.br.x * scaleUp, y: o.br.y * scaleUp },
-        bl: { x: o.bl.x * scaleUp, y: o.bl.y * scaleUp },
-      };
-      setHasLiveMatch(true);
-    } else if (result.bestOuterCandidate) {
-      drawQuad(result.bestOuterCandidate.outer, '#FFD400');
-      setHasLiveMatch(false);
-    } else {
-      setHasLiveMatch(false);
-    }
 
-    detectTickRef.current++;
-    const statsLine = result.match
-      ? `MATCH — outer aspect=${result.match.outerAspect.toFixed(2)} inner ratio=${result.match.innerRatio.toFixed(2)}`
-      : `no match — components=${result.componentCount}, best outer aspect=${result.bestOuterCandidate?.aspect.toFixed(2) ?? '—'} (target ${OUTER_ASPECT_TARGET}), best inner ratio tried=${result.bestInnerRatioTried?.toFixed(2) ?? '—'} (target ${INNER_RATIO_TARGET.toFixed(2)})`;
-    setLiveStats(statsLine);
-    if (result.match || detectTickRef.current % 25 === 0) {
-      addLog(`[CIG] ${statsLine}`);
+    // Only a confirmed match ever draws an outline now — the earlier
+    // "closest candidate" overlay (yellow, shown even with no full match)
+    // was exactly what was drawing outlines on background clutter, since it
+    // had no border-ring gate at all.
+    if (result.match) {
+      const drawQuad = (c: Component) => {
+        octx.strokeStyle = '#1CE882';
+        octx.lineWidth = 3;
+        octx.beginPath();
+        octx.moveTo(c.tl.x * scaleUp, c.tl.y * scaleUp);
+        octx.lineTo(c.tr.x * scaleUp, c.tr.y * scaleUp);
+        octx.lineTo(c.br.x * scaleUp, c.br.y * scaleUp);
+        octx.lineTo(c.bl.x * scaleUp, c.bl.y * scaleUp);
+        octx.closePath();
+        octx.stroke();
+      };
+      drawQuad(result.match.outer);
+      drawQuad(result.match.inner);
+      addLog(`[CIG] MATCH — outer aspect=${result.match.outerAspect.toFixed(2)} inner ratio=${result.match.innerRatio.toFixed(2)}`);
+
+      if (capturedFramesRef.current.length < GRID_FRAMES) {
+        // Snapshot the FULL video frame now — the pixel content has to be
+        // captured at this exact tick, not re-derived from a later frame.
+        const snap = document.createElement('canvas');
+        snap.width = video.videoWidth; snap.height = video.videoHeight;
+        snap.getContext('2d')!.drawImage(video, 0, 0);
+        const o = result.match.outer;
+        capturedFramesRef.current.push({
+          canvas: snap,
+          corners: {
+            tl: { x: o.tl.x * scaleUp, y: o.tl.y * scaleUp },
+            tr: { x: o.tr.x * scaleUp, y: o.tr.y * scaleUp },
+            br: { x: o.br.x * scaleUp, y: o.br.y * scaleUp },
+            bl: { x: o.bl.x * scaleUp, y: o.bl.y * scaleUp },
+          },
+        });
+        setCapturedCount(capturedFramesRef.current.length);
+        addLog(`[CIG] captured frame ${capturedFramesRef.current.length}/${GRID_FRAMES}`);
+
+        if (capturedFramesRef.current.length >= GRID_FRAMES) {
+          isRunning.current = false;
+          setStatus('processing');
+          processCapturedFrames();
+          return;
+        }
+      }
     }
 
     animationFrameId.current = requestAnimationFrame(loop);
@@ -694,104 +747,14 @@ export default function CigarettePocPage() {
           <p className="text-h1 font-bold text-black">Cigarette Marker POC</p>
         </div>
 
-        <div className="text-center mb-6 mt-4">
-          <p className="text-body text-black px-4">
-            Fit the marker in the green frame<br />and keep it in focus
-          </p>
-        </div>
-
-        {/* video/canvas are ALWAYS mounted (not conditional on status) —
-            startCamera needs videoRef.current to exist the moment it's
-            called, before status has changed to 'capturing'. Conditionally
-            rendering this on status was a real chicken-and-egg bug: the
-            element didn't exist yet, so startCamera's `if (!video) return;`
-            guard silently no-opped with no error and no log. Visibility is
-            controlled with CSS instead — same reasoning as TS. */}
-        <div className="relative w-fit mx-auto z-50 rounded-2xl overflow-hidden bg-black shadow-lg">
-          <video ref={videoRef} className="w-96 h-96 object-cover" autoPlay playsInline muted />
-          <canvas ref={overlayRef} className="absolute top-0 left-0 w-full h-full pointer-events-none z-20" />
-
-          {status === 'error' && (
-            <div className="absolute inset-0 z-40 flex flex-col items-center justify-center gap-3 px-5 py-6 text-center bg-[#f2f2f2]">
-              <p className="text-h2 font-bold text-black">Camera Not Accessible</p>
-              <p className="text-body text-black">{errorMsg}</p>
-              <button onClick={startCamera} className="mt-2 px-6 py-2 bg-black text-white rounded-full text-btn font-medium">Retry</button>
-            </div>
-          )}
-          {status !== 'error' && cameraInitialising && (
-            <div className="absolute inset-0 z-10 flex items-center justify-center bg-[#f2f2f2]">
-              <p className="text-gray-400 text-body">Initialising camera...</p>
-            </div>
-          )}
-          {status === 'capturing' && !cameraInitialising && (
-            <div className="absolute top-1/2 left-1/2 pointer-events-none z-10"
-              style={{ width: `${guideWidthPx}px`, height: `${guideHeightPx}px`, transform: 'translate(-50%,-50%)' }}>
-              <div className="absolute top-0 left-0 w-6 h-6 border-t-4 border-l-4 border-[#1CE882] rounded-tl-md" />
-              <div className="absolute top-0 right-0 w-6 h-6 border-t-4 border-r-4 border-[#1CE882] rounded-tr-md" />
-              <div className="absolute bottom-0 left-0 w-6 h-6 border-b-4 border-l-4 border-[#1CE882] rounded-bl-md" />
-              <div className="absolute bottom-0 right-0 w-6 h-6 border-b-4 border-r-4 border-[#1CE882] rounded-br-md" />
-            </div>
-          )}
-        </div>
-
-        {status === 'capturing' && (
-          <p className="text-ref font-mono text-black bg-gray-100 rounded-lg px-3 py-2 mt-3 text-center">
-            {liveStats}
-          </p>
-        )}
-
-        {zoomRange.max > zoomRange.min && status !== 'error' && (
-          <div className="mt-3 px-1">
-            <div className="flex items-center gap-3">
-              <span className="text-xs text-gray-500 w-10">Zoom</span>
-              <input
-                type="range"
-                min={zoomRange.min} max={zoomRange.max} step={0.1}
-                value={zoomLevel}
-                onChange={(e) => handleZoomChange(Number(e.target.value))}
-                className="flex-1 accent-blue-600"
-              />
-              <span className="text-xs font-mono text-gray-700 w-10 text-right">{zoomLevel.toFixed(1)}×</span>
-            </div>
-            {torchSupported && (
-              <button onClick={handleTorchToggle} className="mt-2 px-4 py-2 bg-gray-800 text-white rounded-full text-ref font-medium block mx-auto">
-                {torchOn ? 'Torch: ON' : 'Torch: OFF'}
-              </button>
-            )}
-          </div>
-        )}
-
-        {/* Debug panel — no isDebug gate; this whole page IS the debug tool,
-            so hiding it behind TS's usual 5-tap+password unlock would just
-            be friction for zero benefit here. */}
-        <div className="mt-6 space-y-4 border-t-2 border-dashed border-gray-400 pt-4">
-          <p className="text-xs font-bold text-black uppercase tracking-widest text-center">
-            Debug panel
-          </p>
-
-          <div className="bg-white rounded-xl p-3 shadow-sm border border-gray-200 space-y-1">
-            <p className="text-xs font-medium text-black">Status: <span className="font-mono">{status}</span></p>
-            <p className="text-xs font-medium text-black">Target shape: {OUTER_ASPECT_TARGET}:1 rectangle, inner square ≈ {INNER_RATIO_TARGET.toFixed(2)}× short side</p>
-            <p className="text-xs font-medium text-black">OpenCV: <span className="font-mono">{cvReady ? 'ready' : 'loading…'}</span></p>
-            {status === 'error' && errorMsg && (
-              <p className="text-xs font-medium text-red-600">Error detail: {errorMsg}</p>
-            )}
-          </div>
-
-          {/* Extraction — letter selector + pasted ground-truth stream +
-              manual capture, per the colleague's request: select the grid
-              size letter, paste the binary stream the backend's generation
-              app exposes (via its new copy button) for that letter, then
-              extract the actual grid from a captured frame and compare
-              against it to get a real BER number on printed material. */}
-          <div className="bg-white rounded-xl p-3 shadow-sm border border-gray-200 space-y-2">
-            <p className="text-xs font-bold text-black">Extraction (BER against pasted ground truth)</p>
-            <label className="flex items-center gap-2">
-              <span className="text-[10px] text-gray-500 w-16 shrink-0">Setting</span>
+        {status === 'setup' && (
+          <div className="mt-6 space-y-4">
+            <div>
+              <p className="text-body font-semibold text-black mb-2">Grid setting</p>
               <select
                 value={selectedLetter}
                 onChange={(e) => setSelectedLetter(e.target.value)}
-                className="flex-1 text-xs border border-gray-300 rounded px-2 py-1 text-black"
+                className="w-full appearance-none bg-white border border-gray-300 rounded-2xl px-4 py-4 text-black text-body"
               >
                 {CIG_SETTINGS.map((s) => (
                   <option key={s.id} value={s.id}>
@@ -799,40 +762,152 @@ export default function CigarettePocPage() {
                   </option>
                 ))}
               </select>
-            </label>
-            <label className="block">
-              <span className="text-[10px] text-gray-500 block mb-0.5">
-                Ground-truth binary stream (paste from the generation app&apos;s copy button)
-              </span>
+            </div>
+            <div>
+              <p className="text-body font-semibold text-black mb-2">Ground-truth binary stream</p>
               <textarea
                 value={pastedBits}
                 onChange={(e) => setPastedBits(e.target.value)}
-                placeholder="0110101..."
-                className="w-full h-16 text-[10px] font-mono border border-gray-300 rounded px-2 py-1 text-black resize-none"
+                placeholder="Paste from the generation app's copy button (optional — leave blank to test detection only)"
+                className="w-full h-24 border border-gray-300 rounded-2xl px-4 py-3 text-black text-ref font-mono resize-none"
               />
-            </label>
+            </div>
             <button
-              onClick={captureAndExtract}
-              disabled={!hasLiveMatch || !cvReady || extracting}
-              className="w-full px-4 py-2 bg-black text-white rounded-full text-xs font-medium disabled:opacity-40 disabled:cursor-not-allowed"
+              onClick={handleStartScanning}
+              className="w-full py-4 bg-black text-white rounded-full font-medium text-btn"
             >
-              {extracting ? 'Extracting…' : !cvReady ? 'Waiting for OpenCV…' : !hasLiveMatch ? 'Waiting for a live match…' : 'Capture & Extract'}
+              Start Scanning
             </button>
-            {extractionResult && (
-              <div className={`rounded-lg p-2 text-xs font-medium ${
-                !extractionResult.ok ? 'bg-red-50 text-red-700'
-                  : extractionResult.ber !== undefined ? 'bg-green-50 text-green-800'
-                  : 'bg-blue-50 text-blue-800'
-              }`}>
-                {extractionResult.message}
+          </div>
+        )}
+
+        {/* video/canvas are ALWAYS mounted (never conditionally rendered) —
+            startCamera() needs videoRef.current to exist the instant "Start
+            Scanning" is clicked, before status has changed away from
+            'setup'. Conditionally rendering this on status was a real
+            chicken-and-egg bug hit once already on this exact page: the
+            element didn't exist yet, so startCamera's `if (!video) return;`
+            guard silently no-opped with no error and no log. CSS `hidden`
+            (display:none) keeps the DOM node — and videoRef.current — alive
+            the whole time; only visibility toggles, never mounting. */}
+        <div className={status === 'capturing' || status === 'processing' ? '' : 'hidden'}>
+          <div className="text-center mb-6 mt-4">
+            <p className="text-body text-black px-4">
+              Fit the marker in the green frame<br />and keep it in focus
+            </p>
+          </div>
+
+          <div className="relative w-fit mx-auto z-50 rounded-2xl overflow-hidden bg-black shadow-lg">
+            <video ref={videoRef} className="w-96 h-96 object-cover" autoPlay playsInline muted />
+            <canvas ref={overlayRef} className="absolute top-0 left-0 w-full h-full pointer-events-none z-20" />
+
+            {cameraInitialising && (
+              <div className="absolute inset-0 z-10 flex items-center justify-center bg-[#f2f2f2]">
+                <p className="text-gray-400 text-body">Initialising camera...</p>
               </div>
             )}
-            <div>
-              <span className="text-[10px] text-gray-500 block mb-1">
-                Extracted grid preview (thresholded, full frame incl. border + anchor)
-              </span>
-              <canvas ref={extractionPreviewRef} className="w-full border border-gray-200 rounded" style={{ imageRendering: 'pixelated' }} />
+            {!cameraInitialising && status === 'capturing' && (
+              <div className="absolute top-1/2 left-1/2 pointer-events-none z-10"
+                style={{ width: `${guideWidthPx}px`, height: `${guideHeightPx}px`, transform: 'translate(-50%,-50%)' }}>
+                <div className="absolute top-0 left-0 w-6 h-6 border-t-4 border-l-4 border-[#1CE882] rounded-tl-md" />
+                <div className="absolute top-0 right-0 w-6 h-6 border-t-4 border-r-4 border-[#1CE882] rounded-tr-md" />
+                <div className="absolute bottom-0 left-0 w-6 h-6 border-b-4 border-l-4 border-[#1CE882] rounded-bl-md" />
+                <div className="absolute bottom-0 right-0 w-6 h-6 border-b-4 border-r-4 border-[#1CE882] rounded-br-md" />
+              </div>
+            )}
+            {status === 'processing' && (
+              <div className="absolute inset-0 z-30 flex flex-col items-center justify-center bg-[#f2f2f2] gap-3">
+                <Loader className="w-10 h-10 animate-spin text-gray-400" />
+                <p className="text-body font-medium text-black text-center">Processing {GRID_FRAMES} frames…</p>
+              </div>
+            )}
+          </div>
+
+          {status === 'capturing' && (
+            <p className="text-body font-medium text-black bg-gray-100 rounded-lg px-3 py-2 mt-3 text-center">
+              Captured {capturedCount}/{GRID_FRAMES}
+            </p>
+          )}
+
+          {zoomRange.max > zoomRange.min && (
+            <div className="mt-3 px-1">
+              <div className="flex items-center gap-3">
+                <span className="text-xs text-gray-500 w-10">Zoom</span>
+                <input
+                  type="range"
+                  min={zoomRange.min} max={zoomRange.max} step={0.1}
+                  value={zoomLevel}
+                  onChange={(e) => handleZoomChange(Number(e.target.value))}
+                  className="flex-1 accent-blue-600"
+                />
+                <span className="text-xs font-mono text-gray-700 w-10 text-right">{zoomLevel.toFixed(1)}×</span>
+              </div>
             </div>
+          )}
+        </div>
+
+        {status === 'error' && (
+          <div className="mt-6 text-center">
+            <p className="text-h2 font-bold text-black mb-2">Camera Not Accessible</p>
+            <p className="text-body text-black">{errorMsg}</p>
+            <button onClick={startCamera} className="mt-4 px-6 py-2 bg-black text-white rounded-full text-btn font-medium">Retry</button>
+          </div>
+        )}
+
+        {status === 'done' && (
+          <div className="mt-4 space-y-4">
+            <div className="bg-white rounded-2xl p-4 shadow-sm border border-gray-200 text-center">
+              {avgBer !== null ? (
+                <>
+                  <p className="text-ref text-gray-500 mb-1">
+                    Average BER across {frameResults.filter((r) => r.ber !== undefined).length} of {GRID_FRAMES} frames
+                  </p>
+                  <p className="text-3xl font-bold text-black">{avgBer.toFixed(2)}%</p>
+                </>
+              ) : (
+                <p className="text-body text-black">No ground truth pasted — extraction-only results below</p>
+              )}
+            </div>
+
+            {previewUrl && (
+              <div className="bg-white rounded-xl p-3 shadow-sm border border-gray-200">
+                <p className="text-xs font-bold text-gray-500 mb-2">Extracted grid preview (frame 1)</p>
+                {/* eslint-disable-next-line @next/next/no-img-element */}
+                <img src={previewUrl} alt="extracted grid" className="w-full border border-gray-100 rounded" style={{ imageRendering: 'pixelated' }} />
+              </div>
+            )}
+
+            <div className="bg-white rounded-xl p-3 shadow-sm border border-gray-200">
+              <p className="text-xs font-bold text-gray-500 mb-2">Per-frame results</p>
+              <div className="space-y-1">
+                {frameResults.map((r, i) => (
+                  <p key={i} className="text-xs font-mono text-black">
+                    Frame {i + 1}: {r.ok ? r.message : `FAILED — ${r.message}`}
+                  </p>
+                ))}
+              </div>
+            </div>
+
+            <button onClick={handleStartScanning} className="w-full py-4 bg-black text-white rounded-full font-medium text-btn">
+              Scan Again
+            </button>
+          </div>
+        )}
+
+        {/* Debug panel — no isDebug gate; this whole page IS the debug tool.
+            Trimmed to just status + logs now that letter/ground-truth live
+            on the setup screen and results have their own screen. */}
+        <div className="mt-6 space-y-4 border-t-2 border-dashed border-gray-400 pt-4">
+          <p className="text-xs font-bold text-black uppercase tracking-widest text-center">
+            Debug panel
+          </p>
+
+          <div className="bg-white rounded-xl p-3 shadow-sm border border-gray-200 space-y-1">
+            <p className="text-xs font-medium text-black">Status: <span className="font-mono">{status}</span></p>
+            <p className="text-xs font-medium text-black">OpenCV: <span className="font-mono">{cvReady ? 'ready' : 'loading…'}</span></p>
+            {status === 'error' && errorMsg && (
+              <p className="text-xs font-medium text-red-600">Error detail: {errorMsg}</p>
+            )}
           </div>
 
           <div className="bg-gray-900 rounded-xl p-3 shadow-sm border border-gray-200">
