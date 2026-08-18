@@ -90,6 +90,16 @@ const QRScanner = () => {
   // Debounces track.onmute — see applyDesiredConstraints's comment for why
   // mute alone must not be treated as a hard failure.
   const muteGraceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  // Guards against a stream that opens successfully but never fires
+  // onloadedmetadata (e.g. genuinely open in another tab/app) — mirrors TS
+  // Fingerprint's STREAM_START_TIMEOUT_MS. Visibility-aware: a BACKGROUNDED
+  // tab's video legitimately never decodes frames until it's foregrounded
+  // again (confirmed on a real device — onloadedmetadata fired ~100ms after
+  // a visibilitychange-to-visible, having sat idle for 10+ seconds while
+  // backgrounded beforehand), so the countdown only runs while the tab is
+  // actually visible — see setupCamera.
+  const streamStartTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const STREAM_START_TIMEOUT_MS = 3000;
 
   const zxingWasmLib = useRef<typeof window.ZXingWASM | null>(null);
   const openCVLoadedRef = useRef(false);
@@ -642,9 +652,47 @@ const QRScanner = () => {
       if (!video) return;
       video.srcObject = mediaStream;
 
+      // Only ever fails after a full, UNINTERRUPTED 3s of the tab being
+      // genuinely visible with no onloadedmetadata — never counts time
+      // spent backgrounded. Cancels the countdown the instant the tab goes
+      // hidden (not just skips re-arming), so a timer that was already
+      // ticking before a background dip can never fire on stale elapsed
+      // time once we're back — that gap would have broken the ordinary
+      // "minimize and reopen → camera just works" recovery real devices
+      // rely on, which must keep working exactly as before.
+      let metadataSettled = false;
+      const clearStreamStartTimeout = () => {
+        if (streamStartTimeoutRef.current) { clearTimeout(streamStartTimeoutRef.current); streamStartTimeoutRef.current = null; }
+      };
+      const onVisibilityChangeForStreamStart = () => {
+        if (metadataSettled) return;
+        if (document.visibilityState !== 'visible') {
+          clearStreamStartTimeout();
+          return;
+        }
+        clearStreamStartTimeout();
+        addLog(`[INIT] tab visible, arming ${STREAM_START_TIMEOUT_MS}ms stream-start timeout`);
+        streamStartTimeoutRef.current = setTimeout(() => {
+          streamStartTimeoutRef.current = null;
+          addLog(`[INIT] no video metadata within ${STREAM_START_TIMEOUT_MS}ms of continuous visible time — treating camera as inaccessible`);
+          document.removeEventListener('visibilitychange', onVisibilityChangeForStreamStart);
+          mediaStream.getTracks().forEach((t) => t.stop());
+          video.onloadedmetadata = null;
+          video.srcObject = null;
+          setCameraInitialising(false);
+          setShowRetryButton(true);
+          handleError("Camera unavailable. Please close other apps using the camera and tap Retry.", "camera_unavailable_timeout");
+        }, STREAM_START_TIMEOUT_MS);
+      };
+      document.addEventListener('visibilitychange', onVisibilityChangeForStreamStart);
+      onVisibilityChangeForStreamStart();
+
       // Defer capability reads until the video is playing — on iOS/Safari,
       // getCapabilities() returns empty until the track is active.
       video.onloadedmetadata = async () => {
+        metadataSettled = true;
+        clearStreamStartTimeout();
+        document.removeEventListener('visibilitychange', onVisibilityChangeForStreamStart);
         addLog(`[INIT] onloadedmetadata — camera live ${ms()}`);
         video.play().catch(() => {});
 
