@@ -166,7 +166,7 @@ const QRScanner = () => {
   const [deviceNotSupported, setDeviceNotSupported] = useState<boolean>(false);
   const [showRetryButton, setShowRetryButton] = useState<boolean>(false);
 
-  const { isDebug, setExtractionImages, setBinaryFrames, qrSizeRangeRef, addLog, qaSettings } = useDebug();
+  const { isDebug, setExtractionImages, setBinaryFrames, qrSizeRangeRef, setQRSizeRange, addLog, qaSettings } = useDebug();
 
   const params = useParams();
 
@@ -304,6 +304,16 @@ const QRScanner = () => {
     };
 
     if (showScanner) {
+      // Re-seed the shared debug context's QR-size range with QR's OWN
+      // defaults (700/750/800) every time this scanner starts. The context
+      // is shared with the DM flow — its own built-in default still matches
+      // SETTINGS.MIN_QR_SIZE/etc (900/950/1000, DM's values) — so without
+      // this, toggling debug mode on QR silently showed/used DM's stale
+      // range instead of QR's, even though the non-debug path already used
+      // QR_MIN_SIZE/QR_TARGET_SIZE/QR_MAX_SIZE. Still fully editable via the
+      // debug panel afterward — this only fixes the starting point.
+      setQRSizeRange({ min: QR_MIN_SIZE, ideal: QR_TARGET_SIZE, max: QR_MAX_SIZE });
+
       // Start loading OpenCV and ZXing immediately — don't wait for location
       // permission. On slow devices (e.g. S24 Ultra), WASM compilation can take
       // 10–20s; starting early ensures it's ready by the time frames are processed.
@@ -1837,13 +1847,30 @@ const QRScanner = () => {
             <CameraView
               videoRef={videoRef}
               overlayCanvasRef={overlayCanvasRef}
-              guideSizePx={guideSizePx}
-              showGuide={!cameraInitialising && !showScanAgain && !cameraPermissionDenied && !locationPermissionDenied && !cameraResolutionTooLow && !deviceNotSupported}
+              showGuide={false}
               cameraPermissionDenied={cameraPermissionDenied}
               locationPermissionDenied={locationPermissionDenied}
               cameraResolutionTooLow={cameraResolutionTooLow}
               deviceNotSupported={deviceNotSupported}
             >
+              {/* Slim corner-bracket guide reticle — same style as the TS
+                  Fingerprint app, replacing the old full-frame PNG image
+                  (CameraView's built-in showGuide, still used by DM) per
+                  colleague feedback that the old frame was too heavy. Kept
+                  QR-local rather than changed in the shared CameraView
+                  component so DM's guide is untouched. */}
+              {!cameraInitialising && !showScanAgain && !cameraPermissionDenied && !locationPermissionDenied && !cameraResolutionTooLow && !deviceNotSupported && (
+                <div
+                  className="absolute top-1/2 left-1/2 pointer-events-none z-10"
+                  style={{ width: `${guideSizePx}px`, height: `${guideSizePx}px`, transform: "translate(-50%, -50%)" }}
+                >
+                  <div className="absolute top-0 left-0 w-6 h-6 border-t-4 border-l-4 border-[#1CE882] rounded-tl-md" />
+                  <div className="absolute top-0 right-0 w-6 h-6 border-t-4 border-r-4 border-[#1CE882] rounded-tr-md" />
+                  <div className="absolute bottom-0 left-0 w-6 h-6 border-b-4 border-l-4 border-[#1CE882] rounded-bl-md" />
+                  <div className="absolute bottom-0 right-0 w-6 h-6 border-b-4 border-r-4 border-[#1CE882] rounded-br-md" />
+                </div>
+              )}
+
               {/* Camera initialising */}
               {cameraInitialising && !cameraPermissionDenied && !locationPermissionDenied && !cameraResolutionTooLow && !deviceNotSupported && (
                 <div className="absolute inset-0 z-10 flex items-center justify-center bg-[#f2f2f2]">
