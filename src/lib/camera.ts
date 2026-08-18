@@ -222,6 +222,80 @@ function pickBestInBand(results: CameraCapabilityResult[]): CameraCapabilityResu
   return backCamera ?? cleanCamera ?? results[0];
 }
 
+// ─── QR-specific camera selection ────────────────────────────────────────────
+// Per the colleague-supplied spec ("Camera setting setup for QR Fingerprints").
+// Same architecture as selectCameraForTS above (deliberately NOT a shared
+// function — the two specs have independent band tables and independent
+// futures; duplicating the ~30 lines of band-matching logic is cheaper than
+// coupling them). Same three minFocusDistance bands, tried in order, first
+// match wins; no match in any band → hard "Device not supported".
+export interface QRCameraTier { feedPx: number; zoom: number }
+export interface QRCameraSelection { deviceId: string; tier: QRCameraTier | null }
+
+const QR_FOCUS_BANDS: Array<{ min: number; max: number; tier: QRCameraTier }> = [
+  { min: 0.01, max: 0.11, tier: { feedPx: 1080, zoom: 3.2 } },
+  { min: 0.11, max: 0.16, tier: { feedPx: 3000, zoom: 2.4 } },
+  { min: 0.16, max: 0.21, tier: { feedPx: 3000, zoom: 3.4 } },
+];
+
+export const selectCameraForQR = async (
+  devices: MediaDeviceInfo[],
+  onError: (message: string) => void,
+  onCandidate?: (message: string) => void,
+): Promise<QRCameraSelection> => {
+  if (devices.length === 0) {
+    onError("Device not supported");
+    return { deviceId: "", tier: null };
+  }
+
+  // Same iOS combo-lens caveat as TS: "Back Triple/Dual Camera" reports the
+  // closest-focusing constituent lens's minFocusDistance, which isn't the
+  // lens actually used at these zoom levels. Go straight for the real
+  // single-lens "Back Camera" device, per the spec's own iOS wording.
+  let candidateDevices = devices;
+  if (isIOSDevice()) {
+    const backCameraOnly = devices.filter((d) => d.label.trim().toLowerCase() === "back camera");
+    if (backCameraOnly.length > 0) candidateDevices = backCameraOnly;
+  }
+
+  const results: CameraCapabilityResult[] = [];
+  for (const device of candidateDevices) {
+    results.push(await fetchCameraCapabilities(device.deviceId, device.label));
+  }
+
+  if (onCandidate) {
+    for (const r of results) {
+      const caps = r.capabilities as unknown as { focusDistance?: { min?: number; max?: number }; zoom?: { min?: number; max?: number } } | null;
+      onCandidate(
+        `[Camera/QR] candidate "${r.label || '(no label)'}" (${r.deviceId.slice(0, 8)}…): ` +
+        (caps
+          ? `focusDistance min=${caps.focusDistance?.min ?? 'undefined'} max=${caps.focusDistance?.max ?? 'undefined'} · zoom max=${caps.zoom?.max ?? 'undefined'}`
+          : `capabilities unavailable (${r.error ?? 'unknown error'})`),
+      );
+    }
+  }
+
+  const validResults = results.filter((r) => r.capabilities !== null);
+
+  for (const band of QR_FOCUS_BANDS) {
+    const inBand = validResults.filter((r) => {
+      const focusMin = (r.capabilities as unknown as { focusDistance?: { min?: number } }).focusDistance?.min;
+      if (focusMin === undefined) return false;
+      return focusMin >= band.min && focusMin < band.max;
+    });
+    if (inBand.length === 0) continue;
+
+    const selected = pickBestInBand(inBand);
+    console.log(
+      `[Camera/QR] Selected: "${selected.label}" (deviceId: ${selected.deviceId}) → tier ${band.tier.feedPx}px/${band.tier.zoom}x`,
+    );
+    return { deviceId: selected.deviceId, tier: band.tier };
+  }
+
+  onError("Device not supported");
+  return { deviceId: "", tier: null };
+};
+
 export const selectCameraForTS = async (
   devices: MediaDeviceInfo[],
   onError: (message: string) => void,

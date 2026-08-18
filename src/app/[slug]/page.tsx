@@ -10,11 +10,7 @@ import { baseURL } from "@/utils/constants";
 import { useParams } from "next/navigation";
 import ActiveQRLandingPage from "@/components/ActiveQRLandingPage";
 import InActiveQRLandingPage from "@/components/InActiveQRLandingPage";
-import {
-  selectBestCamera as selectBestCameraShared,
-  zoomForFocusDistance,
-  type CameraCapabilityResult,
-} from "@/lib/camera";
+import { selectCameraForQR } from "@/lib/camera";
 import { drawGuideMessage as drawGuideMessageShared } from "@/lib/scanner-ui";
 import type { QRScannerResult, CameraDimensions, Product, AuthVerdict } from "@/types/scanner";
 import { SETTINGS, MIN_CAMERA_RESOLUTION, MAX_BER_FRAMES, ZXING_DETECTION_SIZE } from "@/constants/scanner";
@@ -64,6 +60,15 @@ declare global {
     };
   }
 }
+
+// Per the colleague's "Camera setting setup for QR Fingerprints" spec — QR's
+// own in-frame detection range (min/ideal/max = 700/750/800 across all three
+// camera tiers). Deliberately separate from SETTINGS.MIN_QR_SIZE/TARGET_QR_SIZE/
+// MAX_QR_SIZE in src/constants/scanner.ts — those are shared with the DM flow
+// and must stay at their current values for DM.
+const QR_MIN_SIZE = 700;
+const QR_TARGET_SIZE = 750;
+const QR_MAX_SIZE = 800;
 
 const QRScanner = () => {
   const [error, setError] = useState<string | null>(null);
@@ -434,35 +439,6 @@ const QRScanner = () => {
 
   // ---- Camera Functions ----
 
-  const selectBestCamera = async (
-    devices: MediaDeviceInfo[],
-  ): Promise<{ deviceId: string; zoomOverride: number | null }> => {
-    const result = await selectBestCameraShared(
-      devices,
-      (results: CameraCapabilityResult[]) => {
-        setCameraCapabilities(
-          results.map((r) => ({
-            deviceId: r.deviceId,
-            label: r.label,
-            capabilities: r.capabilities,
-            score: 0,
-            error: r.error,
-          })),
-        );
-      },
-      (message, reason) => {
-        if (reason === "camera_focus_unsupported") setDeviceNotSupported(true);
-        handleError(message, reason);
-      },
-    );
-    if (result.deviceId) {
-      if (result.maxResolution !== null) {
-        idealResolutionRef.current = result.maxResolution;
-      }
-    }
-    return { deviceId: result.deviceId, zoomOverride: result.zoomOverride };
-  };
-
   // THE fix for zoom not surviving a screen lock (same root cause found and
   // fixed on TS Fingerprint — see src/app/ts/all/page.tsx for the full
   // writeup this is ported from).
@@ -604,157 +580,57 @@ const QRScanner = () => {
     addLog(`[INIT] setupCamera start`);
     setCameraInitialising(true);
     try {
-      const initialConstraints = {
+      const initial = await navigator.mediaDevices.getUserMedia({
         video: {
           facingMode: "environment",
           width: { ideal: idealResolutionRef.current },
           height: { ideal: idealResolutionRef.current },
         },
-      };
-
-      const mediaStream = await navigator.mediaDevices.getUserMedia(initialConstraints);
+      });
       addLog(`[INIT] getUserMedia ${ms()}`);
+      initial.getTracks().forEach((t) => t.stop());
 
       const mediaDevices = await navigator.mediaDevices.enumerateDevices();
-      const filteredDevices = mediaDevices.filter(
-        (device) =>
-          device.kind === "videoinput" &&
-          device.label.toLowerCase().includes("back"),
+      const videoInputs = mediaDevices.filter((d) => d.kind === "videoinput");
+      const backCameras = videoInputs.filter((d) => d.label.toLowerCase().includes("back"));
+      const candidates = backCameras.length > 0 ? backCameras : videoInputs;
+      addLog(`[INIT] enumerate ${ms()} → ${candidates.length} candidate cam(s)`);
+      setBackCameraDevices(candidates);
+
+      // Per the colleague's spec ("Camera setting setup for QR Fingerprints"):
+      // run the tiered minFocusDistance selection for every device, even a
+      // single camera — it decides both WHICH candidate to use and WHICH
+      // tier (feed resolution + zoom) applies, and hard-fails to "Device not
+      // supported" if the camera's minFocusDistance sits outside all three
+      // bands. Replaces the old resolution-heuristic/focus<=0.25 selection
+      // entirely — see selectCameraForQR in src/lib/camera.ts.
+      const result = await selectCameraForQR(
+        candidates,
+        (message) => addLog(`[INIT] camera selection failed: ${message}`),
+        (message) => addLog(message),
       );
-      addLog(`[INIT] enumerate ${ms()} → ${filteredDevices.length} back cam(s)`);
-
-      setBackCameraDevices(filteredDevices);
-
-      let deviceId: string | null = null;
-      let zoomToApply = savedZoomLevel;
-
-      if (filteredDevices.length > 0) {
-        if (filteredDevices.length === 1) {
-          // Single back camera — reuse the initial stream directly instead of
-          // closing it and opening a new one. Saves one full getUserMedia
-          // round-trip (~300-800 ms on low-end Android).
-          addLog(`[INIT] single-cam fast path ${ms()}`);
-          const initTrack = mediaStream.getVideoTracks()[0];
-          // eslint-disable-next-line @typescript-eslint/no-explicit-any
-          const initCaps = initTrack.getCapabilities() as any;
-          const minFocus = initCaps.focusDistance?.min ?? 0;
-
-          if (minFocus > 0.25) {
-            mediaStream.getTracks().forEach((t) => t.stop());
-            setDeviceNotSupported(true);
-            return;
-          }
-
-          const initSettings = initTrack.getSettings();
-          const initW = initSettings.width;
-          const initH = initSettings.height;
-          const meetsMin = (w?: number, h?: number) =>
-            w !== undefined && h !== undefined && Math.min(w, h) >= MIN_CAMERA_RESOLUTION;
-
-          deviceId = filteredDevices[0].deviceId;
-          zoomToApply = zoomForFocusDistance(minFocus, initCaps.zoom?.max);
-          let streamToUse = mediaStream;
-
-          if (!qaSettings.forceResolutionTooLow && !meetsMin(initW, initH)) {
-            // The generic facingMode-negotiated stream came up short. This is
-            // NOT fixed by re-asking via exact deviceId with the same ideal —
-            // confirmed on a real device, re-asking for the same ideal:3000
-            // landed on the byte-identical 2448x3000 both times. The actual
-            // cause: idealResolutionRef.current stays at its flat default
-            // (3000) for this path, because only the multi-camera branch's
-            // selectBestCamera() ever reads the camera's OWN declared max
-            // capability and bumps idealResolutionRef.current up to it before
-            // asking again (src/lib/camera.ts maxResolution, consumed above at
-            // "if (result.maxResolution !== null)"). A camera capable of e.g.
-            // 4000x3000 asked for an ideal of exactly 3000 may land on a
-            // discrete capture mode with a short side well under 3000 —
-            // Chrome/Android's mode picker isn't guaranteed to round up. So:
-            // read this camera's own capability ceiling and ask for THAT,
-            // exactly mirroring what selectBestCamera does for multi-camera
-            // devices, before deciding whether a retry can even help.
-            const capMaxW = initCaps.width?.max;
-            const capMaxH = initCaps.height?.max;
-            const capMaxRes = capMaxW !== undefined && capMaxH !== undefined ? Math.min(capMaxW, capMaxH) : undefined;
-
-            if (capMaxRes === undefined || capMaxRes < MIN_CAMERA_RESOLUTION) {
-              // The camera itself can't do it, no matter how we ask — same
-              // elimination selectBestCamera already applies to multi-camera
-              // devices. Retrying would just waste a round-trip.
-              addLog(`[INIT] single-cam capability max=${capMaxRes ?? 'unknown'} below min — no retry possible ${ms()}`);
-              mediaStream.getTracks().forEach((t) => t.stop());
-              setCameraResolutionTooLow(true);
-              return;
-            }
-
-            addLog(`[INIT] single-cam initial ${initW}x${initH} below min, capability max=${capMaxRes} — retrying at that ideal ${ms()}`);
-            mediaStream.getTracks().forEach((t) => t.stop());
-            idealResolutionRef.current = capMaxRes;
-            try {
-              streamToUse = await navigator.mediaDevices.getUserMedia({
-                video: {
-                  deviceId: { exact: deviceId },
-                  width: { ideal: idealResolutionRef.current },
-                  height: { ideal: idealResolutionRef.current },
-                },
-              });
-              const retrySettings = streamToUse.getVideoTracks()[0].getSettings();
-              addLog(`[INIT] retry negotiated ${retrySettings.width}x${retrySettings.height} ${ms()}`);
-            } catch (retryError) {
-              console.error("Targeted resolution retry failed:", retryError);
-              setCameraResolutionTooLow(true);
-              return;
-            }
-          }
-
-          const finalSettings = streamToUse.getVideoTracks()[0].getSettings();
-          if (qaSettings.forceResolutionTooLow || !meetsMin(finalSettings.width, finalSettings.height)) {
-            streamToUse.getTracks().forEach((t) => t.stop());
-            setCameraResolutionTooLow(true);
-            return;
-          }
-
-          if (videoRef.current) videoRef.current.srcObject = streamToUse;
-          addLog(`[INIT] stream assigned ${ms()} minFocus=${minFocus} zoom=${zoomToApply}x`);
-        } else {
-          // Multiple back cameras — probe each to select the best one, then
-          // open a new stream on the winner.
-          addLog(`[INIT] probing ${filteredDevices.length} cameras ${ms()}`);
-          mediaStream.getTracks().forEach((track) => track.stop());
-
-          try {
-            const { deviceId: bestId, zoomOverride } = await selectBestCamera(filteredDevices);
-            addLog(`[INIT] selectBestCamera ${ms()} → ${bestId?.slice(0, 8)}`);
-            if (!bestId) return;
-            deviceId = bestId;
-            if (zoomOverride !== null) {
-              zoomToApply = zoomOverride;
-            }
-          } catch (capabilityError) {
-            console.error("Error fetching camera capabilities:", capabilityError);
-            deviceId = filteredDevices[0].deviceId;
-          }
-
-          const newStream = await navigator.mediaDevices.getUserMedia({
-            video: {
-              deviceId: { exact: deviceId as string },
-              width: { ideal: idealResolutionRef.current },
-              height: { ideal: idealResolutionRef.current },
-            },
-          });
-          addLog(`[INIT] final stream open ${ms()} zoom=${zoomToApply}x`);
-
-          if (videoRef.current) {
-            videoRef.current.srcObject = newStream;
-          }
-        }
-      } else {
-        if (videoRef.current) {
-          videoRef.current.srcObject = mediaStream;
-        }
+      if (!result.deviceId || !result.tier) {
+        setCameraInitialising(false);
+        setDeviceNotSupported(true);
+        return;
       }
+      const deviceId = result.deviceId;
+      const tier = result.tier;
+      idealResolutionRef.current = tier.feedPx;
+      addLog(`[INIT] selected camera ${deviceId.slice(0, 8)}… → tier ${tier.feedPx}px/${tier.zoom}x ${ms()}`);
+
+      const mediaStream = await navigator.mediaDevices.getUserMedia({
+        video: {
+          deviceId: { exact: deviceId },
+          width: { ideal: tier.feedPx },
+          height: { ideal: tier.feedPx },
+        },
+      });
+      addLog(`[INIT] final stream open ${ms()}`);
 
       const video = videoRef.current;
       if (!video) return;
+      video.srcObject = mediaStream;
 
       // Defer capability reads until the video is playing — on iOS/Safari,
       // getCapabilities() returns empty until the track is active.
@@ -767,6 +643,13 @@ const QRScanner = () => {
 
         const track = activeStream.getVideoTracks()[0];
 
+        const fail = () => {
+          activeStream.getTracks().forEach((t) => t.stop());
+          video.srcObject = null;
+          setCameraInitialising(false);
+          setDeviceNotSupported(true);
+        };
+
         const onTrackInterrupted = () => {
           if (!shouldContinueProcessing.current) return;
           shouldContinueProcessing.current = false;
@@ -775,39 +658,50 @@ const QRScanner = () => {
         };
         attachInterruptionHandlers(track, onTrackInterrupted);
 
+        // Hard resolution check — the spec's "if X camera feed not
+        // available, show Device not supported error", not the best-effort
+        // `ideal` request the getUserMedia call already made. 90% slack
+        // since browsers rarely negotiate the EXACT requested pixel count
+        // even when fully capable.
+        const camSettings = track.getSettings();
+        const negotiated = Math.min(camSettings.width ?? 0, camSettings.height ?? 0);
+        addLog(`[CAM] requested=${tier.feedPx} actual=${camSettings.width}x${camSettings.height} fps=${Math.round(camSettings.frameRate ?? 0)}`);
+        if (qaSettings.forceResolutionTooLow || negotiated < tier.feedPx * 0.9) {
+          addLog(`[INIT] resolution check failed: negotiated ${negotiated}px < required ${(tier.feedPx * 0.9).toFixed(0)}px`);
+          fail();
+          return;
+        }
+
         const capabilities = track.getCapabilities();
 
-        // Instrumentation only (no behaviour change): log the resolution the device
-        // ACTUALLY negotiated vs what we requested. On low-end Android a 3000px
-        // request often silently falls back or returns upscaled pixels — this tells
-        // us whether soft captures are a resolution/interpolation issue or focus.
-        const camSettings = track.getSettings();
-        addLog(`[CAM] requested=${idealResolutionRef.current} actual=${camSettings.width}x${camSettings.height} fps=${Math.round(camSettings.frameRate ?? 0)}`);
-
-        if (cameraCapabilities.length === 0 && filteredDevices.length > 0) {
-          const currentDeviceId = track.getSettings().deviceId;
-          const currentDevice = filteredDevices.find(
-            (d) => d.deviceId === currentDeviceId,
-          );
-          if (currentDevice) {
-            setCameraCapabilities([
-              {
-                deviceId: currentDevice.deviceId,
-                label: currentDevice.label,
-                capabilities: capabilities,
-                score: 0,
-                error: undefined,
-              },
-            ]);
-          }
+        if (cameraCapabilities.length === 0) {
+          const currentDevice = candidates.find((d) => d.deviceId === deviceId);
+          setCameraCapabilities([
+            {
+              deviceId,
+              label: currentDevice?.label ?? "",
+              capabilities,
+              score: 0,
+              error: undefined,
+            },
+          ]);
         }
 
         // eslint-disable-next-line @typescript-eslint/no-explicit-any -- zoom is a vendor extension not in the standard MediaTrackCapabilities type
-        const maxZoom = (capabilities as any).zoom?.max ?? zoomToApply;
-        if ("zoom" in capabilities) {
-          zoomLatestRef.current = Math.min(zoomToApply, maxZoom);
-          setZoomLevel(Math.min(zoomToApply, maxZoom));
-          addLog(`[INIT] zoomLatestRef set to ${zoomLatestRef.current}x (zoomToApply=${zoomToApply}, maxZoom=${maxZoom})`);
+        const zoomCaps = (capabilities as any).zoom;
+        if (zoomCaps) {
+          const maxZoom = zoomCaps.max ?? tier.zoom;
+          // Hard zoom check — the spec wants the EXACT tier zoom applied, or
+          // a hard fail, not silently capped to whatever the camera's max
+          // happens to be.
+          if (maxZoom < tier.zoom) {
+            addLog(`[INIT] zoom check failed: camera max ${maxZoom}x < required ${tier.zoom}x`);
+            fail();
+            return;
+          }
+          zoomLatestRef.current = tier.zoom;
+          setZoomLevel(tier.zoom);
+          addLog(`[INIT] zoomLatestRef set to ${tier.zoom}x`);
         }
         // eslint-disable-next-line @typescript-eslint/no-explicit-any -- focusMode is a vendor extension
         if ((capabilities as any).focusMode) {
@@ -833,26 +727,9 @@ const QRScanner = () => {
           addLog(`[INIT] applyDesiredConstraints threw: ${err instanceof Error ? err.message : String(err)}`);
         }
 
-        const settings = track.getSettings();
-        const w = settings.width;
-        const h = settings.height;
-
-        if (
-          w !== undefined &&
-          h !== undefined &&
-          Math.min(w, h) < (qaSettings.forceResolutionTooLow ? 999999 : MIN_CAMERA_RESOLUTION)
-        ) {
-          activeStream.getTracks().forEach((t) => t.stop());
-          video.srcObject = null;
-          setCameraResolutionTooLow(true);
-          return;
-        }
-
-        setDimen({ width: w ?? 0, height: h ?? 0 });
-
-        if (deviceId) {
-          setUiSelectedDeviceId(deviceId);
-        }
+        const settledSettings = track.getSettings();
+        setDimen({ width: settledSettings.width ?? 0, height: settledSettings.height ?? 0 });
+        setUiSelectedDeviceId(deviceId);
       };
     } catch (err) {
       if (err instanceof Error && err.name === "NotAllowedError") {
@@ -1274,8 +1151,8 @@ const QRScanner = () => {
 
         if (overlayContextRef.current) {
           const avgSide = sizeStatus.width;
-          const guideMin = isDebug ? qrSizeRangeRef.current.min : SETTINGS.MIN_QR_SIZE;
-          const guideMax = isDebug ? qrSizeRangeRef.current.max : SETTINGS.MAX_QR_SIZE;
+          const guideMin = isDebug ? qrSizeRangeRef.current.min : QR_MIN_SIZE;
+          const guideMax = isDebug ? qrSizeRangeRef.current.max : QR_MAX_SIZE;
 
           if (avgSide < guideMin) {
             drawGuideMessage(
@@ -1789,8 +1666,8 @@ const QRScanner = () => {
         )) /
       4;
 
-    const minSize = isDebug ? qrSizeRangeRef.current.min : SETTINGS.MIN_QR_SIZE;
-    const maxSize = isDebug ? qrSizeRangeRef.current.max : SETTINGS.MAX_QR_SIZE;
+    const minSize = isDebug ? qrSizeRangeRef.current.min : QR_MIN_SIZE;
+    const maxSize = isDebug ? qrSizeRangeRef.current.max : QR_MAX_SIZE;
     return {
       valid: avgSide >= minSize && avgSide <= maxSize,
       width: avgSide,
@@ -1855,7 +1732,7 @@ const QRScanner = () => {
     dimen !== null && dimen.width > 0 && dimen.height > 0
       ? Math.min(dimen.width, dimen.height)
       : idealResolutionRef.current;
-  const guideTarget = isDebug ? qrSizeRangeRef.current.ideal : SETTINGS.TARGET_QR_SIZE;
+  const guideTarget = isDebug ? qrSizeRangeRef.current.ideal : QR_TARGET_SIZE;
   const guideSizePx = (guideTarget / guideDimen) * 384;
 
   return (
