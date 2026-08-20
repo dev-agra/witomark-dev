@@ -361,7 +361,7 @@ const GRID_FRAMES = 20;
 // structure reference, read out the noise-region bits. Pure function (no
 // React state) so it can run in a loop over 20 captured frames without
 // touching component state each time. ─────────────────────────────────────
-type ExtractResult = { ok: boolean; message: string; bits?: string; previewCanvas?: HTMLCanvasElement };
+type ExtractResult = { ok: boolean; message: string; bits?: string; previewCanvas?: HTMLCanvasElement; referenceCanvas?: HTMLCanvasElement; eccDebug?: string };
 
 // ─── ECC (Enhanced Correlation Coefficient) sub-pixel alignment — ported
 // verbatim from TS Fingerprint's eccAlign (src/app/ts/all/page.tsx). Runs
@@ -547,7 +547,7 @@ const WARP_SCALE = 8;
 // once per setting at the warp scale, cached — same "known structure only"
 // idea as TS's buildReferenceForConfig, minus the corner-code blocks TS has
 // and this marker doesn't.
-const eccReferenceCache = new Map<string, { smallNorm: Float32Array }>();
+const eccReferenceCache = new Map<string, { smallNorm: Float32Array; fullCanvas: HTMLCanvasElement }>();
 
 function buildCigReferenceCanvas(setting: CigSetting): HTMLCanvasElement {
   const w = setting.finalW * WARP_SCALE, h = setting.finalH * WARP_SCALE;
@@ -567,9 +567,9 @@ function buildCigReferenceCanvas(setting: CigSetting): HTMLCanvasElement {
   return c;
 }
 
-function getEccReferenceSmallNorm(setting: CigSetting): Float32Array {
+function getEccReference(setting: CigSetting): { smallNorm: Float32Array; fullCanvas: HTMLCanvasElement } {
   const cached = eccReferenceCache.get(setting.id);
-  if (cached) return cached.smallNorm;
+  if (cached) return cached;
   const fullCanvas = buildCigReferenceCanvas(setting);
   const smallCanvas = document.createElement('canvas');
   smallCanvas.width = setting.finalW; smallCanvas.height = setting.finalH;
@@ -577,16 +577,36 @@ function getEccReferenceSmallNorm(setting: CigSetting): Float32Array {
   const smallGray = eccCanvasToGray(smallCanvas, setting.finalW, setting.finalH);
   const { u, norm } = eccVecNorm(smallGray);
   const smallNorm = norm < 1e-10 ? smallGray : u;
-  eccReferenceCache.set(setting.id, { smallNorm });
-  return smallNorm;
+  const entry = { smallNorm, fullCanvas };
+  eccReferenceCache.set(setting.id, entry);
+  return entry;
 }
+
+type EccAlignResult = { canvas: HTMLCanvasElement; debug: string; rejected: boolean; referenceCanvas: HTMLCanvasElement };
 
 // Aligns an already-warped, already-oriented full-scale grayscale canvas
 // against the setting's reference. Iterates at the small (final grid) scale
 // for speed, then scales the found translation up to apply one affine warp
 // at the full warp scale — same two-tier approach as TS's eccAlign.
-function eccAlignCig(orientedFullGray: HTMLCanvasElement, setting: CigSetting, warpW: number, warpH: number): HTMLCanvasElement {
-  const T_n = getEccReferenceSmallNorm(setting);
+//
+// Sanity-gated: unlike TS's marker (border + alignment square + per-letter
+// corner-code blocks spread across the frame), this marker's reference is
+// JUST a border ring and one small anchor square — most of the frame is
+// intentionally blank (the data region isn't known ahead of encoding). With
+// that little structure to correlate against, a 6-parameter affine solve can
+// latch onto the anchor square alone and "converge" to a transform that's
+// numerically stable but geometrically wrong for the rest of the grid — a
+// real risk this marker's sparse reference has that TS's denser one doesn't.
+// So the found transform is checked for plausibility before being trusted;
+// an implausible one is discarded and the unaligned (but already
+// corner-refined) image is used instead, on the theory that a wrong
+// "correction" is worse than no correction.
+const ECC_MAX_SCALE_ERROR = 0.3;   // p0/p4 must stay within ±30% of 1.0
+const ECC_MAX_SHEAR = 0.3;         // |p1|/|p3| must stay under this
+const ECC_MAX_SHIFT_FRAC = 0.25;   // |p2|/|p5| (small-scale px) capped to this fraction of finalW/finalH
+
+function eccAlignCig(orientedFullGray: HTMLCanvasElement, setting: CigSetting, warpW: number, warpH: number): EccAlignResult {
+  const { smallNorm: T_n, fullCanvas: referenceCanvas } = getEccReference(setting);
 
   const testSmall = document.createElement('canvas');
   testSmall.width = setting.finalW; testSmall.height = setting.finalH;
@@ -594,12 +614,25 @@ function eccAlignCig(orientedFullGray: HTMLCanvasElement, setting: CigSetting, w
   const testG = eccCanvasToGray(testSmall, setting.finalW, setting.finalH);
 
   let p = [1, 0, 0, 0, 1, 0];
+  let lastRho = 0;
+  let iterations = 0;
   const MAX_ITER = 50, EPS = 1e-3;
   for (let iter = 0; iter < MAX_ITER; iter++) {
     const res = eccIterate(T_n, testG, setting.finalW, setting.finalH, p);
     if (!res) break; // solver singular — proceed with whatever p was last found (identity if iter 0)
     p = res.p;
+    lastRho = res.rho;
+    iterations = iter + 1;
     if (res.delta < EPS && iter > 1) break;
+  }
+
+  const debugBase = `iters=${iterations} rho=${lastRho.toFixed(3)} p=[${p.map((v) => v.toFixed(3)).join(',')}]`;
+  const scaleOk = Math.abs(p[0] - 1) <= ECC_MAX_SCALE_ERROR && Math.abs(p[4] - 1) <= ECC_MAX_SCALE_ERROR;
+  const shearOk = Math.abs(p[1]) <= ECC_MAX_SHEAR && Math.abs(p[3]) <= ECC_MAX_SHEAR;
+  const shiftOk = Math.abs(p[2]) <= setting.finalW * ECC_MAX_SHIFT_FRAC && Math.abs(p[5]) <= setting.finalH * ECC_MAX_SHIFT_FRAC;
+
+  if (!scaleOk || !shearOk || !shiftOk) {
+    return { canvas: orientedFullGray, debug: `${debugBase} — REJECTED (implausible transform), using unaligned`, rejected: true, referenceCanvas };
   }
 
   const pFull = [...p];
@@ -608,7 +641,7 @@ function eccAlignCig(orientedFullGray: HTMLCanvasElement, setting: CigSetting, w
 
   const testFull = eccCanvasToGray(orientedFullGray, warpW, warpH);
   const aligned = eccWarpAffine(testFull, warpW, warpH, pFull);
-  return eccGrayToCanvas(aligned, warpW, warpH);
+  return { canvas: eccGrayToCanvas(aligned, warpW, warpH), debug: debugBase, rejected: false, referenceCanvas };
 }
 
 function extractGridFromCapture(
@@ -751,13 +784,14 @@ function extractGridFromCapture(
       orientedFullGray = rotated;
     }
 
-    const alignedCanvas = eccAlignCig(orientedFullGray, setting, warpW, warpH);
+    const eccResult = eccAlignCig(orientedFullGray, setting, warpW, warpH);
 
-    // Re-resize and re-threshold from the ALIGNED image — the earlier
-    // `bin` was only ever a first pass to resolve orientation cheaply
-    // before spending ECC's per-frame solve on a frame that might have
-    // failed anyway.
-    const alignedImgData = alignedCanvas.getContext('2d')!.getImageData(0, 0, warpW, warpH);
+    // Re-resize and re-threshold from the ALIGNED (or, if the found
+    // transform was rejected as implausible, unaligned-but-oriented) image —
+    // the earlier `bin` was only ever a first pass to resolve orientation
+    // cheaply before spending ECC's per-frame solve on a frame that might
+    // have failed anyway.
+    const alignedImgData = eccResult.canvas.getContext('2d')!.getImageData(0, 0, warpW, warpH);
     alignedMat = cv.matFromImageData(alignedImgData);
     alignedGray = new cv.Mat();
     cv.cvtColor(alignedMat, alignedGray, cv.COLOR_RGBA2GRAY);
@@ -785,7 +819,14 @@ function extractGridFromCapture(
         bits.push(alignedBin.ucharAt(trueRow, trueCol) > 128 ? '1' : '0');
       }
     }
-    return { ok: true, message: 'extracted', bits: bits.join(''), previewCanvas: finalPreview };
+    return {
+      ok: true,
+      message: 'extracted',
+      bits: bits.join(''),
+      previewCanvas: finalPreview,
+      referenceCanvas: eccResult.referenceCanvas,
+      eccDebug: eccResult.debug,
+    };
   } catch (e) {
     return { ok: false, message: e instanceof Error ? e.message : String(e) };
   } finally {
@@ -798,7 +839,7 @@ function extractGridFromCapture(
 
 type Status = "setup" | "capturing" | "processing" | "done" | "error";
 
-type FrameResult = { ok: boolean; ber?: number; mismatches?: number; compared?: number; message: string; previewUrl?: string };
+type FrameResult = { ok: boolean; ber?: number; mismatches?: number; compared?: number; message: string; previewUrl?: string; eccDebug?: string };
 
 export default function CigarettePocPage() {
   const videoRef = useRef<HTMLVideoElement>(null);
@@ -854,6 +895,7 @@ export default function CigarettePocPage() {
   const [pastedBits, setPastedBits] = useState("");
   const [frameResults, setFrameResults] = useState<FrameResult[]>([]);
   const [avgBer, setAvgBer] = useState<number | null>(null);
+  const [referenceUrl, setReferenceUrl] = useState<string | null>(null);
 
   // OpenCV loads once, unconditionally, in the background — same pattern as
   // TS — so it's ready by the time the first capture batch finishes, without
@@ -1138,6 +1180,7 @@ export default function CigarettePocPage() {
     setCapturedCount(0);
     setFrameResults([]);
     setAvgBer(null);
+    setReferenceUrl(null);
     // Set immediately (not left to startCamera's own later setStatus call)
     // so the camera box — and its "Initialising camera..." overlay — is
     // visible right away, instead of showing nothing during the negotiation
@@ -1171,19 +1214,22 @@ export default function CigarettePocPage() {
 
     const results: FrameResult[] = [];
     let berSum = 0, berCount = 0;
+    let capturedReferenceUrl: string | null = null;
 
     for (let i = 0; i < capturedFramesRef.current.length; i++) {
       const { canvas, corners } = capturedFramesRef.current[i];
       const r = extractGridFromCapture(cv, canvas, corners, setting);
       const previewUrlForFrame = r.previewCanvas?.toDataURL();
+      if (!capturedReferenceUrl && r.referenceCanvas) capturedReferenceUrl = r.referenceCanvas.toDataURL();
 
       if (!r.ok || !r.bits) {
-        results.push({ ok: false, message: r.message, previewUrl: previewUrlForFrame });
+        results.push({ ok: false, message: r.message, previewUrl: previewUrlForFrame, eccDebug: r.eccDebug });
         addLog(`[CIG] frame ${i + 1}: FAILED — ${r.message}`);
         continue;
       }
+      if (r.eccDebug) addLog(`[CIG/ECC] frame ${i + 1}: ${r.eccDebug}`);
       if (!ground) {
-        results.push({ ok: true, message: `extracted ${r.bits.length} bits (no ground truth pasted)`, previewUrl: previewUrlForFrame });
+        results.push({ ok: true, message: `extracted ${r.bits.length} bits (no ground truth pasted)`, previewUrl: previewUrlForFrame, eccDebug: r.eccDebug });
         continue;
       }
       const compared = Math.min(r.bits.length, ground.length);
@@ -1192,11 +1238,12 @@ export default function CigarettePocPage() {
       const ber = (mismatches / compared) * 100;
       berSum += ber; berCount++;
       const lengthNote = r.bits.length !== ground.length ? ` (length mismatch: extracted ${r.bits.length}, pasted ${ground.length})` : '';
-      results.push({ ok: true, ber, mismatches, compared, message: `BER ${ber.toFixed(2)}%${lengthNote}`, previewUrl: previewUrlForFrame });
+      results.push({ ok: true, ber, mismatches, compared, message: `BER ${ber.toFixed(2)}%${lengthNote}`, previewUrl: previewUrlForFrame, eccDebug: r.eccDebug });
       addLog(`[CIG] frame ${i + 1}: BER=${ber.toFixed(2)}% (${mismatches}/${compared})${lengthNote}`);
     }
 
     setFrameResults(results);
+    setReferenceUrl(capturedReferenceUrl);
     const finalAvgBer = berCount > 0 ? berSum / berCount : null;
     setAvgBer(finalAvgBer);
     setStatus('done');
@@ -1444,6 +1491,21 @@ export default function CigarettePocPage() {
               )}
             </div>
 
+            {referenceUrl && (
+              <div className="bg-white rounded-xl p-3 shadow-sm border border-gray-200">
+                <p className="text-xs font-bold text-gray-500 mb-2">
+                  ECC reference (what each frame gets aligned against — border + anchor square only)
+                </p>
+                {/* eslint-disable-next-line @next/next/no-img-element */}
+                <img
+                  src={referenceUrl}
+                  alt="ECC reference"
+                  className="mx-auto border border-gray-200 rounded"
+                  style={{ imageRendering: 'pixelated', maxHeight: '220px' }}
+                />
+              </div>
+            )}
+
             <div className="bg-white rounded-xl p-3 shadow-sm border border-gray-200">
               <p className="text-xs font-bold text-gray-500 mb-2">Extracted grid previews (all {frameResults.length} frames)</p>
               <div className="grid grid-cols-4 gap-2">
@@ -1472,9 +1534,16 @@ export default function CigarettePocPage() {
               <p className="text-xs font-bold text-gray-500 mb-2">Per-frame results</p>
               <div className="space-y-1">
                 {frameResults.map((r, i) => (
-                  <p key={i} className="text-xs font-mono text-black">
-                    Frame {i + 1}: {r.ok ? r.message : `FAILED — ${r.message}`}
-                  </p>
+                  <div key={i}>
+                    <p className="text-xs font-mono text-black">
+                      Frame {i + 1}: {r.ok ? r.message : `FAILED — ${r.message}`}
+                    </p>
+                    {r.eccDebug && (
+                      <p className={`text-[10px] font-mono ml-2 ${r.eccDebug.includes('REJECTED') ? 'text-red-500' : 'text-gray-400'}`}>
+                        {r.eccDebug}
+                      </p>
+                    )}
+                  </div>
                 ))}
               </div>
             </div>
