@@ -36,6 +36,7 @@
 import { useRef, useState, useEffect } from "react";
 import { Loader } from "lucide-react";
 import { useDebug } from "@/lib/debug-context";
+import { selectCameraForTS, type TSCameraTier } from "@/lib/camera";
 
 declare global {
   interface Window { cv: any; } // eslint-disable-line @typescript-eslint/no-explicit-any -- OpenCV.js has no first-party types
@@ -356,10 +357,259 @@ const CIG_SETTINGS: CigSetting[] = CIG_LETTERS.map((letter, i) =>
 const GRID_FRAMES = 20;
 
 // ─── Extraction — warp a captured frame to the setting's exact grid, Otsu-
-// threshold it, resolve top/bottom orientation, read out the noise-region
-// bits. Pure function (no React state) so it can run in a loop over 20
-// captured frames without touching component state each time. ─────────────
+// threshold it, resolve top/bottom orientation, ECC-align against a known-
+// structure reference, read out the noise-region bits. Pure function (no
+// React state) so it can run in a loop over 20 captured frames without
+// touching component state each time. ─────────────────────────────────────
 type ExtractResult = { ok: boolean; message: string; bits?: string; previewCanvas?: HTMLCanvasElement };
+
+// ─── ECC (Enhanced Correlation Coefficient) sub-pixel alignment — ported
+// verbatim from TS Fingerprint's eccAlign (src/app/ts/all/page.tsx). Runs
+// AFTER orientation is resolved: an affine warp can't fix a 180° flip, only
+// residual scale/rotation/skew/translation error — same ordering TS uses,
+// where orientation is decided before ECC ever runs. Aligns the captured,
+// oriented grid against a synthetic reference of the marker's KNOWN
+// structure (border + anchor square only — never the actual data bits,
+// which aren't known ahead of encoding), correcting residual misalignment
+// the perspective warp + cornerSubPix refinement leave behind.
+function eccCanvasToGray(canvas: HTMLCanvasElement, W: number, H: number): Float32Array {
+  const raw = canvas.getContext('2d', { willReadFrequently: true })!.getImageData(0, 0, W, H).data;
+  const out = new Float32Array(W * H);
+  for (let i = 0; i < W * H; i++)
+    out[i] = (0.2126 * raw[i * 4] + 0.7152 * raw[i * 4 + 1] + 0.0722 * raw[i * 4 + 2]) / 255;
+  return out;
+}
+
+function eccVecNorm(v: Float32Array): { u: Float32Array; norm: number } {
+  const n = v.length;
+  let mean = 0;
+  for (let i = 0; i < n; i++) mean += v[i];
+  mean /= n;
+  const u = new Float32Array(n);
+  let norm2 = 0;
+  for (let i = 0; i < n; i++) { u[i] = v[i] - mean; norm2 += u[i] * u[i]; }
+  const norm = Math.sqrt(norm2);
+  if (norm < 1e-12) return { u, norm: 0 };
+  const invNorm = 1 / norm;
+  for (let i = 0; i < n; i++) u[i] *= invNorm;
+  return { u, norm };
+}
+
+function eccDot(a: Float32Array, b: Float32Array): number {
+  let s = 0;
+  const n = a.length;
+  const n4 = n & ~3;
+  for (let i = 0; i < n4; i += 4)
+    s += a[i]*b[i] + a[i+1]*b[i+1] + a[i+2]*b[i+2] + a[i+3]*b[i+3];
+  for (let i = n4; i < n; i++) s += a[i] * b[i];
+  return s;
+}
+
+function eccWarpAffine(test: Float32Array, W: number, H: number, p: number[]): Float32Array {
+  const out = new Float32Array(W * H);
+  const p0=p[0],p1=p[1],p2=p[2],p3=p[3],p4=p[4],p5=p[5];
+  const Wm1 = W - 1, Hm1 = H - 1;
+  for (let y = 0; y < H; y++) {
+    const base = y * W;
+    const ry = p1*y + p2;
+    const sy_base = p4*y + p5;
+    for (let x = 0; x < W; x++) {
+      const sx = p0*x + ry;
+      const sy = p3*x + sy_base;
+      if (sx < 0 || sy < 0 || sx >= W || sy >= H) continue;
+      const x0 = sx | 0, y0 = sy | 0;
+      const x1 = x0 < Wm1 ? x0+1 : Wm1;
+      const y1 = y0 < Hm1 ? y0+1 : Hm1;
+      const fx = sx - x0, fy = sy - y0;
+      const ifx = 1 - fx, ify = 1 - fy;
+      out[base+x] = test[y0*W+x0]*ifx*ify + test[y0*W+x1]*fx*ify
+                  + test[y1*W+x0]*ifx*fy  + test[y1*W+x1]*fx*fy;
+    }
+  }
+  return out;
+}
+
+function eccGradient(f: Float32Array, W: number, H: number): { gx: Float32Array; gy: Float32Array } {
+  const gx = new Float32Array(W * H), gy = new Float32Array(W * H);
+  for (let y = 0; y < H; y++) {
+    const row = y * W;
+    const rowP = y < H-1 ? row+W : row;
+    const rowM = y > 0   ? row-W : row;
+    for (let x = 0; x < W; x++) {
+      const xp = x < W-1 ? x+1 : x, xm = x > 0 ? x-1 : x;
+      gx[row+x] = (f[row+xp] - f[row+xm]) * 0.5;
+      gy[row+x] = (f[rowP+x] - f[rowM+x]) * 0.5;
+    }
+  }
+  return { gx, gy };
+}
+
+function eccSolve(A: number[][], b: number[]): number[] | null {
+  const n = b.length;
+  const M = new Float64Array(n * (n + 1));
+  for (let r = 0; r < n; r++) {
+    for (let c = 0; c < n; c++) M[r*(n+1)+c] = A[r][c];
+    M[r*(n+1)+n] = b[r];
+  }
+  for (let col = 0; col < n; col++) {
+    let pivRow = col, pivVal = Math.abs(M[col*(n+1)+col]);
+    for (let row = col+1; row < n; row++) {
+      const v = Math.abs(M[row*(n+1)+col]);
+      if (v > pivVal) { pivVal = v; pivRow = row; }
+    }
+    if (pivRow !== col) {
+      for (let j = col; j <= n; j++) {
+        const tmp = M[col*(n+1)+j]; M[col*(n+1)+j] = M[pivRow*(n+1)+j]; M[pivRow*(n+1)+j] = tmp;
+      }
+    }
+    if (Math.abs(M[col*(n+1)+col]) < 1e-14) return null;
+    const inv = 1 / M[col*(n+1)+col];
+    for (let j = col; j <= n; j++) M[col*(n+1)+j] *= inv;
+    for (let row = 0; row < n; row++) {
+      if (row === col) continue;
+      const fac = M[row*(n+1)+col];
+      if (fac === 0) continue;
+      for (let j = col; j <= n; j++) M[row*(n+1)+j] -= fac * M[col*(n+1)+j];
+    }
+  }
+  const sol: number[] = [];
+  for (let r = 0; r < n; r++) sol.push(M[r*(n+1)+n]);
+  return sol;
+}
+
+function eccIterate(
+  T_n: Float32Array, test: Float32Array, W: number, H: number, p: number[]
+): { p: number[]; rho: number; delta: number } | null {
+  const n = W * H;
+  const Iw = eccWarpAffine(test, W, H, p);
+  const { u: I_n, norm: normI } = eccVecNorm(Iw);
+  if (normI < 1e-10) return null;
+
+  const { gx, gy } = eccGradient(Iw, W, H);
+  const invNormI = 1 / normI;
+  for (let i = 0; i < n; i++) { gx[i] *= invNormI; gy[i] *= invNormI; }
+
+  const J0=new Float32Array(n),J1=new Float32Array(n),J2=new Float32Array(n);
+  const J3=new Float32Array(n),J4=new Float32Array(n),J5=new Float32Array(n);
+  for (let y = 0; y < H; y++) {
+    const row = y * W;
+    for (let x = 0; x < W; x++) {
+      const i = row + x, gxi = gx[i], gyi = gy[i];
+      J0[i]=gxi*x; J1[i]=gxi*y; J2[i]=gxi;
+      J3[i]=gyi*x; J4[i]=gyi*y; J5[i]=gyi;
+    }
+  }
+  const J = [J0,J1,J2,J3,J4,J5];
+
+  const rho = eccDot(T_n, I_n);
+  const JtT = J.map(col => eccDot(col, T_n));
+  const JtI = J.map(col => eccDot(col, I_n));
+
+  const Hmat: number[][] = [];
+  for (let k = 0; k < 6; k++) {
+    const row: number[] = [];
+    for (let l = 0; l < 6; l++) {
+      row.push(eccDot(J[k], J[l]) - JtI[k] * JtI[l]);
+    }
+    Hmat.push(row);
+  }
+  const rhs = JtT.map((v, k) => v - rho * JtI[k]);
+  const dp = eccSolve(Hmat, rhs);
+  if (!dp) return null;
+
+  const newP = p.map((v, k) => v + dp[k]);
+  let d2 = 0; for (let k = 0; k < 6; k++) d2 += dp[k]*dp[k];
+  return { p: newP, rho, delta: Math.sqrt(d2) };
+}
+
+function eccGrayToCanvas(gray: Float32Array, W: number, H: number): HTMLCanvasElement {
+  const out = document.createElement('canvas');
+  out.width = W; out.height = H;
+  const ctx = out.getContext('2d')!;
+  const id = ctx.createImageData(W, H);
+  const d = id.data;
+  for (let i = 0; i < W * H; i++) {
+    const v = (Math.max(0, Math.min(1, gray[i])) * 255 + 0.5) | 0;
+    const p = i * 4;
+    d[p] = v; d[p+1] = v; d[p+2] = v; d[p+3] = 255;
+  }
+  ctx.putImageData(id, 0, 0);
+  return out;
+}
+
+// Scale factor between the warp canvas and the final grid — shared by the
+// extractor and the reference builder so they can never drift apart.
+const WARP_SCALE = 8;
+
+// Reference canvas: white background + black outer border frame + black
+// anchor square at its known position — nothing about the actual data bits,
+// which aren't known ahead of the (still-pending) encoding scheme. Built
+// once per setting at the warp scale, cached — same "known structure only"
+// idea as TS's buildReferenceForConfig, minus the corner-code blocks TS has
+// and this marker doesn't.
+const eccReferenceCache = new Map<string, { smallNorm: Float32Array }>();
+
+function buildCigReferenceCanvas(setting: CigSetting): HTMLCanvasElement {
+  const w = setting.finalW * WARP_SCALE, h = setting.finalH * WARP_SCALE;
+  const c = document.createElement('canvas');
+  c.width = w; c.height = h;
+  const ctx = c.getContext('2d')!;
+  ctx.fillStyle = '#ffffff';
+  ctx.fillRect(0, 0, w, h);
+  ctx.fillStyle = '#000000';
+  const b = setting.outerBorder * WARP_SCALE;
+  ctx.fillRect(0, 0, w, b);
+  ctx.fillRect(0, h - b, w, b);
+  ctx.fillRect(0, b, b, h - 2 * b);
+  ctx.fillRect(w - b, b, b, h - 2 * b);
+  const sq = setting.anchorSquare * WARP_SCALE, wb = setting.whiteBorder * WARP_SCALE;
+  ctx.fillRect(Math.round((w - sq) / 2), b + wb, sq, sq);
+  return c;
+}
+
+function getEccReferenceSmallNorm(setting: CigSetting): Float32Array {
+  const cached = eccReferenceCache.get(setting.id);
+  if (cached) return cached.smallNorm;
+  const fullCanvas = buildCigReferenceCanvas(setting);
+  const smallCanvas = document.createElement('canvas');
+  smallCanvas.width = setting.finalW; smallCanvas.height = setting.finalH;
+  smallCanvas.getContext('2d', { willReadFrequently: true })!.drawImage(fullCanvas, 0, 0, setting.finalW, setting.finalH);
+  const smallGray = eccCanvasToGray(smallCanvas, setting.finalW, setting.finalH);
+  const { u, norm } = eccVecNorm(smallGray);
+  const smallNorm = norm < 1e-10 ? smallGray : u;
+  eccReferenceCache.set(setting.id, { smallNorm });
+  return smallNorm;
+}
+
+// Aligns an already-warped, already-oriented full-scale grayscale canvas
+// against the setting's reference. Iterates at the small (final grid) scale
+// for speed, then scales the found translation up to apply one affine warp
+// at the full warp scale — same two-tier approach as TS's eccAlign.
+function eccAlignCig(orientedFullGray: HTMLCanvasElement, setting: CigSetting, warpW: number, warpH: number): HTMLCanvasElement {
+  const T_n = getEccReferenceSmallNorm(setting);
+
+  const testSmall = document.createElement('canvas');
+  testSmall.width = setting.finalW; testSmall.height = setting.finalH;
+  testSmall.getContext('2d', { willReadFrequently: true })!.drawImage(orientedFullGray, 0, 0, setting.finalW, setting.finalH);
+  const testG = eccCanvasToGray(testSmall, setting.finalW, setting.finalH);
+
+  let p = [1, 0, 0, 0, 1, 0];
+  const MAX_ITER = 50, EPS = 1e-3;
+  for (let iter = 0; iter < MAX_ITER; iter++) {
+    const res = eccIterate(T_n, testG, setting.finalW, setting.finalH, p);
+    if (!res) break; // solver singular — proceed with whatever p was last found (identity if iter 0)
+    p = res.p;
+    if (res.delta < EPS && iter > 1) break;
+  }
+
+  const pFull = [...p];
+  pFull[2] *= WARP_SCALE;
+  pFull[5] *= WARP_SCALE;
+
+  const testFull = eccCanvasToGray(orientedFullGray, warpW, warpH);
+  const aligned = eccWarpAffine(testFull, warpW, warpH, pFull);
+  return eccGrayToCanvas(aligned, warpW, warpH);
+}
 
 function extractGridFromCapture(
   cv: any, // eslint-disable-line @typescript-eslint/no-explicit-any -- OpenCV.js Mat/etc have no first-party types
@@ -367,25 +617,58 @@ function extractGridFromCapture(
   corners: { tl: Point; tr: Point; br: Point; bl: Point },
   setting: CigSetting,
 ): ExtractResult {
-  const { tl, tr, br, bl } = corners;
   // Which quad edge is the SHORT (width) side vs the LONG (height) side —
   // the 2:1 aspect itself disambiguates this regardless of how the marker
   // happened to be rotated on screen. tl/tr/br/bl already trace the quad's
   // perimeter in a fixed winding order, so this can only ever produce a
   // correctly-handed warp or its 180° rotation — never a mirror image. The
   // 180° case is resolved separately below via the anchor-band contrast test.
-  const tlTrIsWidth = dist(tl, tr) < dist(tl, bl);
+  const { tl: rawTl, tr: rawTr, br: rawBr, bl: rawBl } = corners;
+  const tlTrIsWidth = dist(rawTl, rawTr) < dist(rawTl, rawBl);
   // Warp to an integer multiple of the true grid size (not directly to
   // final_w x final_h) so cv.resize's AREA interpolation downsamples
   // properly — same reasoning as TS's applyPerspective + resize pattern.
-  const SCALE = 8;
-  const warpW = setting.finalW * SCALE, warpH = setting.finalH * SCALE;
+  // WARP_SCALE is shared with the ECC reference builder so the two can
+  // never drift apart.
+  const warpW = setting.finalW * WARP_SCALE, warpH = setting.finalH * WARP_SCALE;
+  // Sub-pixel corner refinement max shift, in full-video-res pixels — the
+  // detector's corners come from binary-component extrema, which land within
+  // a few pixels of the true edge but not sub-pixel-accurate. cornerSubPix
+  // nudges each one toward the actual gradient corner in the ORIGINAL
+  // (unthresholded) image, the same "fix residual corner-detection
+  // imprecision before warping" idea as TS's ECC alignment step, at a
+  // fraction of the cost — no reference canvas or per-frame solver needed.
+  // Clamped defensively: cornerSubPix has no inherent bound and can
+  // occasionally lock onto the wrong nearby feature on a noisy/blurry
+  // capture, so a per-corner shift past this is rejected, not trusted.
+  const CORNER_REFINE_MAX_SHIFT_PX = 6;
 
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  let srcMat: any, srcPts: any, dstPts: any, M: any, warped: any, gray: any, small: any, bin: any;
+  let srcMat: any, srcGray: any, srcPts: any, dstPts: any, M: any, warped: any, gray: any, small: any, bin: any, alignedMat: any, alignedGray: any, alignedSmall: any, alignedBin: any;
   try {
     const imgData = frameCanvas.getContext('2d')!.getImageData(0, 0, frameCanvas.width, frameCanvas.height);
     srcMat = cv.matFromImageData(imgData);
+
+    srcGray = new cv.Mat();
+    cv.cvtColor(srcMat, srcGray, cv.COLOR_RGBA2GRAY);
+    const refinable = cv.matFromArray(4, 1, cv.CV_32FC2, new Float32Array([
+      rawTl.x, rawTl.y, rawTr.x, rawTr.y, rawBr.x, rawBr.y, rawBl.x, rawBl.y,
+    ]));
+    try {
+      cv.cornerSubPix(
+        srcGray, refinable,
+        new cv.Size(5, 5), new cv.Size(-1, -1),
+        new cv.TermCriteria(cv.TermCriteria_EPS + cv.TermCriteria_COUNT, 30, 0.01),
+      );
+    } catch { /* refinement is best-effort — fall through with raw corners on failure */ }
+    const raw = [rawTl, rawTr, rawBr, rawBl];
+    const refined: Point[] = raw.map((p, i) => {
+      const rx = refinable.data32F[i * 2], ry = refinable.data32F[i * 2 + 1];
+      return dist(p, { x: rx, y: ry }) <= CORNER_REFINE_MAX_SHIFT_PX ? { x: rx, y: ry } : p;
+    });
+    refinable.delete();
+    const [tl, tr, br, bl] = refined;
+
     srcPts = cv.matFromArray(4, 1, cv.CV_32FC2, new Float32Array([tl.x, tl.y, tr.x, tr.y, br.x, br.y, bl.x, bl.y]));
     const dst = tlTrIsWidth
       ? [0, 0, warpW, 0, warpW, warpH, 0, warpH]
@@ -448,25 +731,66 @@ function extractGridFromCapture(
     }
     const flip = !winnerIsTop;
 
+    // ECC alignment runs AFTER orientation is resolved (an affine warp can't
+    // fix a 180° flip, only residual scale/rotation/skew/translation error)
+    // — same ordering TS uses. Physically rotate the full-scale grayscale
+    // warp into canonical orientation (anchor always "at the top") first,
+    // so it lines up with the reference, which is only ever built in that
+    // one canonical orientation.
+    const grayAsCanvas = document.createElement('canvas');
+    grayAsCanvas.width = warpW; grayAsCanvas.height = warpH;
+    cv.imshow(grayAsCanvas, gray);
+    let orientedFullGray = grayAsCanvas;
+    if (flip) {
+      const rotated = document.createElement('canvas');
+      rotated.width = warpW; rotated.height = warpH;
+      const rctx = rotated.getContext('2d')!;
+      rctx.translate(warpW / 2, warpH / 2);
+      rctx.rotate(Math.PI);
+      rctx.drawImage(grayAsCanvas, -warpW / 2, -warpH / 2);
+      orientedFullGray = rotated;
+    }
+
+    const alignedCanvas = eccAlignCig(orientedFullGray, setting, warpW, warpH);
+
+    // Re-resize and re-threshold from the ALIGNED image — the earlier
+    // `bin` was only ever a first pass to resolve orientation cheaply
+    // before spending ECC's per-frame solve on a frame that might have
+    // failed anyway.
+    const alignedImgData = alignedCanvas.getContext('2d')!.getImageData(0, 0, warpW, warpH);
+    alignedMat = cv.matFromImageData(alignedImgData);
+    alignedGray = new cv.Mat();
+    cv.cvtColor(alignedMat, alignedGray, cv.COLOR_RGBA2GRAY);
+    alignedSmall = new cv.Mat();
+    cv.resize(alignedGray, alignedSmall, new cv.Size(setting.finalW, setting.finalH), 0, 0, cv.INTER_AREA);
+    alignedBin = new cv.Mat();
+    cv.threshold(alignedSmall, alignedBin, 0, 255, cv.THRESH_BINARY | cv.THRESH_OTSU);
+
+    let finalPreview: HTMLCanvasElement | undefined = previewCanvas;
+    try {
+      const pc = document.createElement('canvas');
+      pc.width = setting.finalW; pc.height = setting.finalH;
+      cv.imshow(pc, alignedBin);
+      finalPreview = pc;
+    } catch { /* fall back to the pre-ECC preview if this fails */ }
+
     // Read the noise region, row-major, white=1/black=0 (the notebook's own
-    // convention). trueRow/trueCol are canonical coordinates (anchor always
-    // "at the top"); rawRow/rawCol map back into the actual warp, mirrored
-    // if the anchor turned out to be at the bottom.
+    // convention). Orientation is already physically corrected above, so no
+    // flip remapping is needed here — trueRow/trueCol read straight through.
     const bits: string[] = [];
     for (let ry = 0; ry < setting.noiseH; ry++) {
       for (let rx = 0; rx < setting.noiseW; rx++) {
         const trueRow = setting.outerBorder + setting.anchorRegion + ry;
         const trueCol = setting.outerBorder + rx;
-        const rawRow = flip ? setting.finalH - 1 - trueRow : trueRow;
-        const rawCol = flip ? setting.finalW - 1 - trueCol : trueCol;
-        bits.push(bin.ucharAt(rawRow, rawCol) > 128 ? '1' : '0');
+        bits.push(alignedBin.ucharAt(trueRow, trueCol) > 128 ? '1' : '0');
       }
     }
-    return { ok: true, message: 'extracted', bits: bits.join(''), previewCanvas };
+    return { ok: true, message: 'extracted', bits: bits.join(''), previewCanvas: finalPreview };
   } catch (e) {
     return { ok: false, message: e instanceof Error ? e.message : String(e) };
   } finally {
-    [srcMat, srcPts, dstPts, M, warped, gray, small, bin].forEach((m) => { try { m?.delete(); } catch { /* already freed */ } });
+    [srcMat, srcGray, srcPts, dstPts, M, warped, gray, small, bin, alignedMat, alignedGray, alignedSmall, alignedBin]
+      .forEach((m) => { try { m?.delete(); } catch { /* already freed */ } });
   }
 }
 
@@ -489,6 +813,29 @@ export default function CigarettePocPage() {
   // Full-video-resolution snapshots + corners, captured as matches are found
   // during 'capturing'. Processed all at once once GRID_FRAMES is reached.
   const capturedFramesRef = useRef<Array<{ canvas: HTMLCanvasElement; corners: { tl: Point; tr: Point; br: Point; bl: Point } }>>([]);
+
+  // ─── Ported from TS/QR's zoom-persistence-across-screen-lock fix ──────────
+  // Single source of truth for "what zoom SHOULD be applied right now" — read
+  // by applyDesiredConstraints and the mute/resume reassert logic, kept in a
+  // ref (not just zoomLevel state) so a timer callback registered well before
+  // a resume always reads the CURRENT desired value.
+  const zoomLatestRef = useRef(1);
+  const desiredFocusModeRef = useRef<string | null>(null);
+  // Debounces track.onmute — see applyDesiredConstraints's comment for why
+  // mute alone must not be treated as a hard failure.
+  const muteGraceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  // Guards against a stream that opens successfully but never fires
+  // onloadedmetadata (e.g. genuinely open in another tab/app). Visibility-
+  // aware — only counts down while the tab is actually visible, since a
+  // backgrounded tab's video legitimately never decodes until foregrounded.
+  const streamStartTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const STREAM_START_TIMEOUT_MS = 3000;
+  // Camera diagnostics from this session's startCamera() — carried through
+  // to processCapturedFrames' final summary log, so one log line ties
+  // together device capability + negotiated resolution + zoom + resulting
+  // BER. That's the data a future camera-tiering spec for this marker would
+  // actually get authored from (no colleague spec exists yet, unlike TS/QR).
+  const cameraDiagRef = useRef<{ minFocusDistance?: number; negotiatedW?: number; negotiatedH?: number }>({});
 
   const { addLog, logs } = useDebug();
 
@@ -527,7 +874,115 @@ export default function CigarettePocPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  // THE fix for zoom not surviving a screen lock — ported verbatim from TS/QR
+  // (see src/app/ts/all/page.tsx for the full writeup). applyConstraints()
+  // REPLACES the track's whole constraint set, it doesn't merge into it —
+  // sending zoom, then focusMode, then torch as three separate calls leaves
+  // the track's stored set as whichever went last, silently dropping the
+  // others. So every call sends the FULL desired set together, keeping zoom
+  // permanently in the stored set the browser restores after a camera-session
+  // restart (screen lock/unlock reliably triggers one).
+  const applyDesiredConstraints = (track: MediaStreamTrack, zoomOverride?: number) => {
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any -- vendor extensions
+    const caps = track.getCapabilities() as any;
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const set: any = {};
+    if (caps?.zoom) {
+      const target = zoomOverride ?? zoomLatestRef.current;
+      set.zoom = Math.min(target, caps.zoom.max ?? target);
+    }
+    if (desiredFocusModeRef.current) set.focusMode = desiredFocusModeRef.current;
+    if (caps?.torch) set.torch = false;
+    if (Object.keys(set).length === 0) return Promise.resolve();
+    return track.applyConstraints({ advanced: [set] });
+  };
+
+  // Belt-and-braces on top of the constraint-set fix above — a plain re-apply
+  // of the SAME value the browser already believes is set can be silently
+  // treated as a no-op, so this nudges to a different value first to force
+  // the pipeline to actually re-program the hardware, then applies the real
+  // target. Retries a couple of times since the camera pipeline's internal
+  // restart can land after the first attempt and clobber it.
+  const reassertConstraintsAfterResume = (track: MediaStreamTrack) => {
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const caps = track.getCapabilities() as any;
+    if (!caps?.zoom || caps.zoom.max <= caps.zoom.min) {
+      addLog(`[RESUME] no usable zoom range (caps.zoom=${JSON.stringify(caps?.zoom)}) — applying focusMode/torch only`);
+      applyDesiredConstraints(track).catch((e) => addLog(`[RESUME] applyDesiredConstraints (no-zoom path) failed: ${e instanceof Error ? e.message : String(e)}`));
+      return;
+    }
+    const target = Math.min(zoomLatestRef.current, caps.zoom.max ?? zoomLatestRef.current);
+    const capMin = caps.zoom.min ?? 1;
+    const step = typeof caps.zoom.step === 'number' && caps.zoom.step > 0 ? caps.zoom.step : 0.1;
+    const nudge = target - step >= capMin ? target - step : Math.min(target + step, caps.zoom.max ?? target);
+    addLog(`[RESUME] reasserting zoom: target=${target}x nudge=${nudge}x (zoomLatestRef=${zoomLatestRef.current}, caps.zoom=${JSON.stringify(caps.zoom)})`);
+
+    let attempt = 0;
+    const MAX_ATTEMPTS = 3;
+    const RETRY_MS = 500;
+    const tryApply = async () => {
+      attempt++;
+      try {
+        if (nudge !== target) await applyDesiredConstraints(track, nudge);
+        await applyDesiredConstraints(track, target);
+        const settled = (track.getSettings() as unknown as { zoom?: number }).zoom;
+        addLog(`[RESUME] attempt ${attempt}: applied ${nudge}x → ${target}x, track.getSettings().zoom now reports ${settled}`);
+      } catch (e) {
+        addLog(`[RESUME] attempt ${attempt} threw: ${e instanceof Error ? `${e.name}: ${e.message}` : String(e)}`);
+      }
+      if (attempt < MAX_ATTEMPTS) setTimeout(tryApply, RETRY_MS);
+    };
+    tryApply();
+  };
+
+  // Debounces track.onmute — mute fires on ANY capture suspend, not just a
+  // real screen lock, so a brief interruption recovers silently; only one
+  // that outlasts the grace window falls through to a hard failure.
+  const MUTE_GRACE_MS = 2500;
+  const attachInterruptionHandlers = (track: MediaStreamTrack, onHardFail: () => void) => {
+    track.onmute = () => {
+      addLog(`[TRACK] onmute fired (muted=${track.muted}) — grace timer ${muteGraceTimerRef.current ? 'already running' : `starting (${MUTE_GRACE_MS}ms)`}`);
+      if (muteGraceTimerRef.current) return;
+      muteGraceTimerRef.current = setTimeout(() => {
+        addLog(`[TRACK] grace period expired without unmute — treating as real interruption`);
+        muteGraceTimerRef.current = null;
+        onHardFail();
+      }, MUTE_GRACE_MS);
+    };
+    track.onunmute = () => {
+      addLog(`[TRACK] onunmute fired (muted=${track.muted}) — reasserting constraints`);
+      if (muteGraceTimerRef.current) { clearTimeout(muteGraceTimerRef.current); muteGraceTimerRef.current = null; }
+      reassertConstraintsAfterResume(track);
+    };
+    track.onended = () => {
+      addLog(`[TRACK] onended fired (readyState=${track.readyState})`);
+      if (muteGraceTimerRef.current) { clearTimeout(muteGraceTimerRef.current); muteGraceTimerRef.current = null; }
+      onHardFail();
+    };
+  };
+
+  // Second, independent "we're back" signal — onunmute firing is empirically
+  // unreliable across browsers (per the W3C mediacapture-image explainer's
+  // own caveat); document.visibilitychange catches a resume even when
+  // onunmute never fires at all.
+  useEffect(() => {
+    const handleVisibilityChange = () => {
+      if (document.visibilityState !== 'visible') return;
+      const stream = videoRef.current?.srcObject as MediaStream | null;
+      const track = stream?.getVideoTracks()[0];
+      if (!track) return;
+      addLog(`[VISIBILITY] page visible again (track.muted=${track.muted}, readyState=${track.readyState}) — clearing any pending grace timer and reasserting`);
+      if (muteGraceTimerRef.current) { clearTimeout(muteGraceTimerRef.current); muteGraceTimerRef.current = null; }
+      reassertConstraintsAfterResume(track);
+    };
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    return () => document.removeEventListener('visibilitychange', handleVisibilityChange);
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- reads refs/addLog only, mount-once by design
+  }, []);
+
   const startCamera = async () => {
+    const t0 = performance.now();
+    const ms = () => `+${Math.round(performance.now() - t0)}ms`;
     setErrorMsg(null);
     setCameraInitialising(true);
     // Release any previous stream before opening a new one — matters for
@@ -535,24 +990,130 @@ export default function CigarettePocPage() {
     // go of the hardware and the next getUserMedia can fail outright.
     activeTrackRef.current?.stop();
     try {
-      addLog('[CIG] requesting camera (1080x1080 ideal)…');
+      addLog('[CIG] requesting camera permission…');
+      const probeStream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment' } });
+      probeStream.getTracks().forEach((t) => t.stop());
+
+      const mediaDevices = await navigator.mediaDevices.enumerateDevices();
+      const videoInputs = mediaDevices.filter((d) => d.kind === 'videoinput');
+      const backCameras = videoInputs.filter((d) => d.label.toLowerCase().includes('back'));
+      const candidates = backCameras.length > 0 ? backCameras : videoInputs;
+      addLog(`[CIG] enumerate ${ms()} → ${candidates.length} candidate cam(s)`);
+
+      // Reusing TS Fingerprint's exact camera-tiering table (selectCameraForTS,
+      // src/lib/camera.ts) as a placeholder — no colleague-supplied spec exists
+      // yet for THIS marker's own focus-distance/zoom/resolution bands, and
+      // TS's numbers were tuned for a physically larger marker, so treat this
+      // as unvalidated until tested for real against this marker's own scale.
+      const result = await selectCameraForTS(
+        candidates,
+        (message) => addLog(`[CIG/CAM] camera selection failed: ${message}`),
+        (message) => addLog(message),
+      );
+      if (!result.deviceId || !result.tier) {
+        setCameraInitialising(false);
+        setErrorMsg("This device's camera is not compatible with scanning. Please try a different device.");
+        setStatus('error');
+        return;
+      }
+      const chosenId = result.deviceId;
+      const tier: TSCameraTier = result.tier;
+      addLog(`[CIG/CAM] selected ${chosenId.slice(0, 8)}… → tier ${tier.cameraIdealPx}px/${tier.zoom}x ${ms()}`);
+
       const stream = await navigator.mediaDevices.getUserMedia({
-        video: { facingMode: 'environment', width: { ideal: 1080 }, height: { ideal: 1080 } },
+        video: { deviceId: { exact: chosenId }, width: { ideal: tier.cameraIdealPx }, height: { ideal: tier.cameraIdealPx } },
       });
+      addLog(`[CIG] final stream open ${ms()}`);
+
       const video = videoRef.current;
       if (!video) return;
       video.srcObject = stream;
+
+      // Only ever fails after a full, UNINTERRUPTED 3s of the tab being
+      // genuinely visible with no onloadedmetadata — never counts time spent
+      // backgrounded. See the QR pages' identical pattern for the full
+      // reasoning (a stale timer must not fire on time spent hidden, or it'd
+      // break the ordinary "minimize and reopen → camera just works" case).
+      let metadataSettled = false;
+      const clearStreamStartTimeout = () => {
+        if (streamStartTimeoutRef.current) { clearTimeout(streamStartTimeoutRef.current); streamStartTimeoutRef.current = null; }
+      };
+      const onVisibilityChangeForStreamStart = () => {
+        if (metadataSettled) return;
+        if (document.visibilityState !== 'visible') { clearStreamStartTimeout(); return; }
+        clearStreamStartTimeout();
+        addLog(`[INIT] tab visible, arming ${STREAM_START_TIMEOUT_MS}ms stream-start timeout`);
+        streamStartTimeoutRef.current = setTimeout(() => {
+          streamStartTimeoutRef.current = null;
+          addLog(`[INIT] no video metadata within ${STREAM_START_TIMEOUT_MS}ms of continuous visible time — treating camera as inaccessible`);
+          document.removeEventListener('visibilitychange', onVisibilityChangeForStreamStart);
+          stream.getTracks().forEach((t) => t.stop());
+          video.onloadedmetadata = null;
+          video.srcObject = null;
+          setCameraInitialising(false);
+          setErrorMsg('Camera unavailable. Please close other apps using the camera and try again.');
+          setStatus('error');
+        }, STREAM_START_TIMEOUT_MS);
+      };
+      document.addEventListener('visibilitychange', onVisibilityChangeForStreamStart);
+      onVisibilityChangeForStreamStart();
+
       video.onloadedmetadata = () => {
+        metadataSettled = true;
+        clearStreamStartTimeout();
+        document.removeEventListener('visibilitychange', onVisibilityChangeForStreamStart);
         video.play().catch(() => {});
         const track = stream.getVideoTracks()[0];
         activeTrackRef.current = track;
+
+        const onTrackInterrupted = () => {
+          addLog('[CIG] camera interrupted (onended) — please retry');
+          setErrorMsg('Camera unavailable. Please close other apps using the camera and try again.');
+          setStatus('error');
+        };
+        attachInterruptionHandlers(track, onTrackInterrupted);
+
         // eslint-disable-next-line @typescript-eslint/no-explicit-any -- vendor extensions
         const caps = track.getCapabilities() as any;
-        if (caps?.zoom) {
-          setZoomRange({ min: caps.zoom.min ?? 1, max: caps.zoom.max ?? 8 });
-          setZoomLevel(caps.zoom.min ?? 1);
+        const camSettings = track.getSettings();
+        cameraDiagRef.current = { minFocusDistance: caps?.focusDistance?.min, negotiatedW: camSettings.width, negotiatedH: camSettings.height };
+        addLog(`[CIG/CAM] requested=${tier.cameraIdealPx} actual=${camSettings.width}x${camSettings.height} tier=${tier.cameraIdealPx}px/${tier.zoom}x zoom cap=${JSON.stringify(caps?.zoom)}`);
+
+        // Hard checks, same as TS — the spec's "if X not available, show
+        // Device not supported", not a silent best-effort cap.
+        const negotiated = Math.min(camSettings.width ?? 0, camSettings.height ?? 0);
+        if (negotiated < tier.cameraIdealPx * 0.9) {
+          addLog(`[CIG/CAM] resolution check failed: negotiated ${negotiated}px < required ${(tier.cameraIdealPx * 0.9).toFixed(0)}px`);
+          stream.getTracks().forEach((t) => t.stop());
+          video.srcObject = null;
+          setCameraInitialising(false);
+          setErrorMsg("This device's camera is not compatible with scanning. Please try a different device.");
+          setStatus('error');
+          return;
         }
-        addLog(`[CIG] video ready (${video.videoWidth}x${video.videoHeight}), zoom cap=${JSON.stringify(caps?.zoom)}`);
+        if (caps?.zoom) {
+          const min = caps.zoom.min ?? 1, max = caps.zoom.max ?? 8;
+          if (max < tier.zoom) {
+            addLog(`[CIG/CAM] zoom check failed: camera max ${max}x < required ${tier.zoom}x`);
+            stream.getTracks().forEach((t) => t.stop());
+            video.srcObject = null;
+            setCameraInitialising(false);
+            setErrorMsg("This device's camera is not compatible with scanning. Please try a different device.");
+            setStatus('error');
+            return;
+          }
+          setZoomRange({ min, max });
+          zoomLatestRef.current = tier.zoom;
+          setZoomLevel(tier.zoom);
+        }
+        if (caps?.focusMode) {
+          const modes: string[] = caps.focusMode;
+          desiredFocusModeRef.current = modes.includes('continuous') ? 'continuous' : modes.includes('single-shot') ? 'single-shot' : null;
+        } else {
+          desiredFocusModeRef.current = null;
+        }
+        applyDesiredConstraints(track).catch((e) => addLog(`[CIG] applyDesiredConstraints failed: ${e instanceof Error ? e.message : String(e)}`));
+
         if (!detectionCanvasRef.current) {
           const dc = document.createElement('canvas');
           detectionCanvasRef.current = dc;
@@ -587,9 +1148,11 @@ export default function CigarettePocPage() {
 
   const handleZoomChange = (val: number) => {
     setZoomLevel(val);
+    zoomLatestRef.current = val;
     const track = activeTrackRef.current;
     if (!track) return;
-    track.applyConstraints({ advanced: [{ zoom: val } as unknown as Record<string, unknown>] }).catch(() => {});
+    // Full desired set, not zoom alone — see applyDesiredConstraints.
+    applyDesiredConstraints(track, val).catch(() => {});
   };
 
   // Runs once all GRID_FRAMES have been captured — warps + extracts each one
@@ -634,8 +1197,20 @@ export default function CigarettePocPage() {
     }
 
     setFrameResults(results);
-    setAvgBer(berCount > 0 ? berSum / berCount : null);
+    const finalAvgBer = berCount > 0 ? berSum / berCount : null;
+    setAvgBer(finalAvgBer);
     setStatus('done');
+
+    // One line tying device capability + negotiated resolution + zoom +
+    // resulting BER together — the data point a future camera-tiering spec
+    // for this marker would get authored from.
+    const diag = cameraDiagRef.current;
+    addLog(
+      `[CIG/RUN] setting=${setting.id} minFocusDistance=${diag.minFocusDistance ?? 'unknown'} ` +
+      `negotiatedRes=${diag.negotiatedW ?? '?'}x${diag.negotiatedH ?? '?'} zoom=${zoomLatestRef.current}x ` +
+      `avgBER=${finalAvgBer !== null ? finalAvgBer.toFixed(2) + '%' : 'n/a (no ground truth)'} ` +
+      `frames=${berCount}/${capturedFramesRef.current.length} scored`,
+    );
   };
 
   const loop = () => {
