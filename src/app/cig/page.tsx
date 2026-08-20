@@ -361,7 +361,17 @@ const GRID_FRAMES = 20;
 // structure reference, read out the noise-region bits. Pure function (no
 // React state) so it can run in a loop over 20 captured frames without
 // touching component state each time. ─────────────────────────────────────
-type ExtractResult = { ok: boolean; message: string; bits?: string; previewCanvas?: HTMLCanvasElement; referenceCanvas?: HTMLCanvasElement; eccDebug?: string };
+type ExtractResult = {
+  ok: boolean; message: string; bits?: string; previewCanvas?: HTMLCanvasElement;
+  referenceCanvas?: HTMLCanvasElement; eccDebug?: string;
+  // Diagnostic-only alternate readings of the SAME thresholded grid, to tell
+  // a genuine coordinate/winding bug (e.g. the perspective warp accidentally
+  // producing a mirror instead of a true rotation for some in-frame angles —
+  // something a 180°-flip-only orientation check can never fix) apart from
+  // real noise/misalignment. Never used for the actual returned `bits` —
+  // only scored against pasted ground truth as a data-driven check.
+  bitsRowRev?: string; bitsColRev?: string; bitsBothRev?: string;
+};
 
 // ─── ECC (Enhanced Correlation Coefficient) sub-pixel alignment — ported
 // verbatim from TS Fingerprint's eccAlign (src/app/ts/all/page.tsx). Runs
@@ -809,9 +819,15 @@ function extractGridFromCapture(
     } catch { /* fall back to the pre-ECC preview if this fails */ }
 
     // Read the noise region, row-major, white=1/black=0 (the notebook's own
-    // convention). Orientation is already physically corrected above, so no
-    // flip remapping is needed here — trueRow/trueCol read straight through.
+    // convention — verified byte-for-byte against generate_cig_marker's own
+    // canvas[avail_2d] assignment, which numpy also walks row-major over the
+    // same tall(rows) x narrow(cols) shape). Orientation is already
+    // physically corrected above, so no flip remapping is needed here —
+    // trueRow/trueCol read straight through.
     const bits: string[] = [];
+    const bitsRowRev: string[] = [];  // rows read bottom-to-top
+    const bitsColRev: string[] = [];  // each row read right-to-left
+    const bitsBothRev: string[] = []; // both — 180° rotation of just the noise sub-grid
     for (let ry = 0; ry < setting.noiseH; ry++) {
       for (let rx = 0; rx < setting.noiseW; rx++) {
         const trueRow = setting.outerBorder + setting.anchorRegion + ry;
@@ -819,10 +835,28 @@ function extractGridFromCapture(
         bits.push(alignedBin.ucharAt(trueRow, trueCol) > 128 ? '1' : '0');
       }
     }
+    for (let ry = setting.noiseH - 1; ry >= 0; ry--) {
+      for (let rx = 0; rx < setting.noiseW; rx++) {
+        bitsRowRev.push(alignedBin.ucharAt(setting.outerBorder + setting.anchorRegion + ry, setting.outerBorder + rx) > 128 ? '1' : '0');
+      }
+    }
+    for (let ry = 0; ry < setting.noiseH; ry++) {
+      for (let rx = setting.noiseW - 1; rx >= 0; rx--) {
+        bitsColRev.push(alignedBin.ucharAt(setting.outerBorder + setting.anchorRegion + ry, setting.outerBorder + rx) > 128 ? '1' : '0');
+      }
+    }
+    for (let ry = setting.noiseH - 1; ry >= 0; ry--) {
+      for (let rx = setting.noiseW - 1; rx >= 0; rx--) {
+        bitsBothRev.push(alignedBin.ucharAt(setting.outerBorder + setting.anchorRegion + ry, setting.outerBorder + rx) > 128 ? '1' : '0');
+      }
+    }
     return {
       ok: true,
       message: 'extracted',
       bits: bits.join(''),
+      bitsRowRev: bitsRowRev.join(''),
+      bitsColRev: bitsColRev.join(''),
+      bitsBothRev: bitsBothRev.join(''),
       previewCanvas: finalPreview,
       referenceCanvas: eccResult.referenceCanvas,
       eccDebug: eccResult.debug,
@@ -1215,6 +1249,8 @@ export default function CigarettePocPage() {
     const results: FrameResult[] = [];
     let berSum = 0, berCount = 0;
     let capturedReferenceUrl: string | null = null;
+    const variantBerSums = { normal: 0, rowRev: 0, colRev: 0, bothRev: 0 };
+    let variantBerCount = 0;
 
     for (let i = 0; i < capturedFramesRef.current.length; i++) {
       const { canvas, corners } = capturedFramesRef.current[i];
@@ -1240,6 +1276,43 @@ export default function CigarettePocPage() {
       const lengthNote = r.bits.length !== ground.length ? ` (length mismatch: extracted ${r.bits.length}, pasted ${ground.length})` : '';
       results.push({ ok: true, ber, mismatches, compared, message: `BER ${ber.toFixed(2)}%${lengthNote}`, previewUrl: previewUrlForFrame, eccDebug: r.eccDebug });
       addLog(`[CIG] frame ${i + 1}: BER=${ber.toFixed(2)}% (${mismatches}/${compared})${lengthNote}`);
+
+      // Diagnostic-only: is this actually a coordinate/winding bug (the warp
+      // producing a mirror instead of a true rotation for some in-frame
+      // angles — something the 180°-flip-only orientation check can never
+      // fix) rather than real noise? Score the same thresholded grid read in
+      // 3 other simple orders and see if any of them fits the pasted ground
+      // truth dramatically better. Never affects the actual returned bits —
+      // purely informational, judged by your own pasted ground truth.
+      const berOf = (candidate?: string) => {
+        if (!candidate) return null;
+        const n = Math.min(candidate.length, ground.length);
+        let mm = 0;
+        for (let b = 0; b < n; b++) if (candidate[b] !== ground[b]) mm++;
+        return (mm / n) * 100;
+      };
+      const variants = {
+        normal: ber,
+        rowRev: berOf(r.bitsRowRev),
+        colRev: berOf(r.bitsColRev),
+        bothRev: berOf(r.bitsBothRev),
+      };
+      addLog(`[CIG/DIAG] frame ${i + 1} BER by read-order — normal=${variants.normal.toFixed(1)}% rowRev=${variants.rowRev?.toFixed(1)}% colRev=${variants.colRev?.toFixed(1)}% bothRev=${variants.bothRev?.toFixed(1)}%`);
+      variantBerSums.normal += variants.normal;
+      variantBerSums.rowRev += variants.rowRev ?? variants.normal;
+      variantBerSums.colRev += variants.colRev ?? variants.normal;
+      variantBerSums.bothRev += variants.bothRev ?? variants.normal;
+      variantBerCount++;
+    }
+
+    if (variantBerCount > 0) {
+      const avgOf = (sum: number) => (sum / variantBerCount).toFixed(2);
+      addLog(
+        `[CIG/DIAG] AVERAGE BER by read-order across ${variantBerCount} frames — ` +
+        `normal=${avgOf(variantBerSums.normal)}% rowRev=${avgOf(variantBerSums.rowRev)}% ` +
+        `colRev=${avgOf(variantBerSums.colRev)}% bothRev=${avgOf(variantBerSums.bothRev)}% ` +
+        `— if one of these is dramatically lower than the others, that's the actual bit-read order to use.`,
+      );
     }
 
     setFrameResults(results);
