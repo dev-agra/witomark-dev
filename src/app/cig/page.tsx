@@ -1002,7 +1002,7 @@ export default function CigarettePocPage() {
   const [capturedCount, setCapturedCount] = useState(0);
 
   const [cvReady, setCvReady] = useState(false);
-  const [selectedLetter, setSelectedLetter] = useState("t"); // only 't' is actually in use right now
+  const [selectedLetter, setSelectedLetter] = useState("t"); // just the default — all 20 settings are being validated
   const [pastedBits, setPastedBits] = useState("");
   const [frameResults, setFrameResults] = useState<FrameResult[]>([]);
   const [avgBer, setAvgBer] = useState<number | null>(null);
@@ -1560,7 +1560,7 @@ export default function CigarettePocPage() {
               >
                 {CIG_SETTINGS.map((s) => (
                   <option key={s.id} value={s.id}>
-                    {s.id} — {s.finalW}×{s.finalH}px, {s.reps} copies, {s.cells} bits{s.id === 't' ? ' (in use now)' : ''}
+                    {s.id} — {s.finalW}×{s.finalH}px, {s.reps} copies, {s.cells} bits
                   </option>
                 ))}
               </select>
