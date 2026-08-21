@@ -408,6 +408,9 @@ type ExtractResult = {
   // real noise/misalignment. Never used for the actual returned `bits` —
   // only scored against pasted ground truth as a data-driven check.
   bitsRowRev?: string; bitsColRev?: string; bitsBothRev?: string;
+  // Variance of Laplacian on the full-scale aligned grayscale — a blur/focus
+  // diagnostic, not a gate. Lower = blurrier.
+  sharpness?: number;
 };
 
 // ─── ECC (Enhanced Correlation Coefficient) sub-pixel alignment — ported
@@ -883,6 +886,24 @@ function extractGridFromCapture(
     alignedBin = new cv.Mat();
     cv.threshold(alignedSmall, alignedBin, 0, 255, cv.THRESH_BINARY | cv.THRESH_OTSU);
 
+    // Blur/sharpness diagnostic — variance of the Laplacian, the same
+    // classic metric the marker-scanner reference app's client capture uses
+    // to skip blurry frames before ever sending them. Measured on the FULL
+    // warp-scale grayscale (alignedGray), not the already-shrunk small
+    // grid — AREA-downsampling would average away most of the blur signal
+    // before this could see it. Diagnostic only, doesn't gate anything yet:
+    // this exists to test whether "some frames read badly" correlates with
+    // "some frames are genuinely blurry", rather than assuming it.
+    let sharpness: number | undefined;
+    try {
+      const lap = new cv.Mat(), meanMat = new cv.Mat(), stddevMat = new cv.Mat();
+      cv.Laplacian(alignedGray, lap, cv.CV_64F);
+      cv.meanStdDev(lap, meanMat, stddevMat);
+      const sd = stddevMat.data64F[0];
+      sharpness = sd * sd;
+      lap.delete(); meanMat.delete(); stddevMat.delete();
+    } catch { /* diagnostic only, never blocks extraction */ }
+
     let finalPreview: HTMLCanvasElement | undefined = previewCanvas;
     try {
       const pc = document.createElement('canvas');
@@ -933,6 +954,7 @@ function extractGridFromCapture(
       previewCanvas: finalPreview,
       referenceCanvas: eccResult.referenceCanvas,
       eccDebug: eccResult.debug,
+      sharpness,
     };
   } catch (e) {
     return { ok: false, message: e instanceof Error ? e.message : String(e) };
@@ -946,7 +968,7 @@ function extractGridFromCapture(
 
 type Status = "setup" | "capturing" | "processing" | "done" | "error";
 
-type FrameResult = { ok: boolean; ber?: number; mismatches?: number; compared?: number; message: string; previewUrl?: string; eccDebug?: string };
+type FrameResult = { ok: boolean; ber?: number; mismatches?: number; compared?: number; message: string; previewUrl?: string; eccDebug?: string; sharpness?: number };
 
 export default function CigarettePocPage() {
   const videoRef = useRef<HTMLVideoElement>(null);
@@ -1336,13 +1358,13 @@ export default function CigarettePocPage() {
       if (!capturedReferenceUrl && r.referenceCanvas) capturedReferenceUrl = r.referenceCanvas.toDataURL();
 
       if (!r.ok || !r.bits) {
-        results.push({ ok: false, message: r.message, previewUrl: previewUrlForFrame, eccDebug: r.eccDebug });
+        results.push({ ok: false, message: r.message, previewUrl: previewUrlForFrame, eccDebug: r.eccDebug, sharpness: r.sharpness });
         addLog(`[CIG] frame ${i + 1}: FAILED — ${r.message}`);
         continue;
       }
-      if (r.eccDebug) addLog(`[CIG/ECC] frame ${i + 1}: ${r.eccDebug}`);
+      if (r.eccDebug) addLog(`[CIG/ECC] frame ${i + 1}: ${r.eccDebug} sharpness=${r.sharpness?.toFixed(1) ?? 'n/a'}`);
       if (!ground) {
-        results.push({ ok: true, message: `extracted ${r.bits.length} bits (no ground truth pasted)`, previewUrl: previewUrlForFrame, eccDebug: r.eccDebug });
+        results.push({ ok: true, message: `extracted ${r.bits.length} bits (no ground truth pasted)`, previewUrl: previewUrlForFrame, eccDebug: r.eccDebug, sharpness: r.sharpness });
         continue;
       }
       const compared = Math.min(r.bits.length, ground.length);
@@ -1351,8 +1373,8 @@ export default function CigarettePocPage() {
       const ber = (mismatches / compared) * 100;
       berSum += ber; berCount++;
       const lengthNote = r.bits.length !== ground.length ? ` (length mismatch: extracted ${r.bits.length}, pasted ${ground.length})` : '';
-      results.push({ ok: true, ber, mismatches, compared, message: `BER ${ber.toFixed(2)}%${lengthNote}`, previewUrl: previewUrlForFrame, eccDebug: r.eccDebug });
-      addLog(`[CIG] frame ${i + 1}: BER=${ber.toFixed(2)}% (${mismatches}/${compared})${lengthNote}`);
+      results.push({ ok: true, ber, mismatches, compared, message: `BER ${ber.toFixed(2)}%${lengthNote}`, previewUrl: previewUrlForFrame, eccDebug: r.eccDebug, sharpness: r.sharpness });
+      addLog(`[CIG] frame ${i + 1}: BER=${ber.toFixed(2)}% (${mismatches}/${compared})${lengthNote} sharpness=${r.sharpness?.toFixed(1) ?? 'n/a'}`);
 
       // Diagnostic-only: is this actually a coordinate/winding bug (the warp
       // producing a mirror instead of a true rotation for some in-frame
@@ -1721,6 +1743,7 @@ export default function CigarettePocPage() {
                     {r.eccDebug && (
                       <p className={`text-[10px] font-mono ml-2 ${r.eccDebug.includes('REJECTED') ? 'text-red-500' : 'text-gray-400'}`}>
                         {r.eccDebug}
+                        {r.sharpness !== undefined && ` · sharpness=${r.sharpness.toFixed(1)}`}
                       </p>
                     )}
                   </div>
