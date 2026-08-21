@@ -713,9 +713,25 @@ function extractGridFromCapture(
     const [tl, tr, br, bl] = refined;
 
     srcPts = cv.matFromArray(4, 1, cv.CV_32FC2, new Float32Array([tl.x, tl.y, tr.x, tr.y, br.x, br.y, bl.x, bl.y]));
+    // tl/tr/br/bl always trace the source quad's perimeter in a FIXED
+    // winding direction (a topological property of the x+y/x-y extrema
+    // method, invariant to the marker's actual rotation) — so the
+    // destination point sequence must trace the SAME winding direction, or
+    // the resulting homography is a MIRROR, not a rotation. The
+    // tlTrIsWidth branch [0,0, warpW,0, warpW,warpH, 0,warpH] winds
+    // clockwise; a mirror was confirmed on a real device — a 90°-rotated
+    // capture (tl-tr the long edge) BER-matched the ground truth only when
+    // the noise columns were read in reverse, the signature of exactly one
+    // axis being flipped. The else branch below is the SAME clockwise
+    // winding, just phase-shifted by one corner (equivalent to relabeling
+    // which detected corner plays which role, not inventing a new,
+    // oppositely-wound rectangle) — verified by hand against a concrete
+    // 90°-rotation trace: this produces a 180° rotation of the canonical
+    // layout (which the existing orientation check already corrects for),
+    // never a left-right mirror.
     const dst = tlTrIsWidth
       ? [0, 0, warpW, 0, warpW, warpH, 0, warpH]
-      : [0, 0, 0, warpH, warpW, warpH, warpW, 0];
+      : [0, warpH, 0, 0, warpW, 0, warpW, warpH];
     dstPts = cv.matFromArray(4, 1, cv.CV_32FC2, new Float32Array(dst));
     M = cv.getPerspectiveTransform(srcPts, dstPts);
     warped = new cv.Mat();
