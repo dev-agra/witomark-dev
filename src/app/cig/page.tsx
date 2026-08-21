@@ -37,6 +37,7 @@ import { useRef, useState, useEffect } from "react";
 import { Loader } from "lucide-react";
 import { useDebug } from "@/lib/debug-context";
 import { selectCameraForTS, type TSCameraTier } from "@/lib/camera";
+import { drawGuideMessage } from "@/lib/scanner-ui";
 
 declare global {
   interface Window { cv: any; } // eslint-disable-line @typescript-eslint/no-explicit-any -- OpenCV.js has no first-party types
@@ -110,6 +111,31 @@ const DETECTION_MAX = 600;
 
 const DETECT_INTERVAL_MS = 120;
 
+// ─── In-frame size gate + guide messaging — ported from TS's actual guide-box
+// behavior (min/max/target px + "Move closer"/"Move back", src/app/ts/all/
+// page.tsx), not just its visual reticle. TS measures its SQUARE marker's
+// size as the average of two adjacent sides (qrW+qrH)/2, which only makes
+// sense because both sides are expected to be roughly equal. This marker is
+// a 2:1 rectangle, so the same average would blend the short and long sides
+// into a number that isn't physically meaningful for "how far away is it" —
+// the SHORT side alone (already computed as shortSideFullPx at match time,
+// same metric used in the MATCH log line) is the correct analogue.
+//
+// TARGET_PX is set from the one real-device measurement so far (~305px
+// short side, at the 1080px/zoom-tier band the earlier successful test used)
+// — an estimate, not a calibration, pending a fresh test under the tier
+// table now actually in use (selectCameraForTS). MIN/MAX use a wider ±20%
+// band than TS's tight ±8%, deliberately, since this hasn't been validated.
+const CIG_TARGET_PX = 305;
+const CIG_MIN_PX = 245;
+const CIG_MAX_PX = 365;
+// Candidates whose bounding box strays outside this window (centered on the
+// detection canvas, matching where the on-screen guide box is drawn) are
+// rejected outright — same multiplier TS uses, so a monitor bezel or
+// doorframe elsewhere in the shot can't register as a match just because it
+// happens to pass the aspect/border/inner-square checks.
+const CIG_GUIDE_WINDOW_HALF_PX = CIG_MAX_PX * 1.4;
+
 // ─── Shape validation — the part that's actually different from TS ─────────
 
 // Outer rectangle: long side ≈ 2× short side. Tolerance is generous on
@@ -156,7 +182,7 @@ type DetectionResult = {
   bestInnerRatioTried: number | null;
 };
 
-function detectMarker(imageData: ImageData, buffers: VanillaBuffers): DetectionResult {
+function detectMarker(imageData: ImageData, buffers: VanillaBuffers, guideHalfDet?: number): DetectionResult {
   const { width: w, height: h } = imageData;
   const { gray, bin, stack, hist } = buffers;
   const data = imageData.data;
@@ -231,6 +257,17 @@ function detectMarker(imageData: ImageData, buffers: VanillaBuffers): DetectionR
     // absolute sanity check only, not an aspect-ratio gate (a rotated
     // rectangle's bounding box aspect is NOT its true side ratio).
     if (bw > w * 0.95 || bh > h * 0.95) continue;
+    // Positional gate — ported from TS: a candidate whose bounding box
+    // strays outside a window centered on the frame (roughly matching the
+    // on-screen guide box) is rejected outright, regardless of how well it
+    // otherwise passes the aspect/border/inner-square checks. Without this,
+    // any sufficiently rectangular dark object ANYWHERE in frame — not just
+    // near where the user is actually aiming — is a plausible candidate.
+    if (guideHalfDet !== undefined) {
+      const cx = w / 2, cy = h / 2;
+      if (outer.minX < cx - guideHalfDet || outer.maxX > cx + guideHalfDet ||
+          outer.minY < cy - guideHalfDet || outer.maxY > cy + guideHalfDet) continue;
+    }
 
     // True side lengths from the CORNERS, not the bounding box — correct
     // regardless of in-frame rotation.
@@ -549,7 +586,25 @@ function eccGrayToCanvas(gray: Float32Array, W: number, H: number): HTMLCanvasEl
 
 // Scale factor between the warp canvas and the final grid — shared by the
 // extractor and the reference builder so they can never drift apart.
-const WARP_SCALE = 8;
+//
+// Per-setting, not flat, mirroring TS Fingerprint's own alignmentMultiple
+// (src/constants/cm.ts — TS reuses CM's table): TS picks a multiplier so
+// markerSize × alignmentMultiple lands near a constant ~500px working
+// resolution for every letter (round(500 / markerSize) — 3x for the
+// biggest grid, 6x for the smallest), rather than one fixed multiplier for
+// every size. A flat multiplier means a finer setting (more grid cells,
+// same physical size) gets a proportionally BIGGER working resolution for
+// no real accuracy gain — the source photo has a fixed amount of actual
+// detail, so scaling further past that just costs more ECC compute per
+// frame without helping alignment. TARGET_PX=672 is chosen specifically so
+// setting 't' (finalH=84) reproduces exactly the flat 8x this was
+// calibrated against and validated with — this only changes behavior for
+// the other 19, as-yet-untested settings, never for the one that's actually
+// been tested on a real device.
+const WARP_SCALE_TARGET_PX = 672;
+function warpScaleForSetting(setting: CigSetting): number {
+  return Math.max(1, Math.round(WARP_SCALE_TARGET_PX / setting.finalH));
+}
 
 // Reference canvas: white background + black outer border frame + black
 // anchor square at its known position — nothing about the actual data bits,
@@ -560,19 +615,20 @@ const WARP_SCALE = 8;
 const eccReferenceCache = new Map<string, { smallNorm: Float32Array; fullCanvas: HTMLCanvasElement }>();
 
 function buildCigReferenceCanvas(setting: CigSetting): HTMLCanvasElement {
-  const w = setting.finalW * WARP_SCALE, h = setting.finalH * WARP_SCALE;
+  const scale = warpScaleForSetting(setting);
+  const w = setting.finalW * scale, h = setting.finalH * scale;
   const c = document.createElement('canvas');
   c.width = w; c.height = h;
   const ctx = c.getContext('2d')!;
   ctx.fillStyle = '#ffffff';
   ctx.fillRect(0, 0, w, h);
   ctx.fillStyle = '#000000';
-  const b = setting.outerBorder * WARP_SCALE;
+  const b = setting.outerBorder * scale;
   ctx.fillRect(0, 0, w, b);
   ctx.fillRect(0, h - b, w, b);
   ctx.fillRect(0, b, b, h - 2 * b);
   ctx.fillRect(w - b, b, b, h - 2 * b);
-  const sq = setting.anchorSquare * WARP_SCALE, wb = setting.whiteBorder * WARP_SCALE;
+  const sq = setting.anchorSquare * scale, wb = setting.whiteBorder * scale;
   ctx.fillRect(Math.round((w - sq) / 2), b + wb, sq, sq);
   return c;
 }
@@ -615,7 +671,7 @@ const ECC_MAX_SCALE_ERROR = 0.3;   // p0/p4 must stay within ±30% of 1.0
 const ECC_MAX_SHEAR = 0.3;         // |p1|/|p3| must stay under this
 const ECC_MAX_SHIFT_FRAC = 0.25;   // |p2|/|p5| (small-scale px) capped to this fraction of finalW/finalH
 
-function eccAlignCig(orientedFullGray: HTMLCanvasElement, setting: CigSetting, warpW: number, warpH: number): EccAlignResult {
+function eccAlignCig(orientedFullGray: HTMLCanvasElement, setting: CigSetting, warpW: number, warpH: number, warpScale: number): EccAlignResult {
   const { smallNorm: T_n, fullCanvas: referenceCanvas } = getEccReference(setting);
 
   const testSmall = document.createElement('canvas');
@@ -646,8 +702,8 @@ function eccAlignCig(orientedFullGray: HTMLCanvasElement, setting: CigSetting, w
   }
 
   const pFull = [...p];
-  pFull[2] *= WARP_SCALE;
-  pFull[5] *= WARP_SCALE;
+  pFull[2] *= warpScale;
+  pFull[5] *= warpScale;
 
   const testFull = eccCanvasToGray(orientedFullGray, warpW, warpH);
   const aligned = eccWarpAffine(testFull, warpW, warpH, pFull);
@@ -671,9 +727,10 @@ function extractGridFromCapture(
   // Warp to an integer multiple of the true grid size (not directly to
   // final_w x final_h) so cv.resize's AREA interpolation downsamples
   // properly — same reasoning as TS's applyPerspective + resize pattern.
-  // WARP_SCALE is shared with the ECC reference builder so the two can
-  // never drift apart.
-  const warpW = setting.finalW * WARP_SCALE, warpH = setting.finalH * WARP_SCALE;
+  // warpScaleForSetting is shared with the ECC reference builder so the two
+  // can never drift apart.
+  const warpScale = warpScaleForSetting(setting);
+  const warpW = setting.finalW * warpScale, warpH = setting.finalH * warpScale;
   // Sub-pixel corner refinement max shift, in full-video-res pixels — the
   // detector's corners come from binary-component extrema, which land within
   // a few pixels of the true edge but not sub-pixel-accurate. cornerSubPix
@@ -810,7 +867,7 @@ function extractGridFromCapture(
       orientedFullGray = rotated;
     }
 
-    const eccResult = eccAlignCig(orientedFullGray, setting, warpW, warpH);
+    const eccResult = eccAlignCig(orientedFullGray, setting, warpW, warpH, warpScale);
 
     // Re-resize and re-threshold from the ALIGNED (or, if the found
     // transform was rejected as implausible, unaligned-but-oriented) image —
@@ -900,6 +957,10 @@ export default function CigarettePocPage() {
   const animationFrameId = useRef<number | null>(null);
   const isRunning = useRef(false);
   const lastDetectAtRef = useRef(0);
+  // Requires 2 consecutive in-range-size detections before capturing a
+  // frame — same debounce TS uses, so a single lucky/noisy tick at the
+  // right size doesn't count as "the user has it framed correctly."
+  const consecutiveRef = useRef(0);
   const activeTrackRef = useRef<MediaStreamTrack | null>(null);
   // Full-video-resolution snapshots + corners, captured as matches are found
   // during 'capturing'. Processed all at once once GRID_FRAMES is reached.
@@ -1373,7 +1434,8 @@ export default function CigarettePocPage() {
     const imageData = dctx.getImageData(0, 0, detW, detH);
 
     const buffers = ensureVanillaBuffers(vanillaBuffersRef, detW, detH);
-    const result = detectMarker(imageData, buffers);
+    const guideHalfDet = CIG_GUIDE_WINDOW_HALF_PX * detScale;
+    const result = detectMarker(imageData, buffers, guideHalfDet);
 
     if (overlayCanvas.width !== video.videoWidth || overlayCanvas.height !== video.videoHeight) {
       overlayCanvas.width = video.videoWidth;
@@ -1382,6 +1444,13 @@ export default function CigarettePocPage() {
     const octx = overlayCanvas.getContext('2d')!;
     octx.clearRect(0, 0, overlayCanvas.width, overlayCanvas.height);
     const scaleUp = 1 / detScale;
+
+    let shortSideFullPx: number | null = null;
+    if (result.match) {
+      const matchedOuter = result.match.outer;
+      const shortSideDetPx = Math.min(dist(matchedOuter.tl, matchedOuter.tr), dist(matchedOuter.tr, matchedOuter.br));
+      shortSideFullPx = shortSideDetPx * scaleUp;
+    }
 
     // Only a confirmed match ever draws an outline now — the earlier
     // "closest candidate" overlay (yellow, shown even with no full match)
@@ -1401,37 +1470,59 @@ export default function CigarettePocPage() {
       };
       drawQuad(result.match.outer);
       drawQuad(result.match.inner);
-      const matchedOuter = result.match.outer;
-      const shortSideDetPx = Math.min(dist(matchedOuter.tl, matchedOuter.tr), dist(matchedOuter.tr, matchedOuter.br));
-      const shortSideFullPx = shortSideDetPx * scaleUp;
       const gridW = CIG_SETTINGS.find((s) => s.id === selectedLetter)?.finalW || 1;
-      addLog(`[CIG] MATCH — outer aspect=${result.match.outerAspect.toFixed(2)} inner ratio=${result.match.innerRatio.toFixed(2)} shortSide=${shortSideFullPx.toFixed(0)}px(full-res) → ${(shortSideFullPx / gridW).toFixed(2)}px/cell (grid is ${gridW} cells wide)`);
+      addLog(`[CIG] MATCH — outer aspect=${result.match.outerAspect.toFixed(2)} inner ratio=${result.match.innerRatio.toFixed(2)} shortSide=${shortSideFullPx!.toFixed(0)}px(full-res) → ${(shortSideFullPx! / gridW).toFixed(2)}px/cell (grid is ${gridW} cells wide)`);
+    }
 
-      if (capturedFramesRef.current.length < GRID_FRAMES) {
-        // Snapshot the FULL video frame now — the pixel content has to be
-        // captured at this exact tick, not re-derived from a later frame.
-        const snap = document.createElement('canvas');
-        snap.width = video.videoWidth; snap.height = video.videoHeight;
-        snap.getContext('2d')!.drawImage(video, 0, 0);
-        const o = matchedOuter;
-        capturedFramesRef.current.push({
-          canvas: snap,
-          corners: {
-            tl: { x: o.tl.x * scaleUp, y: o.tl.y * scaleUp },
-            tr: { x: o.tr.x * scaleUp, y: o.tr.y * scaleUp },
-            br: { x: o.br.x * scaleUp, y: o.br.y * scaleUp },
-            bl: { x: o.bl.x * scaleUp, y: o.bl.y * scaleUp },
-          },
-        });
-        setCapturedCount(capturedFramesRef.current.length);
-        addLog(`[CIG] captured frame ${capturedFramesRef.current.length}/${GRID_FRAMES}`);
+    // Guide messaging + size gate — same priority order and reasoning as
+    // TS: Move closer/back checked FIRST (so guidance always shows when the
+    // marker is out of range, even mid-capture — an unconditional "else"
+    // would freeze the progress pill with no explanation the moment the
+    // marker drifts), Capturing progress only as the fallback once size is
+    // fine. Sized on the SHORT side (see CIG_TARGET_PX's comment) — this
+    // marker is a 2:1 rectangle, not a square, so averaging both sides
+    // (TS's own metric) wouldn't be physically meaningful here.
+    const captured = capturedFramesRef.current.length;
+    if (shortSideFullPx !== null && shortSideFullPx < CIG_MIN_PX) {
+      drawGuideMessage(octx, 'Move closer', overlayCanvas.width, overlayCanvas.height, '#FF9500');
+    } else if (shortSideFullPx !== null && shortSideFullPx > CIG_MAX_PX) {
+      drawGuideMessage(octx, 'Move back', overlayCanvas.width, overlayCanvas.height, '#9747FF');
+    } else if (captured > 0 && captured < GRID_FRAMES) {
+      const pct = Math.round((captured / GRID_FRAMES) * 100);
+      drawGuideMessage(octx, `Capturing... ${pct}%`, overlayCanvas.width, overlayCanvas.height, '#037a3f', pct);
+    }
 
-        if (capturedFramesRef.current.length >= GRID_FRAMES) {
-          isRunning.current = false;
-          setStatus('processing');
-          processCapturedFrames();
-          return;
-        }
+    if (shortSideFullPx !== null && shortSideFullPx >= CIG_MIN_PX && shortSideFullPx <= CIG_MAX_PX) {
+      consecutiveRef.current++;
+    } else {
+      consecutiveRef.current = 0;
+    }
+
+    if (result.match && consecutiveRef.current >= 2 && capturedFramesRef.current.length < GRID_FRAMES) {
+      consecutiveRef.current = 0;
+      // Snapshot the FULL video frame now — the pixel content has to be
+      // captured at this exact tick, not re-derived from a later frame.
+      const snap = document.createElement('canvas');
+      snap.width = video.videoWidth; snap.height = video.videoHeight;
+      snap.getContext('2d')!.drawImage(video, 0, 0);
+      const o = result.match.outer;
+      capturedFramesRef.current.push({
+        canvas: snap,
+        corners: {
+          tl: { x: o.tl.x * scaleUp, y: o.tl.y * scaleUp },
+          tr: { x: o.tr.x * scaleUp, y: o.tr.y * scaleUp },
+          br: { x: o.br.x * scaleUp, y: o.br.y * scaleUp },
+          bl: { x: o.bl.x * scaleUp, y: o.bl.y * scaleUp },
+        },
+      });
+      setCapturedCount(capturedFramesRef.current.length);
+      addLog(`[CIG] captured frame ${capturedFramesRef.current.length}/${GRID_FRAMES}`);
+
+      if (capturedFramesRef.current.length >= GRID_FRAMES) {
+        isRunning.current = false;
+        setStatus('processing');
+        processCapturedFrames();
+        return;
       }
     }
 
@@ -1654,6 +1745,9 @@ export default function CigarettePocPage() {
           <div className="bg-white rounded-xl p-3 shadow-sm border border-gray-200 space-y-1">
             <p className="text-xs font-medium text-black">Status: <span className="font-mono">{status}</span></p>
             <p className="text-xs font-medium text-black">OpenCV: <span className="font-mono">{cvReady ? 'ready' : 'loading…'}</span></p>
+            <p className="text-xs font-medium text-black">
+              Size gate (short side, full-res px): <span className="font-mono">min={CIG_MIN_PX} target={CIG_TARGET_PX} max={CIG_MAX_PX}</span>
+            </p>
             {status === 'error' && errorMsg && (
               <p className="text-xs font-medium text-red-600">Error detail: {errorMsg}</p>
             )}
