@@ -100,10 +100,82 @@ export const DETECT_MIN_SIZE = 500;
 export const DETECT_IDEAL_SIZE = 550;
 export const DETECT_MAX_SIZE = 600;
 
-/** Clean reference QR, one 8px cell per module. Uses `qrcode` — the same library generation uses; qrcodegen disagreed on 36.7% of modules for identical input. */
-function buildReferenceQR(text: string, version: number, ecl: EccLevel, modules: number): HTMLCanvasElement | null {
+// ---- Format information (ECC level + mask) read from the capture ----------
+// Generators can pick a different mask pattern for the same text (the SQR
+// backend chose mask 2 where `qrcode` picks mask 0 for the same v3/M code,
+// 2026-10-14) — and a wrong mask makes the alignment reference ~35% wrong.
+// zxing doesn't report the mask, so read the 15 format bits ourselves.
+const FORMAT_ECL_BITS: Record<EccLevel, number> = { L: 0b01, M: 0b00, Q: 0b11, H: 0b10 };
+const FORMAT_CODEWORDS: { word: number; ecl: EccLevel; mask: number }[] = (() => {
+  const out: { word: number; ecl: EccLevel; mask: number }[] = [];
+  for (const ecl of ECC_LEVELS) {
+    for (let mask = 0; mask < 8; mask++) {
+      const data = (FORMAT_ECL_BITS[ecl] << 3) | mask;
+      let rem = data << 10;
+      for (let i = 14; i >= 10; i--) if (rem & (1 << i)) rem ^= 0x537 << (i - 10);
+      out.push({ word: ((data << 10) | rem) ^ 0x5412, ecl, mask });
+    }
+  }
+  return out;
+})();
+
+/**
+ * Read ECC level + mask from the format-info strip beside the top-left finder
+ * of a perspective-corrected QR (corners on the symbol's outer edge). Returns
+ * null if the bits are too damaged (>3 of 15 wrong vs every valid codeword).
+ */
+export function readFormatInfo(canvas: HTMLCanvasElement, modules: number): { ecl: EccLevel; mask: number } | null {
+  const px = modules * BLOCK_PX;
+  const c = document.createElement('canvas');
+  c.width = px;
+  c.height = px;
+  const ctx = c.getContext('2d', { willReadFrequently: true })!;
+  ctx.drawImage(canvas, 0, 0, px, px);
+  const { data } = ctx.getImageData(0, 0, px, px);
+  const lum = (row: number, col: number) => {
+    let sum = 0;
+    for (let y = row * BLOCK_PX + 2; y < row * BLOCK_PX + 6; y++) {
+      for (let x = col * BLOCK_PX + 2; x < col * BLOCK_PX + 6; x++) {
+        const i = (y * px + x) * 4;
+        sum += 0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2];
+      }
+    }
+    return sum / 16;
+  };
+  // Threshold from the top-left finder: its outer ring is dark, the next ring light.
+  let dark = 0, light = 0;
+  for (let i = 0; i < 7; i++) dark += lum(0, i) + lum(6, i);
+  for (let i = 1; i < 6; i++) light += lum(1, i) + lum(5, i);
+  const threshold = (dark / 14 + light / 10) / 2;
+  // Format bits 14..0 (MSB first): row 8 cols 0-5, 7, 8; then col 8 rows 7, 5-0.
+  const cells: [number, number][] = [[8, 0], [8, 1], [8, 2], [8, 3], [8, 4], [8, 5], [8, 7], [8, 8], [7, 8], [5, 8], [4, 8], [3, 8], [2, 8], [1, 8], [0, 8]];
+  let word = 0;
+  for (const [r, col] of cells) word = (word << 1) | (lum(r, col) < threshold ? 1 : 0);
+  let best: (typeof FORMAT_CODEWORDS)[number] | null = null;
+  let bestDist = 99;
+  for (const f of FORMAT_CODEWORDS) {
+    let x = f.word ^ word, d = 0;
+    while (x) {
+      d += x & 1;
+      x >>= 1;
+    }
+    if (d < bestDist) {
+      bestDist = d;
+      best = f;
+    }
+  }
+  return best && bestDist <= 3 ? { ecl: best.ecl, mask: best.mask } : null;
+}
+
+/**
+ * Clean reference QR, one 8px cell per module. Uses `qrcode` — the same library
+ * the POC generation tool uses; qrcodegen disagreed on 36.7% of modules for
+ * identical input. `mask` (from readFormatInfo) overrides the library's own
+ * mask choice so the reference matches whatever generator made the code.
+ */
+function buildReferenceQR(text: string, version: number, ecl: EccLevel, modules: number, mask: number | null): HTMLCanvasElement | null {
   try {
-    const qr = QRCode.create(text, { errorCorrectionLevel: ecl, version });
+    const qr = QRCode.create(text, mask === null ? { errorCorrectionLevel: ecl, version } : { errorCorrectionLevel: ecl, version, maskPattern: mask as QRCode.QRCodeMaskPattern });
     const { size, data } = qr.modules;
     if (size !== modules) return null;
     const canonicalSize = modules * BLOCK_PX;
@@ -125,24 +197,24 @@ function buildReferenceQR(text: string, version: number, ecl: EccLevel, modules:
   }
 }
 
-// The reference depends only on (text, version, ECC level) — build once per
-// code, not every frame. `null` cached too so impossible candidates aren't
-// retried.
+// The reference depends only on (text, version, ECC level, mask) — build
+// once per code, not every frame. `null` cached too so impossible candidates
+// aren't retried.
 const refNormCache = new Map<string, Float32Array | null>();
-function getRefNorm(text: string, version: number, modules: number, eclIdx: number): Float32Array | null {
-  const key = `${text}|${version}|${eclIdx}`;
+function getRefNorm(text: string, version: number, modules: number, eclIdx: number, mask: number | null): Float32Array | null {
+  const key = `${text}|${version}|${eclIdx}|${mask ?? 'auto'}`;
   if (refNormCache.has(key)) return refNormCache.get(key)!;
   if (refNormCache.size > 64) refNormCache.clear();
-  const ref = buildReferenceQR(text, version, ECC_LEVELS[eclIdx], modules);
+  const ref = buildReferenceQR(text, version, ECC_LEVELS[eclIdx], modules, mask);
   const norm = ref ? computeReferenceGrayNorm(ref, modules * BLOCK_PX) : null;
   refNormCache.set(key, norm);
   return norm;
 }
 
-/** One (version, ECC level) candidate: cached reference, resize capture to match, ECC-align. */
-export function evalCandidate(croppedQR: HTMLCanvasElement, text: string, version: number, modules: number, eclIdx: number) {
+/** One (version, ECC level[, mask]) candidate: cached reference, resize capture to match, ECC-align. */
+export function evalCandidate(croppedQR: HTMLCanvasElement, text: string, version: number, modules: number, eclIdx: number, mask: number | null = null) {
   const canonicalSize = modules * BLOCK_PX;
-  const refNorm = getRefNorm(text, version, modules, eclIdx);
+  const refNorm = getRefNorm(text, version, modules, eclIdx, mask);
   if (!refNorm) return null;
   const resized = document.createElement('canvas');
   resized.width = canonicalSize;

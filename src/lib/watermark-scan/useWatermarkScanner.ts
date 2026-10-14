@@ -27,6 +27,7 @@ import {
   evalCandidate,
   extractBits,
   findBestVersion,
+  readFormatInfo,
   seedToBits,
   type DetectAttempt,
   type SeedHash,
@@ -540,11 +541,15 @@ export function useWatermarkScanner(options: ScannerOptions = {}) {
     const zxCandidate = result.version !== null ? VERSION_CANDIDATES.find((v) => v.version === result.version) : undefined;
     const zxEclIdx = result.eccLevel ? ECC_LEVELS.indexOf(result.eccLevel) : -1;
     if (zxCandidate && zxEclIdx >= 0) {
-      const r = evalCandidate(croppedQR, result.data, zxCandidate.version, zxCandidate.modules, zxEclIdx);
+      // Mask from the code's own format bits — generators differ in mask choice.
+      const fmt = readFormatInfo(croppedQR, zxCandidate.modules);
+      const mask = fmt && fmt.ecl === result.eccLevel ? fmt.mask : null;
+      if (mask === null) addDebugLog(`format bits unreadable or disagree with zxing (${fmt ? fmt.ecl : 'none'}) — using library mask`, 'warn');
+      const r = evalCandidate(croppedQR, result.data, zxCandidate.version, zxCandidate.modules, zxEclIdx, mask);
       if (r && !r.usedFallback && r.rho !== null) {
         return { version: zxCandidate.version, modules: zxCandidate.modules, ecl: zxEclIdx, rho: r.rho, canonical: r.canvas };
       }
-      addDebugLog(`align miss on zxing-reported v${zxCandidate.version}/${result.eccLevel} (rho=${r?.rho?.toFixed(3) ?? 'n/a'}) — next frame`, 'warn');
+      addDebugLog(`align miss on zxing-reported v${zxCandidate.version}/${result.eccLevel} mask=${mask ?? 'auto'} (rho=${r?.rho?.toFixed(3) ?? 'n/a'}) — next frame`, 'warn');
       return null;
     }
     addDebugLog(`zxing gave no usable version/ECC (v=${result.version} ecc=${result.eccLevel}) — brute-force search`, 'warn');
