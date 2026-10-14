@@ -38,7 +38,11 @@ const SLOW_NETWORK_MS = 4000; // same as the QR Fingerprint flow
 const CENTER_ZONE_FRACTION = 1 / 3;
 
 type Verdict = SqrAuthResult | "error" | "network_error";
-type Load = { kind: "loading" } | { kind: "ready"; details: SqrDetails } | { kind: "not_found" } | { kind: "failed" };
+type Load =
+  | { kind: "loading" }
+  | { kind: "ready"; details: SqrDetails; logoOk: boolean }
+  | { kind: "not_found" }
+  | { kind: "failed" };
 type Screen = "landing" | "scan" | "result";
 
 const RESULT_UI: Record<Verdict, { icon: string; title: string; body: string }> = {
@@ -55,16 +59,48 @@ const STATUS_BANNER: Record<string, { title: string; body: string }> = {
   NotFound: { title: "Secure QR Not Found", body: "We didn't find any Secure QR for this link. Please check the URL again." },
 };
 
-/** Company logo + name. Plain <img> (not next/image) so a logo on any host can't crash the page; a broken logo just hides. */
-function BrandHeader({ company }: { company: SqrCompany | null }) {
+const LOGO_PRELOAD_TIMEOUT_MS = 3000;
+
+/** Resolve once the image has loaded (true) or failed / timed out (false), so the header never swaps after first paint. */
+function preloadImage(url: string, timeoutMs: number): Promise<boolean> {
+  return new Promise((resolve) => {
+    const img = new Image();
+    const timer = setTimeout(() => resolve(false), timeoutMs);
+    img.onload = () => {
+      clearTimeout(timer);
+      resolve(true);
+    };
+    img.onerror = () => {
+      clearTimeout(timer);
+      resolve(false);
+    };
+    img.src = url;
+  });
+}
+
+/**
+ * Company logo, or its name if there's no logo / it didn't load (logos
+ * usually include the name, so never both). With neither — e.g. no company
+ * linked and no backend default — fall back to Witomark's own logo.
+ * The logo is preloaded before the page shows (`logoOk`), so the header is
+ * final on first paint. Plain <img> (not next/image) so a logo on any host
+ * can't crash the page.
+ */
+function BrandHeader({ company, logoOk }: { company: SqrCompany | null; logoOk: boolean }) {
   const [logoFailed, setLogoFailed] = useState(false);
+  const logo = logoOk && company?.logo && !logoFailed ? company.logo : null;
+  const name = company?.name?.trim();
   return (
-    <div className="flex items-center justify-center gap-2 px-4 py-3 border-b border-gray-200 min-h-[52px]">
-      {company?.logo && !logoFailed && (
+    <div className="flex items-center justify-center px-4 py-3 border-b border-gray-200 min-h-[52px]">
+      {logo ? (
         // eslint-disable-next-line @next/next/no-img-element -- remote logo, any host
-        <img src={company.logo} alt="" className="h-6 w-auto object-contain" onError={() => setLogoFailed(true)} />
+        <img src={logo} alt={name ?? ""} className="h-7 w-auto max-w-[70%] object-contain" onError={() => setLogoFailed(true)} />
+      ) : name ? (
+        <span className="text-h2 font-bold text-black">{name}</span>
+      ) : (
+        // eslint-disable-next-line @next/next/no-img-element -- bundled fallback logo
+        <img src="/witomark-logo.png" alt="Witomark" className="h-7 w-auto object-contain" />
       )}
-      {company?.name && <span className="text-h2 font-bold text-black">{company.name}</span>}
     </div>
   );
 }
@@ -253,9 +289,20 @@ export default function SqrPage() {
       setLoad({ kind: "not_found" });
       return;
     }
+    let cancelled = false;
     getSqrDetails(sqrId)
-      .then((d) => setLoad({ kind: "ready", details: d }))
-      .catch((e) => setLoad(e instanceof SqrApiError && e.status === 404 ? { kind: "not_found" } : { kind: "failed" }));
+      .then(async (d) => {
+        // Keep the spinner until the logo is ready (or known broken), so the
+        // header never changes after it first appears.
+        const logoOk = d.company?.logo ? await preloadImage(d.company.logo, LOGO_PRELOAD_TIMEOUT_MS) : false;
+        if (!cancelled) setLoad({ kind: "ready", details: d, logoOk });
+      })
+      .catch((e) => {
+        if (!cancelled) setLoad(e instanceof SqrApiError && e.status === 404 ? { kind: "not_found" } : { kind: "failed" });
+      });
+    return () => {
+      cancelled = true;
+    };
   }, [sqrId]);
 
   useEffect(() => () => {
@@ -295,6 +342,7 @@ export default function SqrPage() {
   };
 
   const company = details?.company ?? null;
+  const logoOk = load.kind === "ready" && load.logoOk;
 
   // ---- Loading / not found / failed / inactive ----
   if (load.kind === "loading") {
@@ -319,7 +367,7 @@ export default function SqrPage() {
     return (
       <div className="min-h-screen bg-white">
         <div className="max-w-md mx-auto">
-          <BrandHeader company={company} />
+          <BrandHeader company={company} logoOk={logoOk} />
           <div className="bg-[#FFFBBD] border-b border-[#efe9a0] px-4 py-4">
             <p className="text-h2 font-bold text-black">{banner.title}</p>
             <p className="text-body text-black mt-1">{banner.body}</p>
@@ -334,7 +382,7 @@ export default function SqrPage() {
     return (
       <div className="min-h-screen bg-white">
         <div className="max-w-md mx-auto">
-          <BrandHeader company={company} />
+          <BrandHeader company={company} logoOk={logoOk} />
           <div className="p-4 flex flex-col gap-4">
             <div className="flex items-center gap-3">
               <button
@@ -380,7 +428,7 @@ export default function SqrPage() {
     return (
       <div className="min-h-screen bg-white">
         <div className="max-w-md mx-auto">
-          <BrandHeader company={company} />
+          <BrandHeader company={company} logoOk={logoOk} />
           <div className="p-4 flex flex-col gap-4">
             <ResultCard verdict={verdict} details={details} />
             <button onClick={startScan} className="mx-auto px-[3rem] py-[0.9rem] bg-black text-white rounded-full text-btn font-medium">
@@ -403,7 +451,7 @@ export default function SqrPage() {
   return (
     <div className="min-h-screen bg-white">
       <div className="max-w-md mx-auto">
-        <BrandHeader company={company} />
+        <BrandHeader company={company} logoOk={logoOk} />
         <div className="p-4">
           <p className="text-body text-black text-center mb-4">
             Fit the QR Code in the green square frame <br /> and hold steady to verify authenticity
