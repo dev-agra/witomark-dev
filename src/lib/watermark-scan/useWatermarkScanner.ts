@@ -135,6 +135,20 @@ export interface ScannerOptions {
   progressOverlay?: boolean;
   /** Also forward every log line here (e.g. the app's shared debug panel). */
   onLog?: (msg: string) => void;
+  /**
+   * Expose the positioning guides ("Move closer", "Move back", "Center the QR
+   * Code", "Scanning... N%") as `guide` state for the page to render, instead
+   * of drawing on the camera canvas. Every other overlay message is dropped.
+   */
+  htmlGuide?: boolean;
+}
+
+/** A positioning guide for the page to render (htmlGuide mode). */
+export interface ScanGuide {
+  text: string;
+  color: string;
+  /** 0-100 when this is the "Scanning... N%" progress guide. */
+  progress?: number;
 }
 
 export interface SizeRange {
@@ -174,6 +188,7 @@ export function useWatermarkScanner(options: ScannerOptions = {}) {
     centerZoneFraction: options.centerZoneFraction,
     progressOverlay: options.progressOverlay,
     onLog: options.onLog,
+    htmlGuide: options.htmlGuide,
   };
   const sizeRange = (): SizeRange =>
     optsRef.current.sizeRange ?? { min: DETECT_MIN_SIZE, ideal: DETECT_IDEAL_SIZE, max: DETECT_MAX_SIZE };
@@ -191,6 +206,9 @@ export function useWatermarkScanner(options: ScannerOptions = {}) {
   const [zoomRange, setZoomRange] = useState({ min: 1, max: 1 });
   const [debugLogs, setDebugLogs] = useState<DebugLogEntry[]>([]);
   const [textError, setTextError] = useState<string | null>(null);
+  const [guide, setGuide] = useState<ScanGuide | null>(null);
+  const guideKeyRef = useRef('');
+  const missedFramesRef = useRef(0);
   const [cameraInitialising, setCameraInitialising] = useState(false);
   const [backCameras, setBackCameras] = useState<MediaDeviceInfo[]>([]);
   const [selectedDeviceId, setSelectedDeviceId] = useState<string | null>(null);
@@ -221,6 +239,9 @@ export function useWatermarkScanner(options: ScannerOptions = {}) {
   const dmRefCache = useRef<Map<string, { modules: number; refNorm: Float32Array }>>(new Map());
   const debugLogRef = useRef<DebugLogEntry[]>([]);
   const forcedDeviceIdRef = useRef<string | null>(null);
+  // Bumped by every stop/start: a startCamera() still awaiting getUserMedia
+  // when the scan is stopped must not resume it afterwards.
+  const cameraSessionRef = useRef(0);
   const nativeMinRef = useRef(0);
 
   const addDebugLog = (msg: string, type: DebugLogEntry['type'] = 'info') => {
@@ -277,6 +298,7 @@ export function useWatermarkScanner(options: ScannerOptions = {}) {
   };
 
   const stopCamera = () => {
+    cameraSessionRef.current++;
     shouldContinueRef.current = false;
     if (animationFrameId.current !== null) {
       cancelAnimationFrame(animationFrameId.current);
@@ -286,7 +308,17 @@ export function useWatermarkScanner(options: ScannerOptions = {}) {
       streamRef.current.getTracks().forEach((t) => t.stop());
       streamRef.current = null;
     }
+    if (videoRef.current) videoRef.current.srcObject = null;
+    setGuideIfChanged(null);
+    const overlay = overlayCanvasRef.current;
+    overlay?.getContext('2d')?.clearRect(0, 0, overlay.width, overlay.height);
   };
+  function setGuideIfChanged(g: ScanGuide | null) {
+    const key = g ? `${g.text}|${g.color}|${g.progress ?? ''}` : '';
+    if (key === guideKeyRef.current) return;
+    guideKeyRef.current = key;
+    setGuide(g);
+  }
 
   useEffect(() => {
     // Preload as soon as the page opens — OpenCV.js alone is ~9MB.
@@ -314,6 +346,8 @@ export function useWatermarkScanner(options: ScannerOptions = {}) {
   };
 
   const startCamera = async () => {
+    const session = cameraSessionRef.current;
+    const stale = () => session !== cameraSessionRef.current;
     setCameraPermissionDenied(false);
     setCameraResolutionTooLow(false);
     setCameraInitialising(true);
@@ -344,9 +378,19 @@ export function useWatermarkScanner(options: ScannerOptions = {}) {
       const tier: QRCameraTier = result.tier;
       idealResolutionRef.current = tier.feedPx;
 
+      if (stale()) {
+        setCameraInitialising(false);
+        return;
+      }
       const stream = await navigator.mediaDevices.getUserMedia({
         video: { deviceId: { exact: result.deviceId }, width: { ideal: tier.feedPx }, height: { ideal: tier.feedPx } },
       });
+      if (stale()) {
+        // Scan was stopped (e.g. location denied) while the camera was opening.
+        stream.getTracks().forEach((t) => t.stop());
+        setCameraInitialising(false);
+        return;
+      }
       streamRef.current = stream;
       setSelectedDeviceId(result.deviceId);
       if (videoRef.current) {
@@ -398,6 +442,12 @@ export function useWatermarkScanner(options: ScannerOptions = {}) {
         captureContextRef.current = captureCanvasRef.current.getContext('2d');
       }
 
+      if (stale()) {
+        stream.getTracks().forEach((t) => t.stop());
+        if (videoRef.current) videoRef.current.srcObject = null;
+        setCameraInitialising(false);
+        return;
+      }
       addDebugLog(`camera started: tier feedPx=${tier.feedPx} zoom=${tier.zoom}`, 'success');
       setCameraInitialising(false);
       shouldContinueRef.current = true;
@@ -445,6 +495,9 @@ export function useWatermarkScanner(options: ScannerOptions = {}) {
 
   /** `technical` shown in the POC; `client` (if given) replaces it in client-facing mode. */
   const drawOverlay = (technical: string, bg: string, client?: string, progress?: number) => {
+    // htmlGuide mode shows only the positioning guides; other messages (and
+    // one-off misses) leave the last guide up so it doesn't flicker.
+    if (optsRef.current.htmlGuide) return;
     const overlay = overlayCanvasRef.current;
     const video = videoRef.current;
     if (!overlay || !video || !video.videoWidth) return;
@@ -459,8 +512,17 @@ export function useWatermarkScanner(options: ScannerOptions = {}) {
     drawGuideMessage(ctx, message, video.videoWidth, video.videoHeight, bg, progress);
   };
   const clearOverlay = () => {
+    setGuideIfChanged(null);
     const overlay = overlayCanvasRef.current;
     overlay?.getContext('2d')?.clearRect(0, 0, overlay.width, overlay.height);
+  };
+  /** One of the positioning guides — page-rendered in htmlGuide mode, canvas otherwise. */
+  const showPositionGuide = (text: string, color: string, progress?: number, client?: string) => {
+    if (optsRef.current.htmlGuide) {
+      setGuideIfChanged({ text, color, progress });
+      return;
+    }
+    drawOverlay(text, color, client, progress);
   };
 
   const countAttempt = () => {
@@ -656,11 +718,15 @@ export function useWatermarkScanner(options: ScannerOptions = {}) {
       const zxingMs = performance.now() - tZxingStart;
       if (!shouldContinueRef.current) return;
       if (!detResult) {
+        // Code gone for ~0.6s (3 frames at 200ms) — drop the stale guide.
+        missedFramesRef.current++;
+        if (optsRef.current.htmlGuide && missedFramesRef.current >= 3) setGuideIfChanged(null);
         if (zxingMs > 150) addDebugLog(`zxing decode took ${zxingMs.toFixed(0)}ms (no ${markerName} found)`, 'warn');
         drawOverlay('Searching…', '#037a3f', 'Scanning…');
         return;
       }
 
+      missedFramesRef.current = 0;
       const result: QRScanResult = { ...detResult, cornerPoints: detResult.cornerPoints.map((p) => ({ x: p.x / detScale, y: p.y / detScale })) };
       const { acceptText, checkText } = configRef.current;
       if (acceptText && !acceptText(result.data)) {
@@ -685,11 +751,11 @@ export function useWatermarkScanner(options: ScannerOptions = {}) {
         4;
       const gate = sizeRange();
       if (avgSide < gate.min) {
-        drawOverlay('Move closer', '#3b14b8');
+        showPositionGuide('Move closer', '#3b14b8');
         return;
       }
       if (avgSide > gate.max) {
-        drawOverlay('Move back', '#ad3b00');
+        showPositionGuide('Move back', '#ad3b00');
         return;
       }
       const { centerZoneFraction } = optsRef.current;
@@ -700,7 +766,7 @@ export function useWatermarkScanner(options: ScannerOptions = {}) {
         const cx = (pts[0].x + pts[1].x + pts[2].x + pts[3].x) / 4;
         const cy = (pts[0].y + pts[1].y + pts[2].y + pts[3].y) / 4;
         if (Math.abs(cx - video.videoWidth / 2) > zone / 2 || Math.abs(cy - video.videoHeight / 2) > zone / 2) {
-          drawOverlay('Center the QR code', '#800e83');
+          showPositionGuide('Center the QR Code', '#800e83');
           return;
         }
       }
@@ -732,10 +798,9 @@ export function useWatermarkScanner(options: ScannerOptions = {}) {
         }
         if (optsRef.current.progressOverlay && Number.isFinite(maxBerFrames)) {
           const pct = Math.round((frames.length / maxBerFrames) * 100);
-          drawOverlay(
+          showPositionGuide(
             optsRef.current.technicalOverlay ? `Scanning... ${pct}% (BER ${ber.toFixed(1)}%)` : `Scanning... ${pct}%`,
             '#037a3f',
-            undefined,
             pct,
           );
         } else {
@@ -882,6 +947,7 @@ export function useWatermarkScanner(options: ScannerOptions = {}) {
     stop,
     checkImage,
     textError,
+    guide,
     cameraInitialising,
     backCameras,
     selectedDeviceId,

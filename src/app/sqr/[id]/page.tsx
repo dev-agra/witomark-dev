@@ -20,7 +20,7 @@ import { useDebug } from "@/lib/debug-context";
 import { useLocationManager } from "@/hooks/useLocationManager";
 import { checkLocationPermission } from "@/utils/location";
 import { DETECT_IDEAL_SIZE, DETECT_MAX_SIZE, DETECT_MIN_SIZE } from "@/lib/watermark-scan/core";
-import { useWatermarkScanner, type ScanSummary } from "@/lib/watermark-scan/useWatermarkScanner";
+import { useWatermarkScanner, type ScanGuide, type ScanSummary } from "@/lib/watermark-scan/useWatermarkScanner";
 import {
   getSqrDetails,
   postSqrAuth,
@@ -69,26 +69,32 @@ function BrandHeader({ company }: { company: SqrCompany | null }) {
   );
 }
 
-/** QR glyph with green corner brackets — the landing-card icon in the design. */
+/** Landing-card icon — the same image the QR Fingerprint landing page uses. */
 function SecureQrIcon() {
-  const m = [
-    "1111111010101111111", "1000001001001000001", "1011101011101011101", "1011101000101011101", "1011101010001011101",
-    "1000001011101000001", "1111111010101111111", "0000000001100000000", "1101011100111010110", "0110100011010101011",
-    "1011011110001101101", "0000000010110011010", "1111111001011010011", "1000001010100111010", "1011101001110101101",
-    "1011101011001010111", "1011101000111001010", "1000001011010110101", "1111111010101101011",
-  ];
+  // eslint-disable-next-line @next/next/no-img-element -- small static icon
+  return <img src="/Landing-Page-Mock-Fingerprint.png" alt="" width={56} height={56} className="w-14 h-14 object-contain" />;
+}
+
+/**
+ * Positioning guide over the camera — larger and bolder than the canvas pill,
+ * per the SQR design. Progress variant shows a bar under the text.
+ */
+function GuideBox({ guide }: { guide: ScanGuide }) {
+  const isProgress = guide.progress !== undefined;
   return (
-    <svg width="56" height="56" viewBox="0 0 56 56" aria-hidden="true">
-      {m.flatMap((row, y) =>
-        [...row].map((c, x) => (c === "1" ? <rect key={`${x}-${y}`} x={9.5 + x * 1.95} y={9.5 + y * 1.95} width="1.95" height="1.95" fill="#111" /> : null)),
-      )}
-      <g stroke="#1CE882" strokeWidth="4" fill="none" strokeLinecap="square">
-        <path d="M2 14V2h12" />
-        <path d="M42 2h12v12" />
-        <path d="M2 42v12h12" />
-        <path d="M54 42v12H42" />
-      </g>
-    </svg>
+    <div className="absolute inset-x-0 bottom-[12%] z-20 flex justify-center pointer-events-none px-4">
+      <div
+        className={`rounded-md text-white font-semibold text-center shadow ${isProgress ? "w-[78%] px-4 pt-2 pb-2.5" : "px-5 py-2"}`}
+        style={{ backgroundColor: guide.color }}
+      >
+        <p className="text-[1.15rem] leading-tight">{guide.text}</p>
+        {isProgress && (
+          <div className="mt-2 h-1 rounded-full bg-white/30 overflow-hidden">
+            <div className="h-full bg-white rounded-full" style={{ width: `${guide.progress}%` }} />
+          </div>
+        )}
+      </div>
+    </div>
   );
 }
 
@@ -238,6 +244,7 @@ export default function SqrPage() {
     sizeRange: isDebug ? qrSizeRange : undefined,
     centerZoneFraction: CENTER_ZONE_FRACTION,
     progressOverlay: true,
+    htmlGuide: true,
     onLog: isDebug ? (msg) => addLog(`[SQR] ${msg}`) : undefined,
   });
 
@@ -421,6 +428,8 @@ export default function SqrPage() {
                 <div className="absolute bottom-0 right-0 w-6 h-6 border-b-4 border-r-4 border-[#1CE882]" />
               </div>
             )}
+
+            {showGuide && scanner.guide && <GuideBox guide={scanner.guide} />}
 
             {scanner.cameraInitialising && !blocked && (
               <div className="absolute inset-0 z-10 flex items-center justify-center bg-[#f2f2f2]">
