@@ -21,6 +21,7 @@ export interface SqrCompany {
 
 export interface SqrProduct {
   name?: string;
+  /** First product image. The API sends `images: string[]` (the docs say `image: string`); both are read into this. */
   image?: string;
   description?: string;
   sku?: string;
@@ -75,7 +76,16 @@ export async function getSqrDetails(sqrId: string): Promise<SqrDetails> {
   const body = await res.json();
   const threshold = Number(body.threshold);
   if (!Number.isFinite(threshold)) throw new SqrApiError('details response has no numeric threshold', res.status);
-  return { status: body.status, threshold, company: body.company ?? null, product: body.product ?? null };
+  const p = body.product;
+  const product: SqrProduct | null = p
+    ? {
+        name: p.name ?? undefined,
+        image: (Array.isArray(p.images) ? p.images.find((u: unknown) => typeof u === 'string' && u) : undefined) ?? p.image ?? undefined,
+        description: p.description ?? undefined,
+        sku: p.sku ?? undefined,
+      }
+    : null;
+  return { status: body.status, threshold, company: body.company ?? null, product };
 }
 
 export interface SqrAuthResponse {

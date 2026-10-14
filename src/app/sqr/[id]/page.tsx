@@ -11,7 +11,7 @@
 //
 // The detection pipeline is lib/watermark-scan (shared with the
 // witomark-testing POC apps, where this flow was proven first).
-import React, { useEffect, useRef, useState } from "react";
+import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Loader, LoaderCircle } from "lucide-react";
 import { useParams } from "next/navigation";
 import CameraView from "@/components/CameraView";
@@ -188,7 +188,19 @@ function ResultCard({ verdict, details }: { verdict: Verdict; details: SqrDetail
   const [expanded, setExpanded] = useState(false);
   const [imageFailed, setImageFailed] = useState(false);
   const description = product?.description?.trim();
-  const long = !!description && description.length > 140;
+  // READ MORE only when the 3-line clamp actually cuts text off — measured,
+  // not guessed from character count (fonts and screen widths vary).
+  const descRef = useRef<HTMLParagraphElement>(null);
+  const [truncated, setTruncated] = useState(false);
+  useLayoutEffect(() => {
+    const el = descRef.current;
+    if (!el || expanded) return;
+    const check = () => setTruncated(el.scrollHeight > el.clientHeight + 1);
+    check();
+    const ro = new ResizeObserver(check);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [description, expanded]);
   return (
     <div className="border border-gray-200 rounded-xl overflow-hidden bg-white">
       <div className="flex items-center gap-3 p-3">
@@ -209,11 +221,11 @@ function ResultCard({ verdict, details }: { verdict: Verdict; details: SqrDetail
             <div className="px-4 py-3">
               {product.name && <p className="text-body font-bold text-black">{product.name}</p>}
               {description && (
-                <p className={`text-ref text-black mt-1 ${long && !expanded ? "line-clamp-3" : ""}`}>
+                <p ref={descRef} className={`text-ref text-black mt-1 ${expanded ? "" : "line-clamp-3"}`}>
                   {description}
                 </p>
               )}
-              {long && (
+              {(truncated || expanded) && (
                 <button onClick={() => setExpanded((v) => !v)} className="text-ref font-medium text-[#02BC5F] mt-1">
                   {expanded ? "READ LESS" : "READ MORE"}
                 </button>
