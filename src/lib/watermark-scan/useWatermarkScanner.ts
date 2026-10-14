@@ -1,0 +1,890 @@
+'use client';
+
+/* eslint-disable @typescript-eslint/no-explicit-any */
+// Camera + per-frame detection loop for watermarked QRs, shared by
+// /qr-watermark-detect (internal POC, full diagnostics) and /dabur (client
+// app, plain UI). Pages own only their UI; the pipeline lives here once.
+//
+// Per frame: zxing decode (gives text, corners, version, ECC level) -> size
+// gate -> crop -> perspective correction (OpenCV) -> ECC-align against the
+// clean reference for zxing's reported version/ECC -> resize to the
+// watermark grid -> DCT bit extraction -> BER vs seed-derived bits.
+
+import { useEffect, useRef, useState } from 'react';
+import type { QRScannerResult } from '@/types/scanner';
+import { applyPerspectiveCorrection } from '@/lib/qr-processing';
+import { canvasToYChannel } from '@/lib/dct-fingerprint';
+import { selectCameraForQR, type QRCameraTier } from '@/lib/camera';
+import { drawGuideMessage } from '@/lib/scanner-ui';
+import { MIN_CAMERA_RESOLUTION, ZXING_DETECTION_SIZE } from '@/constants/scanner';
+import {
+  BLOCK_PX,
+  DETECT_IDEAL_SIZE,
+  DETECT_MAX_SIZE,
+  DETECT_MIN_SIZE,
+  ECC_LEVELS,
+  VERSION_CANDIDATES,
+  evalCandidate,
+  extractBits,
+  findBestVersion,
+  seedToBits,
+  type DetectAttempt,
+  type SeedHash,
+  type QRScanResult,
+} from './core';
+import { computeReferenceGrayNorm, eccAlignToReference } from '@/lib/ecc-align-js';
+import { dmSymbolInfo, renderDMGrid, sampleDMGrid } from './core-dm';
+
+declare global {
+  interface Window {
+    ZXingWASM: {
+      setZXingModuleOverrides: (config: { locateFile: (path: string) => string }) => void;
+      readBarcodesFromImageData: (
+        imageData: ImageData,
+        options: { tryHarder?: boolean; formats?: string[] },
+      ) => Promise<
+        Array<{
+          text: string;
+          position: {
+            topLeft: { x: number; y: number };
+            topRight: { x: number; y: number };
+            bottomLeft: { x: number; y: number };
+            bottomRight: { x: number; y: number };
+          };
+        }>
+      >;
+    };
+  }
+}
+
+export interface ScanConfig {
+  identifier: string;
+  /** "Fresh" — genuine when BER (%) <= this. */
+  thresholdPct: number;
+  /** Watermark grid size; null = assume it equals the QR's module count. */
+  gridSize: number | null;
+  /** Seed hash for the expected bits. Default 'djb2' (generation tool); SQR backend uses 'crc32'. */
+  seedHash?: SeedHash;
+  /** Only analyse codes whose decoded text passes this check (e.g. the SQR ID in the URL). */
+  acceptText?: (text: string) => boolean;
+  /**
+   * Like acceptText, but returns why a code is rejected (null = accept). The
+   * reason is exposed as `textError` for the page to show; the frame is skipped.
+   */
+  checkText?: (text: string) => string | null;
+}
+
+/** One BER-scored frame — what the SQR auth request reports per frame. */
+export interface FrameRecord {
+  ber: number;
+  version: number;
+  modules: number;
+  rho: number;
+  timestamp: string;
+}
+
+/** Handed to `onComplete` when a capped scan ends. */
+export interface ScanSummary {
+  passed: boolean;
+  bestBer: number;
+  frames: FrameRecord[];
+}
+
+export interface GenuineResult {
+  ber: number;
+  version: number;
+  modules: number;
+  gridSize: number;
+}
+
+export type ScanStatus = 'idle' | 'scanning' | 'genuine' | 'complete' | 'error';
+
+export interface DebugLogEntry {
+  time: string;
+  msg: string;
+  type: 'info' | 'warn' | 'error' | 'success';
+}
+
+export interface ScannerOptions {
+  /** Give up after this many processed frames. Infinity = keep scanning (spec default for the client app). */
+  maxAttempts?: number;
+  /** Show internals (version, BER) on the camera overlay. Off for client-facing UI. */
+  technicalOverlay?: boolean;
+  /** Which marker carries the watermark. Default 'qr'. */
+  symbology?: Symbology;
+  /**
+   * Stop after this many BER-scored frames even without a pass. Only used
+   * together with `onComplete`. Default Infinity.
+   */
+  maxBerFrames?: number;
+  /**
+   * If given, a scan ends by calling this with every scored frame (status
+   * 'complete') — on the first frame within threshold, or when
+   * `maxBerFrames` is reached — instead of going to 'genuine'.
+   */
+  onComplete?: (summary: ScanSummary) => void;
+  /** Override the QR size gate (px of the code's side in the camera frame). Default 500/550/600. */
+  sizeRange?: SizeRange;
+  /**
+   * Require the code's centre to sit inside the middle `fraction` of the frame
+   * (a square, as a fraction of the shorter side) before analysing — shows
+   * "Center the QR code" otherwise. Off by default.
+   */
+  centerZoneFraction?: number;
+  /** In onComplete mode, show "Scanning... N%" (scored frames / maxBerFrames) with a progress bar. */
+  progressOverlay?: boolean;
+  /** Also forward every log line here (e.g. the app's shared debug panel). */
+  onLog?: (msg: string) => void;
+}
+
+export interface SizeRange {
+  min: number;
+  ideal: number;
+  max: number;
+}
+
+export type Symbology = 'qr' | 'dm';
+
+/** Result of checking one still image (upload test path). */
+export interface ImageCheckResult {
+  ok: boolean;
+  message: string;
+  ber?: number;
+  genuine?: boolean;
+}
+
+const FRAME_INTERVAL_MS = 200;
+const CAMERA_DISPLAY_PX = 384;
+const DEFAULT_GUIDE_PX = 220;
+
+export function useWatermarkScanner(options: ScannerOptions = {}) {
+  const optsRef = useRef<ScannerOptions & Required<Pick<ScannerOptions, 'maxAttempts' | 'technicalOverlay' | 'symbology' | 'maxBerFrames'>>>({
+    maxAttempts: 300,
+    technicalOverlay: true,
+    symbology: 'qr',
+    maxBerFrames: Infinity,
+  });
+  optsRef.current = {
+    maxAttempts: options.maxAttempts ?? 300,
+    technicalOverlay: options.technicalOverlay ?? true,
+    symbology: options.symbology ?? 'qr',
+    maxBerFrames: options.maxBerFrames ?? Infinity,
+    onComplete: options.onComplete,
+    sizeRange: options.sizeRange,
+    centerZoneFraction: options.centerZoneFraction,
+    progressOverlay: options.progressOverlay,
+    onLog: options.onLog,
+  };
+  const sizeRange = (): SizeRange =>
+    optsRef.current.sizeRange ?? { min: DETECT_MIN_SIZE, ideal: DETECT_IDEAL_SIZE, max: DETECT_MAX_SIZE };
+  const markerName = optsRef.current.symbology === 'dm' ? 'Data Matrix' : 'QR';
+
+  const [status, setStatus] = useState<ScanStatus>('idle');
+  const [errorMessage, setErrorMessage] = useState('');
+  const [genuineResult, setGenuineResult] = useState<GenuineResult | null>(null);
+  const [cameraPermissionDenied, setCameraPermissionDenied] = useState(false);
+  const [cameraResolutionTooLow, setCameraResolutionTooLow] = useState(false);
+  const [guidePx, setGuidePx] = useState(DEFAULT_GUIDE_PX);
+  const [attemptCount, setAttemptCount] = useState(0);
+  const [bestSoFar, setBestSoFar] = useState<{ ber: number; version: number } | null>(null);
+  const [zoomLevel, setZoomLevel] = useState(2);
+  const [zoomRange, setZoomRange] = useState({ min: 1, max: 1 });
+  const [debugLogs, setDebugLogs] = useState<DebugLogEntry[]>([]);
+  const [textError, setTextError] = useState<string | null>(null);
+  const [cameraInitialising, setCameraInitialising] = useState(false);
+  const [backCameras, setBackCameras] = useState<MediaDeviceInfo[]>([]);
+  const [selectedDeviceId, setSelectedDeviceId] = useState<string | null>(null);
+
+  const videoRef = useRef<HTMLVideoElement>(null);
+  const overlayCanvasRef = useRef<HTMLCanvasElement>(null);
+  const captureCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const captureContextRef = useRef<CanvasRenderingContext2D | null>(null);
+  const detectionCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const detectionContextRef = useRef<CanvasRenderingContext2D | null>(null);
+  const streamRef = useRef<MediaStream | null>(null);
+  const trackRef = useRef<MediaStreamTrack | null>(null);
+  const animationFrameId = useRef<number | null>(null);
+  const processingRef = useRef(false);
+  const shouldContinueRef = useRef(false);
+  const lastProcessedTime = useRef(0);
+
+  const configRef = useRef<ScanConfig>({ identifier: 'witomark', thresholdPct: 1, gridSize: null });
+  const lockedCandidateRef = useRef<{ version: number; eclIdx: number } | null>(null);
+  const attemptCountRef = useRef(0);
+  const frameRecordsRef = useRef<FrameRecord[]>([]);
+  const idealResolutionRef = useRef(MIN_CAMERA_RESOLUTION);
+  const openCVLoadedRef = useRef(false);
+  const zxingWasmLib = useRef<typeof window.ZXingWASM | null>(null);
+  const expectedBitsCache = useRef<Map<number, number[]>>(new Map());
+  // DM alignment reference per decoded text — sampled from the capture once,
+  // verified by decoding it back, then reused for every later frame.
+  const dmRefCache = useRef<Map<string, { modules: number; refNorm: Float32Array }>>(new Map());
+  const debugLogRef = useRef<DebugLogEntry[]>([]);
+  const forcedDeviceIdRef = useRef<string | null>(null);
+  const nativeMinRef = useRef(0);
+
+  const addDebugLog = (msg: string, type: DebugLogEntry['type'] = 'info') => {
+    const time = new Date().toLocaleTimeString('en-US', { hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit' });
+    debugLogRef.current = [...debugLogRef.current.slice(-49), { time, msg, type }];
+    setDebugLogs([...debugLogRef.current]);
+    optsRef.current.onLog?.(msg);
+    if (type === 'error') console.error(msg);
+    else console.log(msg);
+  };
+  const clearDebugLogs = () => {
+    debugLogRef.current = [];
+    setDebugLogs([]);
+  };
+
+  const getExpectedBits = (bitCount: number): number[] => {
+    const cached = expectedBitsCache.current.get(bitCount);
+    if (cached) return cached;
+    const bits = seedToBits(configRef.current.identifier, bitCount, configRef.current.seedHash);
+    expectedBitsCache.current.set(bitCount, bits);
+    return bits;
+  };
+
+  const openCVInit = () => {
+    if (openCVLoadedRef.current) return;
+    openCVLoadedRef.current = true;
+    // Only perspective correction needs OpenCV; ECC alignment is pure JS.
+    if ((window as any).cv && (window as any).cv.onRuntimeInitialized) return;
+    const script = document.createElement('script');
+    script.src = 'https://docs.opencv.org/4.8.0/opencv.js';
+    script.async = true;
+    document.body.appendChild(script);
+  };
+
+  const zxingWasmInit = () => {
+    if (zxingWasmLib.current) return;
+    if (window.ZXingWASM) {
+      zxingWasmLib.current = window.ZXingWASM;
+      return;
+    }
+    const script = document.createElement('script');
+    script.src = 'https://cdn.jsdelivr.net/npm/zxing-wasm@1.2.11/dist/iife/full/index.js';
+    script.async = true;
+    script.onload = () => {
+      if (window.ZXingWASM) {
+        window.ZXingWASM.setZXingModuleOverrides({
+          locateFile: (path: string) => `https://cdn.jsdelivr.net/npm/zxing-wasm@1.2.11/dist/full/${path}`,
+        });
+        zxingWasmLib.current = window.ZXingWASM;
+      }
+    };
+    script.onerror = () => addDebugLog('Failed to load zxing-wasm from CDN', 'error');
+    document.body.appendChild(script);
+  };
+
+  const stopCamera = () => {
+    shouldContinueRef.current = false;
+    if (animationFrameId.current !== null) {
+      cancelAnimationFrame(animationFrameId.current);
+      animationFrameId.current = null;
+    }
+    if (streamRef.current) {
+      streamRef.current.getTracks().forEach((t) => t.stop());
+      streamRef.current = null;
+    }
+  };
+
+  useEffect(() => {
+    // Preload as soon as the page opens — OpenCV.js alone is ~9MB.
+    openCVInit();
+    zxingWasmInit();
+    return () => stopCamera();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  const handleZoomChange = async (zoom: number) => {
+    setZoomLevel(zoom);
+    const track = trackRef.current;
+    if (!track) return;
+    try {
+      await track.applyConstraints({ advanced: [{ zoom }] } as any);
+    } catch (e) {
+      console.error('zoom change failed:', e);
+    }
+  };
+
+  const fail = (message: string) => {
+    stopCamera();
+    setErrorMessage(message);
+    setStatus('error');
+  };
+
+  const startCamera = async () => {
+    setCameraPermissionDenied(false);
+    setCameraResolutionTooLow(false);
+    setCameraInitialising(true);
+    try {
+      const initial = await navigator.mediaDevices.getUserMedia({
+        video: { facingMode: 'environment', width: { ideal: idealResolutionRef.current }, height: { ideal: idealResolutionRef.current } },
+      });
+      const allDevices = await navigator.mediaDevices.enumerateDevices();
+      const backCameras = allDevices.filter((d) => d.kind === 'videoinput' && d.label.toLowerCase().includes('back'));
+      initial.getTracks().forEach((t) => t.stop());
+      setBackCameras(backCameras);
+
+      const result = await selectCameraForQR(
+        backCameras,
+        (message) => addDebugLog(`camera selection failed: ${message}`, 'warn'),
+        (message) => addDebugLog(message),
+      );
+      // Debug-panel camera override: keep the selected tier, swap the lens.
+      if (forcedDeviceIdRef.current && result.tier) {
+        addDebugLog(`camera override: ${forcedDeviceIdRef.current.slice(0, 8)}...`);
+        result.deviceId = forcedDeviceIdRef.current;
+      }
+      if (!result.deviceId || !result.tier) {
+        setCameraInitialising(false);
+        fail("This device's camera is not compatible with scanning. Please try a different device.");
+        return;
+      }
+      const tier: QRCameraTier = result.tier;
+      idealResolutionRef.current = tier.feedPx;
+
+      const stream = await navigator.mediaDevices.getUserMedia({
+        video: { deviceId: { exact: result.deviceId }, width: { ideal: tier.feedPx }, height: { ideal: tier.feedPx } },
+      });
+      streamRef.current = stream;
+      setSelectedDeviceId(result.deviceId);
+      if (videoRef.current) {
+        videoRef.current.srcObject = stream;
+        await videoRef.current.play().catch(() => {});
+      }
+
+      const track = stream.getVideoTracks()[0];
+      trackRef.current = track;
+      const capabilities = track.getCapabilities() as any;
+
+      if ('zoom' in capabilities) {
+        const maxZoom = capabilities.zoom?.max ?? tier.zoom;
+        const applied = Math.min(tier.zoom, maxZoom);
+        try {
+          await track.applyConstraints({ advanced: [{ zoom: applied }] } as any);
+        } catch (e) {
+          console.error('Failed to set zoom:', e);
+        }
+        setZoomLevel(applied);
+        setZoomRange({ min: capabilities.zoom?.min ?? 1, max: maxZoom });
+      }
+
+      const focusModes: string[] = capabilities.focusMode || [];
+      const mode = focusModes.includes('continuous') ? 'continuous' : focusModes.includes('single-shot') ? 'single-shot' : null;
+      if (mode) {
+        try {
+          await track.applyConstraints({ advanced: [{ focusMode: mode }] } as any);
+        } catch (e) {
+          console.error('Failed to set focus mode:', e);
+        }
+      }
+
+      const settings = track.getSettings();
+      const nativeMin = Math.min(settings.width ?? 0, settings.height ?? 0);
+      if (nativeMin < tier.feedPx * 0.9) {
+        stream.getTracks().forEach((t) => t.stop());
+        if (videoRef.current) videoRef.current.srcObject = null;
+        streamRef.current = null;
+        setCameraResolutionTooLow(true);
+        setCameraInitialising(false);
+        return;
+      }
+      nativeMinRef.current = nativeMin;
+      if (nativeMin > 0) setGuidePx(sizeRange().ideal * (CAMERA_DISPLAY_PX / nativeMin));
+
+      if (!captureCanvasRef.current) {
+        captureCanvasRef.current = document.createElement('canvas');
+        captureContextRef.current = captureCanvasRef.current.getContext('2d');
+      }
+
+      addDebugLog(`camera started: tier feedPx=${tier.feedPx} zoom=${tier.zoom}`, 'success');
+      setCameraInitialising(false);
+      shouldContinueRef.current = true;
+      lastProcessedTime.current = 0;
+      animationFrameId.current = requestAnimationFrame(processFrame);
+    } catch (err: any) {
+      setCameraInitialising(false);
+      if (err?.name === 'NotAllowedError') {
+        setCameraPermissionDenied(true);
+      } else {
+        addDebugLog(`camera start error: ${err?.message ?? err}`, 'error');
+        fail('Unable to start the camera. Make sure no other app is using it, then try again.');
+      }
+    }
+  };
+
+  const scanWithZxingWasm = async (imageData: ImageData): Promise<QRScanResult | null> => {
+    if (!zxingWasmLib.current) return null;
+    try {
+      const formats = [optsRef.current.symbology === 'dm' ? 'DataMatrix' : 'QRCode'];
+      const results = await zxingWasmLib.current.readBarcodesFromImageData(imageData, { tryHarder: true, formats });
+      if (!results || results.length === 0) return null;
+      const qr = results[0];
+      if (!qr.position) return null;
+      const raw = qr as any;
+      const v = parseInt(raw.version, 10);
+      const ecc = typeof raw.eccLevel === 'string' && ['L', 'M', 'Q', 'H'].includes(raw.eccLevel) ? raw.eccLevel : null;
+      return {
+        data: qr.text,
+        cornerPoints: [
+          { x: qr.position.topLeft.x, y: qr.position.topLeft.y },
+          { x: qr.position.topRight.x, y: qr.position.topRight.y },
+          { x: qr.position.bottomRight.x, y: qr.position.bottomRight.y },
+          { x: qr.position.bottomLeft.x, y: qr.position.bottomLeft.y },
+        ],
+        version: Number.isFinite(v) ? v : null,
+        eccLevel: ecc,
+        mirrored: raw.isMirrored === true,
+      };
+    } catch (e) {
+      console.error('zxing-wasm scan error:', e);
+      return null;
+    }
+  };
+
+  /** `technical` shown in the POC; `client` (if given) replaces it in client-facing mode. */
+  const drawOverlay = (technical: string, bg: string, client?: string, progress?: number) => {
+    const overlay = overlayCanvasRef.current;
+    const video = videoRef.current;
+    if (!overlay || !video || !video.videoWidth) return;
+    if (overlay.width !== video.videoWidth || overlay.height !== video.videoHeight) {
+      overlay.width = video.videoWidth;
+      overlay.height = video.videoHeight;
+    }
+    const ctx = overlay.getContext('2d');
+    if (!ctx) return;
+    ctx.clearRect(0, 0, overlay.width, overlay.height);
+    const message = optsRef.current.technicalOverlay || client === undefined ? technical : client;
+    drawGuideMessage(ctx, message, video.videoWidth, video.videoHeight, bg, progress);
+  };
+  const clearOverlay = () => {
+    const overlay = overlayCanvasRef.current;
+    overlay?.getContext('2d')?.clearRect(0, 0, overlay.width, overlay.height);
+  };
+
+  const countAttempt = () => {
+    attemptCountRef.current++;
+    setAttemptCount(attemptCountRef.current);
+    if (attemptCountRef.current >= optsRef.current.maxAttempts) {
+      fail("Couldn't get a clear enough read within the attempt limit. Try again with better lighting/focus.");
+      return true;
+    }
+    return false;
+  };
+
+  /** QR: align against the regenerated reference for zxing's version/ECC (brute force if missing). */
+  const alignQR = (croppedQR: HTMLCanvasElement, result: QRScanResult): DetectAttempt | null => {
+    const zxCandidate = result.version !== null ? VERSION_CANDIDATES.find((v) => v.version === result.version) : undefined;
+    const zxEclIdx = result.eccLevel ? ECC_LEVELS.indexOf(result.eccLevel) : -1;
+    if (zxCandidate && zxEclIdx >= 0) {
+      const r = evalCandidate(croppedQR, result.data, zxCandidate.version, zxCandidate.modules, zxEclIdx);
+      if (r && !r.usedFallback && r.rho !== null) {
+        return { version: zxCandidate.version, modules: zxCandidate.modules, ecl: zxEclIdx, rho: r.rho, canonical: r.canvas };
+      }
+      addDebugLog(`align miss on zxing-reported v${zxCandidate.version}/${result.eccLevel} (rho=${r?.rho?.toFixed(3) ?? 'n/a'}) — next frame`, 'warn');
+      return null;
+    }
+    addDebugLog(`zxing gave no usable version/ECC (v=${result.version} ecc=${result.eccLevel}) — brute-force search`, 'warn');
+    return findBestVersion(croppedQR, result.data, addDebugLog, lockedCandidateRef.current);
+  };
+
+  /**
+   * DM: module count from zxing's version (ECC200 size index). Reference is
+   * the capture's own sampled module grid (encoder-independent, see
+   * core-dm.ts), accepted only if zxing decodes it back to the same text.
+   */
+  const alignDM = async (croppedDM: HTMLCanvasElement, result: QRScanResult): Promise<DetectAttempt | null> => {
+    const info = result.version !== null ? dmSymbolInfo(result.version) : null;
+    if (!info) {
+      addDebugLog(`DM version ${result.version} is not a square ECC200 symbol — rectangular DMs not supported`, 'warn');
+      return null;
+    }
+    const { modules } = info;
+    const canonicalSize = modules * BLOCK_PX;
+
+    let ref = dmRefCache.current.get(result.data);
+    if (!ref || ref.modules !== modules) {
+      const sampled = sampleDMGrid(croppedDM, info);
+      if (!sampled) {
+        addDebugLog('DM grid sampling failed (low contrast between finder and timing modules)', 'warn');
+        return null;
+      }
+      const check = renderDMGrid(sampled.grid, 8, 2);
+      const checkData = check.getContext('2d')!.getImageData(0, 0, check.width, check.height);
+      const decoded = await scanWithZxingWasm(checkData);
+      if (decoded?.data !== result.data) {
+        addDebugLog(`sampled DM grid decodes to ${decoded ? `"${decoded.data}"` : 'nothing'}, expected "${result.data}" — resampling next frame`, 'warn');
+        return null;
+      }
+      const refNorm = computeReferenceGrayNorm(renderDMGrid(sampled.grid, BLOCK_PX), canonicalSize);
+      if (!refNorm) return null;
+      ref = { modules, refNorm };
+      dmRefCache.current.set(result.data, ref);
+      addDebugLog(`DM reference locked: ${modules}x${modules} modules (v${info.version}), contrast ${sampled.contrast.toFixed(0)}`, 'success');
+    }
+
+    const resized = document.createElement('canvas');
+    resized.width = canonicalSize;
+    resized.height = canonicalSize;
+    resized.getContext('2d')!.drawImage(croppedDM, 0, 0, canonicalSize, canonicalSize);
+    const r = eccAlignToReference(resized, ref.refNorm, canonicalSize);
+    if (r.usedFallback || r.rho === null) {
+      addDebugLog(`DM align miss (rho=${r.rho?.toFixed(3) ?? 'n/a'}) — next frame`, 'warn');
+      return null;
+    }
+    return { version: info.version, modules, ecl: -1, rho: r.rho, canonical: r.canvas };
+  };
+
+  type Analysis =
+    | { kind: 'fail'; reason: string; overlay?: [string, string, string?] }
+    | { kind: 'ber'; ber: number; best: DetectAttempt; gridSize: number };
+
+  /** Crop -> perspective -> align -> BER, given a decode in `source`'s coordinates. Shared by camera frames and uploads. */
+  const analyze = async (source: HTMLCanvasElement, result: QRScanResult, zxingMs: number): Promise<Analysis> => {
+    if (!(window as any).cv || !(window as any).cv.getPerspectiveTransform) {
+      return { kind: 'fail', reason: 'OpenCV still loading', overlay: ['Loading image processing…', '#037a3f', 'Getting ready…'] };
+    }
+    const pts = result.cornerPoints;
+    const xs = pts.map((p) => p.x);
+    const ys = pts.map((p) => p.y);
+    const pad = 80;
+    const cropX = Math.max(0, Math.floor(Math.min(...xs)) - pad);
+    const cropY = Math.max(0, Math.floor(Math.min(...ys)) - pad);
+    const cropW = Math.min(source.width - cropX, Math.ceil(Math.max(...xs)) - cropX + pad * 2);
+    const cropH = Math.min(source.height - cropY, Math.ceil(Math.max(...ys)) - cropY + pad * 2);
+    const cropCanvas = document.createElement('canvas');
+    cropCanvas.width = cropW;
+    cropCanvas.height = cropH;
+    cropCanvas.getContext('2d')!.drawImage(source, cropX, cropY, cropW, cropH, 0, 0, cropW, cropH);
+
+    const scannerResult: QRScannerResult = { data: result.data, cornerPoints: pts.map((p) => ({ x: p.x - cropX, y: p.y - cropY })) };
+    const tPerspStart = performance.now();
+    let croppedQR = applyPerspectiveCorrection(cropCanvas, scannerResult);
+    const perspMs = performance.now() - tPerspStart;
+    cropCanvas.remove();
+    if (!croppedQR) {
+      addDebugLog(`perspective correction failed (${perspMs.toFixed(0)}ms, zxing ${zxingMs.toFixed(0)}ms)`, 'warn');
+      return { kind: 'fail', reason: 'perspective correction failed', overlay: ['Hold steady…', '#037a3f'] };
+    }
+    if (result.mirrored && optsRef.current.symbology === 'dm') {
+      // Mirrored DM: zxing's corners still put the L finder pattern in its
+      // usual place, so the warp comes out reflected across the anti-diagonal
+      // (TR-BL) of the upright symbol — that reflection keeps the finder fixed,
+      // so module alignment doesn't notice, but the watermark blocks are
+      // scrambled. Reflect back. Tested 2026-10-06 on synthetic mirrored DMs
+      // (18/24/32 modules: ~50% BER without, 0% with). QR untouched — its
+      // finders would need the other diagonal and that hasn't been tested.
+      const transposed = document.createElement('canvas');
+      transposed.width = croppedQR.height;
+      transposed.height = croppedQR.width;
+      const tctx = transposed.getContext('2d')!;
+      tctx.setTransform(0, -1, -1, 0, transposed.width, transposed.height);
+      tctx.drawImage(croppedQR, 0, 0);
+      croppedQR = transposed;
+    }
+
+    const tFindStart = performance.now();
+    const best = optsRef.current.symbology === 'dm' ? await alignDM(croppedQR, result) : alignQR(croppedQR, result);
+    const findMs = performance.now() - tFindStart;
+    addDebugLog(`frame timing: zxing=${zxingMs.toFixed(0)}ms persp=${perspMs.toFixed(0)}ms align=${findMs.toFixed(0)}ms`);
+    if (!best) return { kind: 'fail', reason: 'alignment failed', overlay: ['Aligning…', '#037a3f', 'Hold steady…'] };
+    if (best.ecl >= 0) lockedCandidateRef.current = { version: best.version, eclIdx: best.ecl };
+
+    // Watermark grid is independent of module count (generation's
+    // resize-then-delta architecture): resize the aligned symbol to
+    // gridSize*8 before extracting.
+    const gridSize = configRef.current.gridSize ?? best.modules;
+    const canonicalPx = gridSize * BLOCK_PX;
+    let extractionCanvas = best.canonical;
+    if (gridSize !== best.modules) {
+      const resized = document.createElement('canvas');
+      resized.width = canonicalPx;
+      resized.height = canonicalPx;
+      resized.getContext('2d')!.drawImage(best.canonical, 0, 0, canonicalPx, canonicalPx);
+      extractionCanvas = resized;
+    }
+
+    const yChannel = canvasToYChannel(extractionCanvas, canonicalPx);
+    const scannedBits = extractBits(yChannel, canonicalPx);
+    const expectedBits = getExpectedBits(gridSize * gridSize);
+    let mismatches = 0;
+    const len = Math.min(scannedBits.length, expectedBits.length);
+    for (let i = 0; i < len; i++) if (scannedBits[i] !== expectedBits[i]) mismatches++;
+    return { kind: 'ber', ber: (mismatches / len) * 100, best, gridSize };
+  };
+
+  const describe = (best: DetectAttempt) => (optsRef.current.symbology === 'dm' ? `DM v${best.version}` : `v${best.version}`);
+
+  const processFrame = async () => {
+    if (!shouldContinueRef.current || processingRef.current || !videoRef.current || !captureContextRef.current) return;
+    const now = Date.now();
+    if (now - lastProcessedTime.current < FRAME_INTERVAL_MS) {
+      animationFrameId.current = requestAnimationFrame(processFrame);
+      return;
+    }
+    processingRef.current = true;
+    lastProcessedTime.current = now;
+
+    try {
+      const video = videoRef.current;
+      const canvas = captureCanvasRef.current!;
+      const ctx = captureContextRef.current;
+      if (!video.videoWidth || !video.videoHeight) return;
+      if (canvas.width !== video.videoWidth || canvas.height !== video.videoHeight) {
+        canvas.width = video.videoWidth;
+        canvas.height = video.videoHeight;
+      }
+      ctx.drawImage(video, 0, 0);
+
+      const detScale = Math.min(ZXING_DETECTION_SIZE / video.videoWidth, ZXING_DETECTION_SIZE / video.videoHeight);
+      const detW = Math.round(video.videoWidth * detScale);
+      const detH = Math.round(video.videoHeight * detScale);
+      if (!detectionCanvasRef.current) detectionCanvasRef.current = document.createElement('canvas');
+      const detCanvas = detectionCanvasRef.current;
+      if (detCanvas.width !== detW || detCanvas.height !== detH) {
+        detCanvas.width = detW;
+        detCanvas.height = detH;
+        detectionContextRef.current = detCanvas.getContext('2d', { willReadFrequently: true });
+      }
+      if (!detectionContextRef.current) detectionContextRef.current = detCanvas.getContext('2d', { willReadFrequently: true });
+      detectionContextRef.current!.drawImage(video, 0, 0, detW, detH);
+      const smallImageData = detectionContextRef.current!.getImageData(0, 0, detW, detH);
+
+      const tZxingStart = performance.now();
+      const detResult = await scanWithZxingWasm(smallImageData);
+      const zxingMs = performance.now() - tZxingStart;
+      if (!shouldContinueRef.current) return;
+      if (!detResult) {
+        if (zxingMs > 150) addDebugLog(`zxing decode took ${zxingMs.toFixed(0)}ms (no ${markerName} found)`, 'warn');
+        drawOverlay('Searching…', '#037a3f', 'Scanning…');
+        return;
+      }
+
+      const result: QRScanResult = { ...detResult, cornerPoints: detResult.cornerPoints.map((p) => ({ x: p.x / detScale, y: p.y / detScale })) };
+      const { acceptText, checkText } = configRef.current;
+      if (acceptText && !acceptText(result.data)) {
+        drawOverlay(`Different ${markerName} code — scan the one for this page`, '#ad3b00');
+        return;
+      }
+      if (checkText) {
+        const reason = checkText(result.data);
+        setTextError(reason);
+        if (reason) {
+          clearOverlay();
+          return;
+        }
+      }
+
+      const pts = result.cornerPoints;
+      const avgSide =
+        (Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y) +
+          Math.hypot(pts[2].x - pts[1].x, pts[2].y - pts[1].y) +
+          Math.hypot(pts[3].x - pts[2].x, pts[3].y - pts[2].y) +
+          Math.hypot(pts[0].x - pts[3].x, pts[0].y - pts[3].y)) /
+        4;
+      const gate = sizeRange();
+      if (avgSide < gate.min) {
+        drawOverlay('Move closer', '#3b14b8');
+        return;
+      }
+      if (avgSide > gate.max) {
+        drawOverlay('Move back', '#ad3b00');
+        return;
+      }
+      const { centerZoneFraction } = optsRef.current;
+      if (centerZoneFraction) {
+        // Same rule as the QR Fingerprint scanner (centre inside the middle
+        // square), with the zone scaled to this feed instead of a fixed 1000px.
+        const zone = Math.min(video.videoWidth, video.videoHeight) * centerZoneFraction;
+        const cx = (pts[0].x + pts[1].x + pts[2].x + pts[3].x) / 4;
+        const cy = (pts[0].y + pts[1].y + pts[2].y + pts[3].y) / 4;
+        if (Math.abs(cx - video.videoWidth / 2) > zone / 2 || Math.abs(cy - video.videoHeight / 2) > zone / 2) {
+          drawOverlay('Center the QR code', '#800e83');
+          return;
+        }
+      }
+
+      const a = await analyze(canvas, result, zxingMs);
+      if (!shouldContinueRef.current) return;
+      if (a.kind === 'fail') {
+        if (a.overlay) drawOverlay(...a.overlay);
+        if (a.reason === 'alignment failed') countAttempt();
+        return;
+      }
+
+      const { ber, best, gridSize } = a;
+      const { thresholdPct } = configRef.current;
+      addDebugLog(`${describe(best)} (${best.modules}x${best.modules} modules) grid=${gridSize}x${gridSize} BER=${ber.toFixed(2)}% threshold=${thresholdPct}%`);
+      setBestSoFar((prev) => (!prev || ber < prev.ber ? { ber, version: best.version } : prev));
+
+      const { onComplete, maxBerFrames } = optsRef.current;
+      if (onComplete) {
+        frameRecordsRef.current.push({ ber, version: best.version, modules: best.modules, rho: best.rho, timestamp: new Date().toISOString() });
+        const frames = frameRecordsRef.current;
+        const passed = ber <= thresholdPct;
+        if (passed || frames.length >= maxBerFrames) {
+          addDebugLog(`scan complete after ${frames.length} scored frame(s): ${passed ? 'within' : 'never within'} threshold ${thresholdPct}%`, passed ? 'success' : 'warn');
+          stopCamera();
+          setStatus('complete');
+          onComplete({ passed, bestBer: Math.min(...frames.map((f) => f.ber)), frames: [...frames] });
+          return;
+        }
+        if (optsRef.current.progressOverlay && Number.isFinite(maxBerFrames)) {
+          const pct = Math.round((frames.length / maxBerFrames) * 100);
+          drawOverlay(
+            optsRef.current.technicalOverlay ? `Scanning... ${pct}% (BER ${ber.toFixed(1)}%)` : `Scanning... ${pct}%`,
+            '#037a3f',
+            undefined,
+            pct,
+          );
+        } else {
+          drawOverlay(`Checking… frame ${frames.length}/${maxBerFrames} BER ${ber.toFixed(1)}%`, '#037a3f', 'Scanning…');
+        }
+        return;
+      }
+
+      if (ber <= thresholdPct) {
+        addDebugLog(`GENUINE — BER ${ber.toFixed(2)}% <= ${thresholdPct}%`, 'success');
+        stopCamera();
+        setGenuineResult({ ber, version: best.version, modules: best.modules, gridSize });
+        setStatus('genuine');
+        return;
+      }
+
+      drawOverlay(`Checking… ${describe(best)} BER ${ber.toFixed(1)}%`, '#037a3f', 'Scanning…');
+      countAttempt();
+    } catch (err) {
+      addDebugLog(`processFrame error: ${err instanceof Error ? err.message : String(err)}`, 'error');
+    } finally {
+      processingRef.current = false;
+      if (shouldContinueRef.current) animationFrameId.current = requestAnimationFrame(processFrame);
+    }
+  };
+
+  /**
+   * Test path without a camera: same pipeline on a still image (size gate
+   * skipped). A digital PNG straight from generation has no quiet zone and
+   * may be small, so pad and upscale it (nearest-neighbour) first.
+   */
+  const checkImage = async (file: File, config: ScanConfig): Promise<ImageCheckResult> => {
+    configRef.current = config;
+    expectedBitsCache.current.clear();
+    dmRefCache.current.clear();
+    addDebugLog(`=== checking uploaded image: ${file.name} (identifier="${config.identifier}" grid=${config.gridSize ?? 'auto'}) ===`);
+    openCVInit();
+    zxingWasmInit();
+
+    const url = URL.createObjectURL(file);
+    try {
+      const img = new Image();
+      img.src = url;
+      await img.decode();
+      const scale = Math.max(1, Math.floor(DETECT_IDEAL_SIZE / Math.max(img.width, img.height)));
+      const pad = Math.round(Math.max(img.width, img.height) * scale * 0.15);
+      const canvas = document.createElement('canvas');
+      canvas.width = img.width * scale + pad * 2;
+      canvas.height = img.height * scale + pad * 2;
+      const ctx = canvas.getContext('2d', { willReadFrequently: true })!;
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+      ctx.imageSmoothingEnabled = false;
+      ctx.drawImage(img, pad, pad, img.width * scale, img.height * scale);
+      const imageData = ctx.getImageData(0, 0, canvas.width, canvas.height);
+
+      // zxing-wasm / OpenCV may still be downloading on first use.
+      let detResult: QRScanResult | null = null;
+      let zxingMs = 0;
+      for (let i = 0; i < 40 && !detResult; i++) {
+        if (zxingWasmLib.current && (window as any).cv?.getPerspectiveTransform) {
+          const t0 = performance.now();
+          detResult = await scanWithZxingWasm(imageData);
+          zxingMs = performance.now() - t0;
+          if (detResult || i >= 30) break;
+        }
+        await new Promise((r) => setTimeout(r, 500));
+      }
+      if (!detResult) return { ok: false, message: `No ${markerName} found in the image.` };
+      addDebugLog(`decoded "${detResult.data}" version=${detResult.version}${detResult.mirrored ? ' (mirrored)' : ''}`);
+
+      const a = await analyze(canvas, detResult, zxingMs);
+      if (a.kind === 'fail') return { ok: false, message: `Decoded "${detResult.data}" but ${a.reason}.` };
+      const genuine = a.ber <= config.thresholdPct;
+      const msg = `${describe(a.best)} (${a.best.modules}x${a.best.modules}) grid=${a.gridSize}x${a.gridSize} rho=${a.best.rho.toFixed(3)} BER=${a.ber.toFixed(2)}% → ${genuine ? 'GENUINE' : 'not genuine'} (threshold ${config.thresholdPct}%)`;
+      addDebugLog(msg, genuine ? 'success' : 'warn');
+      return { ok: true, message: msg, ber: a.ber, genuine };
+    } catch (e) {
+      const message = e instanceof Error ? e.message : String(e);
+      addDebugLog(`image check error: ${message}`, 'error');
+      return { ok: false, message };
+    } finally {
+      URL.revokeObjectURL(url);
+    }
+  };
+
+  const start = (config: ScanConfig) => {
+    stopCamera();
+    configRef.current = config;
+    expectedBitsCache.current.clear();
+    dmRefCache.current.clear();
+    lockedCandidateRef.current = null;
+    attemptCountRef.current = 0;
+    frameRecordsRef.current = [];
+    setAttemptCount(0);
+    setBestSoFar(null);
+    setGenuineResult(null);
+    setErrorMessage('');
+    setTextError(null);
+    idealResolutionRef.current = MIN_CAMERA_RESOLUTION;
+    setStatus('scanning');
+    addDebugLog(`=== starting scan (identifier="${config.identifier}" threshold=${config.thresholdPct}% grid=${config.gridSize ?? 'auto'}) ===`);
+    openCVInit();
+    zxingWasmInit();
+    void startCamera();
+  };
+
+  const stop = () => {
+    stopCamera();
+    setStatus('idle');
+  };
+
+  /** Debug panel: restart the camera on a specific back lens (same scan, counters kept). */
+  const switchCamera = (deviceId: string) => {
+    forcedDeviceIdRef.current = deviceId;
+    if (!shouldContinueRef.current) return;
+    stopCamera();
+    void startCamera();
+  };
+
+  // Keep the on-screen guide in step with a debug-edited size range.
+  const idealPx = options.sizeRange?.ideal;
+  useEffect(() => {
+    if (idealPx && nativeMinRef.current > 0) setGuidePx(idealPx * (CAMERA_DISPLAY_PX / nativeMinRef.current));
+  }, [idealPx]);
+
+  return {
+    videoRef,
+    overlayCanvasRef,
+    status,
+    errorMessage,
+    genuineResult,
+    cameraPermissionDenied,
+    cameraResolutionTooLow,
+    guidePx,
+    zoomLevel,
+    zoomRange,
+    handleZoomChange,
+    attemptCount,
+    bestSoFar,
+    debugLogs,
+    clearDebugLogs,
+    start,
+    stop,
+    checkImage,
+    textError,
+    cameraInitialising,
+    backCameras,
+    selectedDeviceId,
+    switchCamera,
+  };
+}
