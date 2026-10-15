@@ -105,10 +105,10 @@ function BrandHeader({ company, logoOk }: { company: SqrCompany | null; logoOk: 
   );
 }
 
-/** Landing-card icon — the same image the QR Fingerprint landing page uses. */
+/** Landing-card icon: Secure QR (shield) inside the green frame. */
 function SecureQrIcon() {
   // eslint-disable-next-line @next/next/no-img-element -- small static icon
-  return <img src="/Landing-Page-Mock-Fingerprint.png" alt="" width={56} height={56} className="w-14 h-14 object-contain" />;
+  return <img src="/Secure-QR-Code-Frame-Icon.jpg.jpeg" alt="" width={56} height={56} className="w-14 h-14 object-contain" />;
 }
 
 /**
