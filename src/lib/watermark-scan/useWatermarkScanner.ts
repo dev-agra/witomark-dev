@@ -34,7 +34,7 @@ import {
   type QRScanResult,
 } from './core';
 import { computeReferenceGrayNorm, eccAlignToReference } from '@/lib/ecc-align-js';
-import { dmSymbolInfo, renderDMGrid, sampleDMGrid } from './core-dm';
+import { dmSymbolInfo, renderDMCanvas, renderDMGrid, sampleDMCanvasGrid, sampleDMGrid, type DMCanvasLayout } from './core-dm';
 
 declare global {
   interface Window {
@@ -73,6 +73,13 @@ export interface ScanConfig {
    * reason is exposed as `textError` for the page to show; the frame is skipped.
    */
   checkText?: (text: string) => string | null;
+  /**
+   * Seed for the expected bits taken from each decoded code (e.g. the SDM ID
+   * inside "SDM/<id>") instead of `identifier`. The first code scored locks
+   * the scan: frames from a different code are skipped with `lockedMismatchText`.
+   */
+  identifierFromText?: (text: string) => string | null;
+  lockedMismatchText?: string;
 }
 
 /** One BER-scored frame — what the SQR auth request reports per frame. */
@@ -86,6 +93,8 @@ export interface FrameRecord {
 
 /** Handed to `onComplete` when a capped scan ends. */
 export interface ScanSummary {
+  /** Seed the frames were scored against (identifierFromText's result, else config.identifier). */
+  identifier: string;
   passed: boolean;
   bestBer: number;
   frames: FrameRecord[];
@@ -142,6 +151,12 @@ export interface ScannerOptions {
    * of drawing on the camera canvas. Every other overlay message is dropped.
    */
   htmlGuide?: boolean;
+  /**
+   * Secure DM geometry: the printed code is the generator's cropped watermark
+   * canvas, not the whole symbol. Bits are one per 8x8 block of that canvas
+   * (88 px -> 11x11 = 121). DM symbology only.
+   */
+  dmLayout?: DMCanvasLayout;
 }
 
 /** A positioning guide for the page to render (htmlGuide mode). */
@@ -190,6 +205,7 @@ export function useWatermarkScanner(options: ScannerOptions = {}) {
     progressOverlay: options.progressOverlay,
     onLog: options.onLog,
     htmlGuide: options.htmlGuide,
+    dmLayout: options.dmLayout,
   };
   const sizeRange = (): SizeRange =>
     optsRef.current.sizeRange ?? { min: DETECT_MIN_SIZE, ideal: DETECT_IDEAL_SIZE, max: DETECT_MAX_SIZE };
@@ -234,7 +250,9 @@ export function useWatermarkScanner(options: ScannerOptions = {}) {
   const idealResolutionRef = useRef(MIN_CAMERA_RESOLUTION);
   const openCVLoadedRef = useRef(false);
   const zxingWasmLib = useRef<typeof window.ZXingWASM | null>(null);
-  const expectedBitsCache = useRef<Map<number, number[]>>(new Map());
+  const expectedBitsCache = useRef<Map<string, number[]>>(new Map());
+  // identifierFromText mode: the code this scan is locked to.
+  const lockedIdentifierRef = useRef<string | null>(null);
   // DM alignment reference per decoded text — sampled from the capture once,
   // verified by decoding it back, then reused for every later frame.
   const dmRefCache = useRef<Map<string, { modules: number; refNorm: Float32Array }>>(new Map());
@@ -258,11 +276,12 @@ export function useWatermarkScanner(options: ScannerOptions = {}) {
     setDebugLogs([]);
   };
 
-  const getExpectedBits = (bitCount: number): number[] => {
-    const cached = expectedBitsCache.current.get(bitCount);
+  const getExpectedBits = (identifier: string, bitCount: number): number[] => {
+    const key = `${identifier}|${bitCount}`;
+    const cached = expectedBitsCache.current.get(key);
     if (cached) return cached;
-    const bits = seedToBits(configRef.current.identifier, bitCount, configRef.current.seedHash);
-    expectedBitsCache.current.set(bitCount, bits);
+    const bits = seedToBits(identifier, bitCount, configRef.current.seedHash);
+    expectedBitsCache.current.set(key, bits);
     return bits;
   };
 
@@ -603,12 +622,58 @@ export function useWatermarkScanner(options: ScannerOptions = {}) {
     return { version: info.version, modules, ecl: -1, rho: r.rho, canonical: r.canvas };
   };
 
+  /**
+   * Secure DM: align the capture of the printed (cropped) canvas against a
+   * clean render of its own sampled module grid, at 2x the generator's pixel
+   * size. `modules` in the result is the bit grid (canvasPx / 8), so the
+   * extraction below reads one bit per 8x8 block of the canvas.
+   */
+  const alignDMCanvas = async (croppedDM: HTMLCanvasElement, result: QRScanResult, layout: DMCanvasLayout): Promise<DetectAttempt | null> => {
+    const info = result.version !== null ? dmSymbolInfo(result.version) : null;
+    if (!info || info.modules !== layout.modules) {
+      addDebugLog(`DM is v${result.version} (${info?.modules ?? '?'} modules), expected ${layout.modules}x${layout.modules} — skipping`, 'warn');
+      return null;
+    }
+    const scale = 2;
+    const alignPx = layout.canvasPx * scale;
+    const key = `${result.data}|canvas`;
+    let ref = dmRefCache.current.get(key);
+    if (!ref) {
+      const sampled = sampleDMCanvasGrid(croppedDM, layout, info.regionBlock);
+      if (!sampled) {
+        addDebugLog('DM grid sampling failed (low contrast between finder and timing modules)', 'warn');
+        return null;
+      }
+      const check = renderDMGrid(sampled.grid, 8, 2);
+      const decoded = await scanWithZxingWasm(check.getContext('2d')!.getImageData(0, 0, check.width, check.height));
+      if (decoded?.data !== result.data) {
+        addDebugLog(`sampled DM grid decodes to ${decoded ? `"${decoded.data}"` : 'nothing'}, expected "${result.data}" — resampling next frame`, 'warn');
+        return null;
+      }
+      const refNorm = computeReferenceGrayNorm(renderDMCanvas(sampled.grid, layout, scale), alignPx);
+      if (!refNorm) return null;
+      ref = { modules: layout.modules, refNorm };
+      dmRefCache.current.set(key, ref);
+      addDebugLog(`DM reference locked: ${layout.modules}x${layout.modules} modules, ${layout.canvasPx}px canvas, contrast ${sampled.contrast.toFixed(0)}`, 'success');
+    }
+    const resized = document.createElement('canvas');
+    resized.width = alignPx;
+    resized.height = alignPx;
+    resized.getContext('2d')!.drawImage(croppedDM, 0, 0, alignPx, alignPx);
+    const r = eccAlignToReference(resized, ref.refNorm, alignPx);
+    if (r.usedFallback || r.rho === null) {
+      addDebugLog(`DM align miss (rho=${r.rho?.toFixed(3) ?? 'n/a'}) — next frame`, 'warn');
+      return null;
+    }
+    return { version: info.version, modules: layout.canvasPx / BLOCK_PX, ecl: -1, rho: r.rho, canonical: r.canvas };
+  };
+
   type Analysis =
     | { kind: 'fail'; reason: string; overlay?: [string, string, string?] }
     | { kind: 'ber'; ber: number; best: DetectAttempt; gridSize: number };
 
   /** Crop -> perspective -> align -> BER, given a decode in `source`'s coordinates. Shared by camera frames and uploads. */
-  const analyze = async (source: HTMLCanvasElement, result: QRScanResult, zxingMs: number): Promise<Analysis> => {
+  const analyze = async (source: HTMLCanvasElement, result: QRScanResult, zxingMs: number, identifier: string): Promise<Analysis> => {
     if (!(window as any).cv || !(window as any).cv.getPerspectiveTransform) {
       return { kind: 'fail', reason: 'OpenCV still loading', overlay: ['Loading image processing…', '#037a3f', 'Getting ready…'] };
     }
@@ -652,7 +717,13 @@ export function useWatermarkScanner(options: ScannerOptions = {}) {
     }
 
     const tFindStart = performance.now();
-    const best = optsRef.current.symbology === 'dm' ? await alignDM(croppedQR, result) : alignQR(croppedQR, result);
+    const { dmLayout } = optsRef.current;
+    const best =
+      optsRef.current.symbology === 'dm'
+        ? dmLayout
+          ? await alignDMCanvas(croppedQR, result, dmLayout)
+          : await alignDM(croppedQR, result)
+        : alignQR(croppedQR, result);
     const findMs = performance.now() - tFindStart;
     addDebugLog(`frame timing: zxing=${zxingMs.toFixed(0)}ms persp=${perspMs.toFixed(0)}ms align=${findMs.toFixed(0)}ms`);
     if (!best) return { kind: 'fail', reason: 'alignment failed', overlay: ['Aligning…', '#037a3f', 'Hold steady…'] };
@@ -661,7 +732,9 @@ export function useWatermarkScanner(options: ScannerOptions = {}) {
     // Watermark grid is independent of module count (generation's
     // resize-then-delta architecture): resize the aligned symbol to
     // gridSize*8 before extracting.
-    const gridSize = configRef.current.gridSize ?? best.modules;
+    // Secure DM: best.modules is already the block grid and the canonical is
+    // the whole canvas (at 2x) — canvasToYChannel below scales it to canvasPx.
+    const gridSize = dmLayout ? best.modules : configRef.current.gridSize ?? best.modules;
     const canonicalPx = gridSize * BLOCK_PX;
     let extractionCanvas = best.canonical;
     if (gridSize !== best.modules) {
@@ -674,7 +747,7 @@ export function useWatermarkScanner(options: ScannerOptions = {}) {
 
     const yChannel = canvasToYChannel(extractionCanvas, canonicalPx);
     const scannedBits = extractBits(yChannel, canonicalPx);
-    const expectedBits = getExpectedBits(gridSize * gridSize);
+    const expectedBits = getExpectedBits(identifier, gridSize * gridSize);
     let mismatches = 0;
     const len = Math.min(scannedBits.length, expectedBits.length);
     for (let i = 0; i < len; i++) if (scannedBits[i] !== expectedBits[i]) mismatches++;
@@ -738,8 +811,16 @@ export function useWatermarkScanner(options: ScannerOptions = {}) {
         drawOverlay(`Different ${markerName} code — scan the one for this page`, '#ad3b00');
         return;
       }
-      if (checkText) {
-        const reason = checkText(result.data);
+      let frameIdentifier = configRef.current.identifier;
+      const { identifierFromText, lockedMismatchText } = configRef.current;
+      let reason = checkText ? checkText(result.data) : null;
+      if (!reason && identifierFromText) {
+        const id = identifierFromText(result.data);
+        if (!id) reason = lockedMismatchText ?? 'Unreadable code';
+        else if (lockedIdentifierRef.current && id !== lockedIdentifierRef.current) reason = lockedMismatchText ?? 'Different code in view';
+        else frameIdentifier = id;
+      }
+      if (checkText || identifierFromText) {
         setTextError(reason);
         if (reason) {
           clearOverlay();
@@ -771,12 +852,12 @@ export function useWatermarkScanner(options: ScannerOptions = {}) {
         const cx = (pts[0].x + pts[1].x + pts[2].x + pts[3].x) / 4;
         const cy = (pts[0].y + pts[1].y + pts[2].y + pts[3].y) / 4;
         if (Math.abs(cx - video.videoWidth / 2) > zone / 2 || Math.abs(cy - video.videoHeight / 2) > zone / 2) {
-          showPositionGuide('Center the QR Code', '#800e83');
+          showPositionGuide(`Center the ${optsRef.current.symbology === 'dm' ? 'DM' : 'QR'} Code`, '#800e83');
           return;
         }
       }
 
-      const a = await analyze(canvas, result, zxingMs);
+      const a = await analyze(canvas, result, zxingMs, frameIdentifier);
       if (!shouldContinueRef.current) return;
       if (a.kind === 'fail') {
         if (a.overlay) drawOverlay(...a.overlay);
@@ -791,6 +872,10 @@ export function useWatermarkScanner(options: ScannerOptions = {}) {
 
       const { onComplete, maxBerFrames } = optsRef.current;
       if (onComplete) {
+        if (configRef.current.identifierFromText && !lockedIdentifierRef.current) {
+          lockedIdentifierRef.current = frameIdentifier;
+          addDebugLog(`scan locked to code ${frameIdentifier}`);
+        }
         frameRecordsRef.current.push({ ber, version: best.version, modules: best.modules, rho: best.rho, timestamp: new Date().toISOString() });
         const frames = frameRecordsRef.current;
         const passed = ber <= thresholdPct;
@@ -798,7 +883,7 @@ export function useWatermarkScanner(options: ScannerOptions = {}) {
           addDebugLog(`scan complete after ${frames.length} scored frame(s): ${passed ? 'within' : 'never within'} threshold ${thresholdPct}%`, passed ? 'success' : 'warn');
           stopCamera();
           setStatus('complete');
-          onComplete({ passed, bestBer: Math.min(...frames.map((f) => f.ber)), frames: [...frames] });
+          onComplete({ identifier: frameIdentifier, passed, bestBer: Math.min(...frames.map((f) => f.ber)), frames: [...frames] });
           return;
         }
         if (optsRef.current.progressOverlay && Number.isFinite(maxBerFrames)) {
@@ -877,7 +962,7 @@ export function useWatermarkScanner(options: ScannerOptions = {}) {
       if (!detResult) return { ok: false, message: `No ${markerName} found in the image.` };
       addDebugLog(`decoded "${detResult.data}" version=${detResult.version}${detResult.mirrored ? ' (mirrored)' : ''}`);
 
-      const a = await analyze(canvas, detResult, zxingMs);
+      const a = await analyze(canvas, detResult, zxingMs, config.identifierFromText?.(detResult.data) ?? config.identifier);
       if (a.kind === 'fail') return { ok: false, message: `Decoded "${detResult.data}" but ${a.reason}.` };
       const genuine = a.ber <= config.thresholdPct;
       const msg = `${describe(a.best)} (${a.best.modules}x${a.best.modules}) grid=${a.gridSize}x${a.gridSize} rho=${a.best.rho.toFixed(3)} BER=${a.ber.toFixed(2)}% → ${genuine ? 'GENUINE' : 'not genuine'} (threshold ${config.thresholdPct}%)`;
@@ -898,6 +983,7 @@ export function useWatermarkScanner(options: ScannerOptions = {}) {
     expectedBitsCache.current.clear();
     dmRefCache.current.clear();
     lockedCandidateRef.current = null;
+    lockedIdentifierRef.current = null;
     attemptCountRef.current = 0;
     frameRecordsRef.current = [];
     setAttemptCount(0);

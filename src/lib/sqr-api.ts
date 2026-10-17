@@ -7,7 +7,7 @@ import type { FrameRecord } from '@/lib/watermark-scan/useWatermarkScanner';
 // only on staging-api (prod api.witomark.com returns 404 for them). This
 // deliberately bypasses the env-driven `baseURL` in utils/constants. When
 // SQR ships to the prod backend, switch back to `baseURL`.
-const SQR_API_BASE_URL = 'https://staging-api.witomark.com/api';
+export const SQR_API_BASE_URL = 'https://staging-api.witomark.com/api';
 
 export type SqrStatus = 'Active' | 'Inactive' | 'Expired';
 export type SqrAuthResult = 'genuine' | 'counterfeit' | 'blurred';
@@ -56,12 +56,24 @@ export class SqrApiError extends Error {
 }
 
 /** fetch() rejects (no HTTP status) on network loss and on CORS-blocked errors — both are a network problem to the user. */
-async function request(url: string, init?: RequestInit): Promise<Response> {
+export async function request(url: string, init?: RequestInit): Promise<Response> {
   try {
     return await fetch(url, init);
   } catch {
     throw new SqrApiError('network', null);
   }
+}
+
+/** Product as the Secure code APIs send it (`images: string[]`, though docs said `image`) -> first image. */
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+export function normalizeProduct(p: any): SqrProduct | null {
+  if (!p) return null;
+  return {
+    name: p.name ?? undefined,
+    image: (Array.isArray(p.images) ? p.images.find((u: unknown) => typeof u === 'string' && u) : undefined) ?? p.image ?? undefined,
+    description: p.description ?? undefined,
+    sku: p.sku ?? undefined,
+  };
 }
 
 /** SQR IDs are 8 characters; the QR encodes https://witomark.com/sqr/<id>. */
@@ -76,16 +88,7 @@ export async function getSqrDetails(sqrId: string): Promise<SqrDetails> {
   const body = await res.json();
   const threshold = Number(body.threshold);
   if (!Number.isFinite(threshold)) throw new SqrApiError('details response has no numeric threshold', res.status);
-  const p = body.product;
-  const product: SqrProduct | null = p
-    ? {
-        name: p.name ?? undefined,
-        image: (Array.isArray(p.images) ? p.images.find((u: unknown) => typeof u === 'string' && u) : undefined) ?? p.image ?? undefined,
-        description: p.description ?? undefined,
-        sku: p.sku ?? undefined,
-      }
-    : null;
-  return { status: body.status, threshold, company: body.company ?? null, product };
+  return { status: body.status, threshold, company: body.company ?? null, product: normalizeProduct(body.product) };
 }
 
 export interface SqrAuthResponse {
