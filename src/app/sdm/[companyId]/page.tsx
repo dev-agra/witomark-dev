@@ -37,9 +37,9 @@ import {
 } from "@/components/SecureScanUI";
 
 const MAX_FRAMES = 20;
-// Generator geometry (SDM_API_Reference.md): 18x18 symbol at 5 px/module,
-// printed canvas = top-left 88x88 px -> 11x11 blocks = 121 bits.
-const SDM_LAYOUT = { modules: 18, modulePx: 5, canvasPx: 88 };
+// Generator geometry (SDM_API_Reference.md): 18x18 symbol as an 88x88 px
+// canvas -> 11x11 blocks = 121 bits (cutModulePx: older 5 px/module codes).
+const SDM_LAYOUT = { modules: 18, canvasPx: 88, cutModulePx: 5 };
 
 type Verdict = SdmAuthResult | "error" | "network_error";
 type Load = { kind: "loading" } | { kind: "ready"; company: SdmCompany; logoOk: boolean } | { kind: "not_found" } | { kind: "failed" };

@@ -124,34 +124,85 @@ export function renderDMGrid(grid: boolean[][], pxPerModule: number, quietModule
   return c;
 }
 
-// ---- Cropped-canvas DM (Secure DM) -------------------------------------------
-// The SDM generator draws the 18x18 symbol at 5 px/module (90 px) and keeps
-// only the top-left 88x88 px as the watermark canvas — so the printed code is
-// that 88 px square and its last module row/column are 3 px, not 5 (see
-// SDM_API_Reference.md). zxing's corners land on the printed edge (verified
-// 2026-10-17), so the perspective-corrected capture *is* the canvas.
+// ---- Secure DM (SDM) canvas -----------------------------------------------------
+// The printed SDM *is* the generator's 88x88 px watermark canvas (no quiet
+// zone), read as 11x11 blocks of 8 px. Two generator layouts exist
+// (SDM_API_Reference.md, 2026-10-19):
+//   'uniform' — current: the whole 18x18 code resized to 88 px (~4.9 px/module)
+//   'cut'     — before 2026-10-19: 5 px/module (90 px) with the last 2 px cut,
+//               so the last module row/column is 3 px
+// The watermark mapping (printed extent -> 88 px) is the same for both; only
+// the module grid used for the alignment reference differs.
 
 export interface DMCanvasLayout {
   /** Modules per side of the full symbol (18). */
   modules: number;
-  /** Generator px per module (5). */
-  modulePx: number;
   /** Printed / watermark canvas side in generator px (88). */
   canvasPx: number;
+  /** Module size of the older 'cut' layout in generator px (5). */
+  cutModulePx: number;
 }
 
-/** Module [start, end) along one axis in canvas px at `scale`, clipped to the canvas. */
-function moduleSpan(i: number, layout: DMCanvasLayout, scale: number): [number, number] {
-  const a = i * layout.modulePx * scale;
-  const b = Math.min((i + 1) * layout.modulePx, layout.canvasPx) * scale;
-  return [a, b];
+export type DMCanvasVariant = 'uniform' | 'cut';
+
+/** Module [start, end) along one axis in canvas px at `scale`. */
+function moduleSpan(i: number, layout: DMCanvasLayout, scale: number, variant: DMCanvasVariant): [number, number] {
+  if (variant === 'cut') {
+    return [i * layout.cutModulePx * scale, Math.min((i + 1) * layout.cutModulePx, layout.canvasPx) * scale];
+  }
+  const m = layout.canvasPx / layout.modules;
+  return [i * m * scale, (i + 1) * m * scale];
 }
 
 /**
- * Sample the module grid from a capture of the cropped canvas (same idea as
- * sampleDMGrid: centre-of-module means, threshold from the fixed finder/timing
- * modules, fixed modules forced). The partially printed last row/column is
- * sampled at the centre of what's printed.
+ * Tight bounding box of the code inside a perspective-corrected crop that
+ * includes some white margin. Needed because zxing's DM corners can sit about
+ * half a module outside the real edge on soft/noisy edges (measured
+ * 2026-10-19: 444 px reported for a 423 px code -> 47% BER vs 5% from the true
+ * edges). Rows/columns count as code when a noticeable share of their pixels
+ * is dark; the solid L finder and the dashed timing edges guarantee that.
+ */
+export function findCodeExtent(canvas: HTMLCanvasElement): { x: number; y: number; w: number; h: number } | null {
+  const W = canvas.width, H = canvas.height;
+  const ctx = canvas.getContext('2d', { willReadFrequently: true });
+  if (!ctx || W < 20 || H < 20) return null;
+  const { data } = ctx.getImageData(0, 0, W, H);
+  const lum = new Float32Array(W * H);
+  let lo = 255, hi = 0;
+  for (let i = 0; i < W * H; i++) {
+    const v = 0.299 * data[i * 4] + 0.587 * data[i * 4 + 1] + 0.114 * data[i * 4 + 2];
+    lum[i] = v;
+    if (v < lo) lo = v;
+    if (v > hi) hi = v;
+  }
+  if (hi - lo < 40) return null;
+  const t = (lo + hi) / 2;
+  const colDark = new Float32Array(W), rowDark = new Float32Array(H);
+  for (let y = 0; y < H; y++) {
+    for (let x = 0; x < W; x++) {
+      if (lum[y * W + x] < t) {
+        colDark[x]++;
+        rowDark[y]++;
+      }
+    }
+  }
+  // A code row/column is >= ~25% dark (timing edges are 50%); the white margin
+  // is ~0%. 10% leaves room for blur and a slightly tilted edge.
+  const first = (a: Float32Array, len: number, n: number) => { for (let i = 0; i < n; i++) if (a[i] / len > 0.1) return i; return -1; };
+  const last = (a: Float32Array, len: number, n: number) => { for (let i = n - 1; i >= 0; i--) if (a[i] / len > 0.1) return i; return -1; };
+  const x0 = first(colDark, H, W), x1 = last(colDark, H, W), y0 = first(rowDark, W, H), y1 = last(rowDark, W, H);
+  if (x0 < 0 || y0 < 0 || x1 <= x0 || y1 <= y0) return null;
+  const w = x1 - x0 + 1, h = y1 - y0 + 1;
+  // Sanity: roughly square and most of the crop (we only pad by ~12%).
+  if (w < W * 0.6 || h < H * 0.6 || Math.abs(w - h) > Math.max(w, h) * 0.15) return null;
+  return { x: x0, y: y0, w, h };
+}
+
+/**
+ * Sample the module grid from a capture of the canvas (centre-of-module means,
+ * threshold from the fixed finder/timing modules, fixed modules forced). Uses
+ * the uniform grid: its module centres land inside the right module for both
+ * layouts (worst case, the 'cut' layout's 3 px last module, still inside).
  */
 export function sampleDMCanvasGrid(canvas: HTMLCanvasElement, layout: DMCanvasLayout, regionBlock: number): { grid: boolean[][]; contrast: number } | null {
   const scale = 2;
@@ -165,10 +216,10 @@ export function sampleDMCanvasGrid(canvas: HTMLCanvasElement, layout: DMCanvasLa
   const n = layout.modules;
   const lum = new Float64Array(n * n);
   for (let row = 0; row < n; row++) {
-    const [y0, y1] = moduleSpan(row, layout, scale);
+    const [y0, y1] = moduleSpan(row, layout, scale, 'uniform');
     const cy = (y0 + y1) / 2;
     for (let col = 0; col < n; col++) {
-      const [x0, x1] = moduleSpan(col, layout, scale);
+      const [x0, x1] = moduleSpan(col, layout, scale, 'uniform');
       const cx = (x0 + x1) / 2;
       let sum = 0, k = 0;
       for (let y = Math.floor(cy - 1.5); y <= Math.ceil(cy + 1.5) - 1; y++) {
@@ -202,8 +253,8 @@ export function sampleDMCanvasGrid(canvas: HTMLCanvasElement, layout: DMCanvasLa
   return { grid, contrast };
 }
 
-/** Clean render of the cropped canvas (module grid at modulePx*scale, clipped to canvasPx*scale). */
-export function renderDMCanvas(grid: boolean[][], layout: DMCanvasLayout, scale: number): HTMLCanvasElement {
+/** Clean render of the canvas in the given layout, at `scale`x the generator's px. */
+export function renderDMCanvas(grid: boolean[][], layout: DMCanvasLayout, scale: number, variant: DMCanvasVariant): HTMLCanvasElement {
   const px = layout.canvasPx * scale;
   const c = document.createElement('canvas');
   c.width = px;
@@ -212,7 +263,13 @@ export function renderDMCanvas(grid: boolean[][], layout: DMCanvasLayout, scale:
   ctx.fillStyle = '#ffffff';
   ctx.fillRect(0, 0, px, px);
   ctx.fillStyle = '#000000';
-  const m = layout.modulePx * scale;
-  grid.forEach((row, r) => row.forEach((dark, col) => dark && ctx.fillRect(col * m, r * m, m, m)));
+  grid.forEach((row, r) =>
+    row.forEach((dark, col) => {
+      if (!dark) return;
+      const [x0, x1] = moduleSpan(col, layout, scale, variant);
+      const [y0, y1] = moduleSpan(r, layout, scale, variant);
+      ctx.fillRect(x0, y0, x1 - x0, y1 - y0);
+    }),
+  );
   return c;
 }

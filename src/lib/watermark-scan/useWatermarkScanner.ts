@@ -34,7 +34,16 @@ import {
   type QRScanResult,
 } from './core';
 import { computeReferenceGrayNorm, eccAlignToReference } from '@/lib/ecc-align-js';
-import { dmSymbolInfo, renderDMCanvas, renderDMGrid, sampleDMCanvasGrid, sampleDMGrid, type DMCanvasLayout } from './core-dm';
+import {
+  dmSymbolInfo,
+  findCodeExtent,
+  renderDMCanvas,
+  renderDMGrid,
+  sampleDMCanvasGrid,
+  sampleDMGrid,
+  type DMCanvasLayout,
+  type DMCanvasVariant,
+} from './core-dm';
 
 declare global {
   interface Window {
@@ -184,6 +193,8 @@ export interface ImageCheckResult {
 }
 
 const FRAME_INTERVAL_MS = 200;
+// Secure DM quad growth: ~1 module (of 18) beyond zxing's corners on each side.
+const SDM_QUAD_GROW = 1.12;
 const CAMERA_DISPLAY_PX = 384;
 const DEFAULT_GUIDE_PX = 220;
 
@@ -256,6 +267,8 @@ export function useWatermarkScanner(options: ScannerOptions = {}) {
   // DM alignment reference per decoded text — sampled from the capture once,
   // verified by decoding it back, then reused for every later frame.
   const dmRefCache = useRef<Map<string, { modules: number; refNorm: Float32Array }>>(new Map());
+  // Secure DM: references for both generator layouts per code, and which one matched.
+  const sdmRefCache = useRef<Map<string, { refs: Record<DMCanvasVariant, Float32Array>; variant: DMCanvasVariant | null }>>(new Map());
   const debugLogRef = useRef<DebugLogEntry[]>([]);
   const forcedDeviceIdRef = useRef<string | null>(null);
   // Bumped by every stop/start: a startCamera() still awaiting getUserMedia
@@ -623,10 +636,12 @@ export function useWatermarkScanner(options: ScannerOptions = {}) {
   };
 
   /**
-   * Secure DM: align the capture of the printed (cropped) canvas against a
-   * clean render of its own sampled module grid, at 2x the generator's pixel
-   * size. `modules` in the result is the bit grid (canvasPx / 8), so the
-   * extraction below reads one bit per 8x8 block of the canvas.
+   * Secure DM: the capture comes in with a white margin (analyze() widens
+   * zxing's quad); crop it to the code's real edges, then align against a
+   * clean render of the code's own sampled module grid at 2x the generator's
+   * px. Both generator layouts are rendered; the better-matching one is kept
+   * for the code. `modules` in the result is the bit grid (canvasPx / 8), so
+   * the extraction below reads one bit per 8x8 block of the canvas.
    */
   const alignDMCanvas = async (croppedDM: HTMLCanvasElement, result: QRScanResult, layout: DMCanvasLayout): Promise<DetectAttempt | null> => {
     const info = result.version !== null ? dmSymbolInfo(result.version) : null;
@@ -634,12 +649,22 @@ export function useWatermarkScanner(options: ScannerOptions = {}) {
       addDebugLog(`DM is v${result.version} (${info?.modules ?? '?'} modules), expected ${layout.modules}x${layout.modules} — skipping`, 'warn');
       return null;
     }
+    const extent = findCodeExtent(croppedDM);
+    if (!extent) {
+      addDebugLog('could not find the code edges inside the crop — next frame', 'warn');
+      return null;
+    }
+    const code = document.createElement('canvas');
+    code.width = extent.w;
+    code.height = extent.h;
+    code.getContext('2d')!.drawImage(croppedDM, extent.x, extent.y, extent.w, extent.h, 0, 0, extent.w, extent.h);
+
     const scale = 2;
     const alignPx = layout.canvasPx * scale;
-    const key = `${result.data}|canvas`;
-    let ref = dmRefCache.current.get(key);
+    const key = result.data;
+    let ref = sdmRefCache.current.get(key);
     if (!ref) {
-      const sampled = sampleDMCanvasGrid(croppedDM, layout, info.regionBlock);
+      const sampled = sampleDMCanvasGrid(code, layout, info.regionBlock);
       if (!sampled) {
         addDebugLog('DM grid sampling failed (low contrast between finder and timing modules)', 'warn');
         return null;
@@ -650,17 +675,31 @@ export function useWatermarkScanner(options: ScannerOptions = {}) {
         addDebugLog(`sampled DM grid decodes to ${decoded ? `"${decoded.data}"` : 'nothing'}, expected "${result.data}" — resampling next frame`, 'warn');
         return null;
       }
-      const refNorm = computeReferenceGrayNorm(renderDMCanvas(sampled.grid, layout, scale), alignPx);
-      if (!refNorm) return null;
-      ref = { modules: layout.modules, refNorm };
-      dmRefCache.current.set(key, ref);
-      addDebugLog(`DM reference locked: ${layout.modules}x${layout.modules} modules, ${layout.canvasPx}px canvas, contrast ${sampled.contrast.toFixed(0)}`, 'success');
+      const uniform = computeReferenceGrayNorm(renderDMCanvas(sampled.grid, layout, scale, 'uniform'), alignPx);
+      const cut = computeReferenceGrayNorm(renderDMCanvas(sampled.grid, layout, scale, 'cut'), alignPx);
+      if (!uniform || !cut) return null;
+      ref = { refs: { uniform, cut }, variant: null };
+      sdmRefCache.current.set(key, ref);
+      addDebugLog(`DM reference ready: ${layout.modules}x${layout.modules} modules, code ${extent.w}x${extent.h}px in crop, contrast ${sampled.contrast.toFixed(0)}`, 'success');
     }
+
     const resized = document.createElement('canvas');
     resized.width = alignPx;
     resized.height = alignPx;
-    resized.getContext('2d')!.drawImage(croppedDM, 0, 0, alignPx, alignPx);
-    const r = eccAlignToReference(resized, ref.refNorm, alignPx);
+    resized.getContext('2d')!.drawImage(code, 0, 0, alignPx, alignPx);
+    const tryVariant = (v: DMCanvasVariant) => ({ v, r: eccAlignToReference(resized, ref!.refs[v], alignPx) });
+    let pick = ref.variant ? tryVariant(ref.variant) : null;
+    if (!pick) {
+      const a = tryVariant('uniform');
+      const b = tryVariant('cut');
+      const ok = (x: typeof a) => !x.r.usedFallback && x.r.rho !== null;
+      pick = ok(a) && (!ok(b) || a.r.rho! >= b.r.rho!) ? a : b;
+      if (ok(pick)) {
+        ref.variant = pick.v;
+        addDebugLog(`SDM layout: ${pick.v} (rho uniform=${a.r.rho?.toFixed(3) ?? 'n/a'} cut=${b.r.rho?.toFixed(3) ?? 'n/a'})`);
+      }
+    }
+    const r = pick.r;
     if (r.usedFallback || r.rho === null) {
       addDebugLog(`DM align miss (rho=${r.rho?.toFixed(3) ?? 'n/a'}) — next frame`, 'warn');
       return null;
@@ -677,7 +716,15 @@ export function useWatermarkScanner(options: ScannerOptions = {}) {
     if (!(window as any).cv || !(window as any).cv.getPerspectiveTransform) {
       return { kind: 'fail', reason: 'OpenCV still loading', overlay: ['Loading image processing…', '#037a3f', 'Getting ready…'] };
     }
-    const pts = result.cornerPoints;
+    let pts = result.cornerPoints;
+    if (optsRef.current.dmLayout) {
+      // Secure DM: zxing's corners can miss the real edge by ~half a module
+      // either way, so warp a slightly larger quad (white label margin
+      // around the code) and let alignDMCanvas find the real edges.
+      const cx = pts.reduce((a, p) => a + p.x, 0) / 4;
+      const cy = pts.reduce((a, p) => a + p.y, 0) / 4;
+      pts = pts.map((p) => ({ x: cx + (p.x - cx) * SDM_QUAD_GROW, y: cy + (p.y - cy) * SDM_QUAD_GROW }));
+    }
     const xs = pts.map((p) => p.x);
     const ys = pts.map((p) => p.y);
     const pad = 80;
@@ -982,6 +1029,7 @@ export function useWatermarkScanner(options: ScannerOptions = {}) {
     configRef.current = config;
     expectedBitsCache.current.clear();
     dmRefCache.current.clear();
+    sdmRefCache.current.clear();
     lockedCandidateRef.current = null;
     lockedIdentifierRef.current = null;
     attemptCountRef.current = 0;
