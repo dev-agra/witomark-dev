@@ -676,9 +676,10 @@ export function useWatermarkScanner(options: ScannerOptions = {}) {
         return null;
       }
       const uniform = computeReferenceGrayNorm(renderDMCanvas(sampled.grid, layout, scale, 'uniform'), alignPx);
-      const cut = computeReferenceGrayNorm(renderDMCanvas(sampled.grid, layout, scale, 'cut'), alignPx);
+      const cut = layout.cutModulePx ? computeReferenceGrayNorm(renderDMCanvas(sampled.grid, layout, scale, 'cut'), alignPx) : uniform;
       if (!uniform || !cut) return null;
-      ref = { refs: { uniform, cut }, variant: null };
+      // Without a 'cut' layout there is nothing to choose between.
+      ref = { refs: { uniform, cut }, variant: layout.cutModulePx ? null : 'uniform' };
       sdmRefCache.current.set(key, ref);
       addDebugLog(`DM reference ready: ${layout.modules}x${layout.modules} modules, code ${extent.w}x${extent.h}px in crop, contrast ${sampled.contrast.toFixed(0)}`, 'success');
     }

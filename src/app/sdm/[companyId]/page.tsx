@@ -6,8 +6,8 @@
 //
 //   /sdm/<company-ID> -> Company Details API -> landing -> "Scan Secure DM"
 //   -> camera + location -> each frame: read "SDM/<12-char id>", rectify the
-//   printed 88x88 canvas, read 11x11 = 121 bits (one per 8x8 block) and BER
-//   against mulberry32(CRC32(id)) -> after 20 scored frames -> Authenticate
+//   code extent to 144x144 px, read 18x18 = 324 bits (one 8x8 block per
+//   module) and BER against mulberry32(CRC32(id)) -> after 20 scored frames -> Authenticate
 //   API (verdict + product) -> result card.
 //
 // Unlike SQR there is no per-code details call, so the threshold isn't known
@@ -37,9 +37,10 @@ import {
 } from "@/components/SecureScanUI";
 
 const MAX_FRAMES = 20;
-// Generator geometry (SDM_API_Reference.md): 18x18 symbol as an 88x88 px
-// canvas -> 11x11 blocks = 121 bits (cutModulePx: older 5 px/module codes).
-const SDM_LAYOUT = { modules: 18, canvasPx: 88, cutModulePx: 5 };
+// Generator geometry (backend, 2026-10-21): code extent -> 144x144 px,
+// 8 px per module, 18x18 blocks = 324 bits, row-major with 18 columns.
+// (Codes from the brief 88 px / 121-bit generator no longer verify.)
+const SDM_LAYOUT = { modules: 18, canvasPx: 144 };
 
 type Verdict = SdmAuthResult | "error" | "network_error";
 type Load = { kind: "loading" } | { kind: "ready"; company: SdmCompany; logoOk: boolean } | { kind: "not_found" } | { kind: "failed" };

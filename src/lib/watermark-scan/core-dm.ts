@@ -125,29 +125,26 @@ export function renderDMGrid(grid: boolean[][], pxPerModule: number, quietModule
 }
 
 // ---- Secure DM (SDM) canvas -----------------------------------------------------
-// The printed SDM *is* the generator's 88x88 px watermark canvas (no quiet
-// zone), read as 11x11 blocks of 8 px. Two generator layouts exist
-// (SDM_API_Reference.md, 2026-10-19):
-//   'uniform' — current: the whole 18x18 code resized to 88 px (~4.9 px/module)
-//   'cut'     — before 2026-10-19: 5 px/module (90 px) with the last 2 px cut,
-//               so the last module row/column is 3 px
-// The watermark mapping (printed extent -> 88 px) is the same for both; only
-// the module grid used for the alignment reference differs.
+// The printed SDM *is* the generator's watermark canvas (no quiet zone): the
+// code's extent maps to `canvasPx`, read as 8x8 px blocks row-major.
+// Current backend (2026-10-21): 144 px, 8 px/module, 18x18 blocks = 324 bits
+// ('uniform' grid). An interim generator used 88 px with 5 px/module and the
+// last 2 px cut ('cut' grid, only when `cutModulePx` is set).
 
 export interface DMCanvasLayout {
   /** Modules per side of the full symbol (18). */
   modules: number;
   /** Printed / watermark canvas side in generator px (88). */
   canvasPx: number;
-  /** Module size of the older 'cut' layout in generator px (5). */
-  cutModulePx: number;
+  /** Module size of the interim 'cut' layout in generator px (5). Unset = uniform grid only. */
+  cutModulePx?: number;
 }
 
 export type DMCanvasVariant = 'uniform' | 'cut';
 
 /** Module [start, end) along one axis in canvas px at `scale`. */
 function moduleSpan(i: number, layout: DMCanvasLayout, scale: number, variant: DMCanvasVariant): [number, number] {
-  if (variant === 'cut') {
+  if (variant === 'cut' && layout.cutModulePx) {
     return [i * layout.cutModulePx * scale, Math.min((i + 1) * layout.cutModulePx, layout.canvasPx) * scale];
   }
   const m = layout.canvasPx / layout.modules;
