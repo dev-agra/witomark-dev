@@ -256,12 +256,14 @@ export function eccAlignToReference(oriented: HTMLCanvasElement, refGrayNorm: Fl
     if (res.delta < EPS && iter > 1) break;
   }
 
-  // Healthy convergence on this marker sits around rho 0.89-0.94; a genuine
-  // divergence (e.g. the solver running off into a bad warp despite a
-  // positive determinant) drops well below that — observed as low as 0.47
-  // on a real bad frame. 0.6 leaves headroom above normal frame-to-frame
-  // noise while still catching that kind of blow-up.
-  const MIN_RHO = 0.6;
+  // Healthy convergence on a clean digital code sits around rho 0.89-0.94; a
+  // genuine divergence (e.g. the solver running off into a bad warp despite a
+  // positive determinant) drops well below that — observed as low as 0.47 on
+  // a real bad frame. A *printed* Secure QR with the centre shield logo,
+  // photographed, aligns correctly at ~0.59 (2026-10-21: XuLQ1F8K, 21% BER
+  // once accepted), so 0.6 rejected every frame and the scan never finished.
+  // 0.5 accepts that while still catching the 0.47-class blow-ups.
+  const MIN_RHO = 0.5;
   const det = p[0] * p[4] - p[1] * p[3];
   if (det <= 0 || rho === null || rho < MIN_RHO) {
     console.warn("[ECC-JS] rejected: reflection or low correlation", { det, rho, p });
