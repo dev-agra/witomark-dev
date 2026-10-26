@@ -404,10 +404,28 @@ function ResultCard({ ui, product }: { ui: ResultUi; product: SecureProduct | nu
 }
 
 /** Result screen body: card + Scan Again + optional Ref ID. */
-export function SecureResult({ ui, product, referenceId, onScanAgain }: { ui: ResultUi; product: SecureProduct | null; referenceId?: string | null; onScanAgain: () => void }) {
+export function SecureResult({
+  ui,
+  product,
+  referenceId,
+  notes,
+  onScanAgain,
+}: {
+  ui: ResultUi;
+  product: SecureProduct | null;
+  referenceId?: string | null;
+  /** Yellow notices under the card (e.g. a test signature, or a code that isn't in the registry). */
+  notes?: string[];
+  onScanAgain: () => void;
+}) {
   return (
     <div className="p-4 flex flex-col gap-4">
       <ResultCard ui={ui} product={product} />
+      {notes?.map((n) => (
+        <div key={n} className="bg-[#FFFBBD] border border-[#efe9a0] rounded-lg px-4 py-2.5">
+          <p className="text-ref text-black">{n}</p>
+        </div>
+      ))}
       <button onClick={onScanAgain} className="mx-auto px-[3rem] py-[0.9rem] bg-black text-white rounded-full text-btn font-medium">
         Scan Again
       </button>

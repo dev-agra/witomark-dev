@@ -34,6 +34,7 @@ import {
   type QRScanResult,
 } from './core';
 import { computeReferenceGrayNorm, eccAlignToReference } from '@/lib/ecc-align-js';
+import { canvasToLuma, qrModules, readWatermarkBits, renderQRGridAt, sampleQRGrid } from './core-wqr';
 import {
   dmSymbolInfo,
   findCodeExtent,
@@ -89,6 +90,13 @@ export interface ScanConfig {
    */
   identifierFromText?: (text: string) => string | null;
   lockedMismatchText?: string;
+  /**
+   * WQR mode (WQR_API_Reference.md): the watermark pattern lives on the server,
+   * so frames are not scored on the phone. Each aligned frame is read into a
+   * bit string with the signature's grid size and coefficient pairs and kept in
+   * FrameRecord.bits for the page to send.
+   */
+  wqr?: { gridSize: number; pairs: number[][][] };
 }
 
 /** One BER-scored frame — what the SQR auth request reports per frame. */
@@ -98,6 +106,8 @@ export interface FrameRecord {
   modules: number;
   rho: number;
   timestamp: string;
+  /** WQR mode only: the frame's watermark bit string ("0"/"1" x bit_count). `ber` is NaN there. */
+  bits?: string;
 }
 
 /** Handed to `onComplete` when a capped scan ends. */
@@ -234,6 +244,8 @@ export function useWatermarkScanner(options: ScannerOptions = {}) {
   const [zoomRange, setZoomRange] = useState({ min: 1, max: 1 });
   const [debugLogs, setDebugLogs] = useState<DebugLogEntry[]>([]);
   const [textError, setTextError] = useState<string | null>(null);
+  /** WQR mode: number of bit-string frames collected so far. */
+  const [collectedFrames, setCollectedFrames] = useState(0);
   const [guide, setGuide] = useState<ScanGuide | null>(null);
   const guideKeyRef = useRef('');
   const missedFramesRef = useRef(0);
@@ -708,9 +720,71 @@ export function useWatermarkScanner(options: ScannerOptions = {}) {
     return { version: info.version, modules: layout.canvasPx / BLOCK_PX, ecl: -1, rho: r.rho, canonical: r.canvas };
   };
 
+  /**
+   * WQR: arbitrary QR text, so the alignment reference is sampled from the
+   * capture instead of regenerated (a different encoder could segment the same
+   * text into different modules): function modules forced from version + ECC +
+   * mask, data modules thresholded at their cell centre, and accepted only if
+   * zxing decodes the rendered grid back to the same text. Cached per code.
+   */
+  const wqrRefCache = useRef<Map<string, Float32Array>>(new Map());
+  const alignWQR = async (croppedQR: HTMLCanvasElement, result: QRScanResult): Promise<DetectAttempt | null> => {
+    if (result.mirrored) {
+      // A mirrored QR would need its warp reflected back; that orientation is untested for QR, so skip rather than send scrambled bits.
+      addDebugLog('mirrored QR in view — skipping frame (mirrored QR is not supported)', 'warn');
+      return null;
+    }
+    const v = result.version;
+    const ecl = result.eccLevel;
+    if (v === null || v < 1 || v > 40 || !ecl) {
+      addDebugLog(`zxing gave no usable version/ECC (v=${result.version} ecc=${result.eccLevel})`, 'warn');
+      return null;
+    }
+    const modules = qrModules(v);
+    const fmt = readFormatInfo(croppedQR, modules);
+    if (!fmt || fmt.ecl !== ecl) {
+      addDebugLog(`format bits unreadable or disagree with zxing (${fmt ? fmt.ecl : 'none'} vs ${ecl}) — next frame`, 'warn');
+      return null;
+    }
+    // Align at the signature's canonical size (grid_size * 8) so the aligned frame is
+    // read as-is — no second resample between alignment and the DCT blocks.
+    const canonicalSize = (configRef.current.wqr?.gridSize ?? modules) * BLOCK_PX;
+    const key = `${result.data}|${v}|${ecl}|${fmt.mask}|${canonicalSize}`;
+    let refNorm = wqrRefCache.current.get(key);
+    if (!refNorm) {
+      const sampled = sampleQRGrid(croppedQR, v, ecl, fmt.mask);
+      if (!sampled) {
+        addDebugLog('QR grid sampling failed (low contrast between finder and background)', 'warn');
+        return null;
+      }
+      const check = renderDMGrid(sampled.grid, BLOCK_PX, 4);
+      const decoded = await scanWithZxingWasm(check.getContext('2d')!.getImageData(0, 0, check.width, check.height));
+      if (decoded?.data !== result.data) {
+        addDebugLog(`sampled QR grid decodes to ${decoded ? `"${decoded.data.slice(0, 40)}"` : 'nothing'}, not the scanned text — resampling next frame`, 'warn');
+        return null;
+      }
+      const norm = computeReferenceGrayNorm(renderQRGridAt(sampled.grid, canonicalSize), canonicalSize);
+      if (!norm) return null;
+      refNorm = norm;
+      wqrRefCache.current.set(key, norm);
+      addDebugLog(`WQR reference ready: v${v}/${ecl} mask ${fmt.mask}, ${modules}x${modules} modules at ${canonicalSize}px, contrast ${sampled.contrast.toFixed(0)}`, 'success');
+    }
+    const resized = document.createElement('canvas');
+    resized.width = canonicalSize;
+    resized.height = canonicalSize;
+    resized.getContext('2d')!.drawImage(croppedQR, 0, 0, canonicalSize, canonicalSize);
+    const r = eccAlignToReference(resized, refNorm, canonicalSize);
+    if (r.usedFallback || r.rho === null) {
+      addDebugLog(`align miss on v${v}/${ecl} (rho=${r.rho?.toFixed(3) ?? 'n/a'}) — next frame`, 'warn');
+      return null;
+    }
+    return { version: v, modules, ecl: ECC_LEVELS.indexOf(ecl), rho: r.rho, canonical: r.canvas };
+  };
+
   type Analysis =
     | { kind: 'fail'; reason: string; overlay?: [string, string, string?] }
-    | { kind: 'ber'; ber: number; best: DetectAttempt; gridSize: number };
+    | { kind: 'ber'; ber: number; best: DetectAttempt; gridSize: number }
+    | { kind: 'bits'; bits: string; best: DetectAttempt };
 
   /** Crop -> perspective -> align -> BER, given a decode in `source`'s coordinates. Shared by camera frames and uploads. */
   const analyze = async (source: HTMLCanvasElement, result: QRScanResult, zxingMs: number, identifier: string): Promise<Analysis> => {
@@ -766,8 +840,10 @@ export function useWatermarkScanner(options: ScannerOptions = {}) {
 
     const tFindStart = performance.now();
     const { dmLayout } = optsRef.current;
-    const best =
-      optsRef.current.symbology === 'dm'
+    const wqr = configRef.current.wqr;
+    const best = wqr
+      ? await alignWQR(croppedQR, result)
+      : optsRef.current.symbology === 'dm'
         ? dmLayout
           ? await alignDMCanvas(croppedQR, result, dmLayout)
           : await alignDM(croppedQR, result)
@@ -776,6 +852,12 @@ export function useWatermarkScanner(options: ScannerOptions = {}) {
     addDebugLog(`frame timing: zxing=${zxingMs.toFixed(0)}ms persp=${perspMs.toFixed(0)}ms align=${findMs.toFixed(0)}ms`);
     if (!best) return { kind: 'fail', reason: 'alignment failed', overlay: ['Aligning…', '#037a3f', 'Hold steady…'] };
     if (best.ecl >= 0) lockedCandidateRef.current = { version: best.version, eclIdx: best.ecl };
+
+    if (wqr) {
+      // Read the bits exactly as the API doc describes; the server scores them.
+      const { luma, size } = canvasToLuma(best.canonical);
+      return { kind: 'bits', bits: readWatermarkBits(luma, size, wqr.gridSize, wqr.pairs), best };
+    }
 
     // Watermark grid is independent of module count (generation's
     // resize-then-delta architecture): resize the aligned symbol to
@@ -913,6 +995,31 @@ export function useWatermarkScanner(options: ScannerOptions = {}) {
         return;
       }
 
+      if (a.kind === 'bits') {
+        // WQR: collect the bit string, no scoring here. Lock to the first code seen.
+        const { onComplete, maxBerFrames } = optsRef.current;
+        if (configRef.current.identifierFromText && !lockedIdentifierRef.current) {
+          lockedIdentifierRef.current = frameIdentifier;
+          addDebugLog(`scan locked to code ${frameIdentifier.slice(0, 60)}`);
+        }
+        frameRecordsRef.current.push({ ber: NaN, version: a.best.version, modules: a.best.modules, rho: a.best.rho, timestamp: new Date().toISOString(), bits: a.bits });
+        const frames = frameRecordsRef.current;
+        setCollectedFrames(frames.length);
+        addDebugLog(`WQR frame ${frames.length}/${maxBerFrames}: v${a.best.version} rho=${a.best.rho.toFixed(3)} ${a.bits.length} bits (${a.bits.split('1').length - 1} ones)`);
+        if (frames.length >= maxBerFrames && onComplete) {
+          addDebugLog(`scan complete after ${frames.length} frame(s)`, 'success');
+          stopCamera();
+          setStatus('complete');
+          onComplete({ identifier: frameIdentifier, passed: false, bestBer: NaN, frames: [...frames] });
+          return;
+        }
+        if (Number.isFinite(maxBerFrames)) {
+          const pct = Math.round((frames.length / maxBerFrames) * 100);
+          showPositionGuide(optsRef.current.technicalOverlay ? `Scanning... ${pct}% (rho ${a.best.rho.toFixed(2)})` : `Scanning... ${pct}%`, '#037a3f', pct);
+        }
+        return;
+      }
+
       const { ber, best, gridSize } = a;
       const { thresholdPct } = configRef.current;
       addDebugLog(`${describe(best)} (${best.modules}x${best.modules} modules) grid=${gridSize}x${gridSize} BER=${ber.toFixed(2)}% threshold=${thresholdPct}%`);
@@ -1012,6 +1119,7 @@ export function useWatermarkScanner(options: ScannerOptions = {}) {
 
       const a = await analyze(canvas, detResult, zxingMs, config.identifierFromText?.(detResult.data) ?? config.identifier);
       if (a.kind === 'fail') return { ok: false, message: `Decoded "${detResult.data}" but ${a.reason}.` };
+      if (a.kind === 'bits') return { ok: true, message: `WQR read ${a.bits.length} bits (rho ${a.best.rho.toFixed(3)}); the server scores them.` };
       const genuine = a.ber <= config.thresholdPct;
       const msg = `${describe(a.best)} (${a.best.modules}x${a.best.modules}) grid=${a.gridSize}x${a.gridSize} rho=${a.best.rho.toFixed(3)} BER=${a.ber.toFixed(2)}% → ${genuine ? 'GENUINE' : 'not genuine'} (threshold ${config.thresholdPct}%)`;
       addDebugLog(msg, genuine ? 'success' : 'warn');
@@ -1031,10 +1139,12 @@ export function useWatermarkScanner(options: ScannerOptions = {}) {
     expectedBitsCache.current.clear();
     dmRefCache.current.clear();
     sdmRefCache.current.clear();
+    wqrRefCache.current.clear();
     lockedCandidateRef.current = null;
     lockedIdentifierRef.current = null;
     attemptCountRef.current = 0;
     frameRecordsRef.current = [];
+    setCollectedFrames(0);
     setAttemptCount(0);
     setBestSoFar(null);
     setGenuineResult(null);
@@ -1051,6 +1161,21 @@ export function useWatermarkScanner(options: ScannerOptions = {}) {
   const stop = () => {
     stopCamera();
     setStatus('idle');
+  };
+
+  /**
+   * Complete the scan now with the frames collected so far (WQR wall-clock cap:
+   * the server accepts 1-100 frames). Returns false if there is nothing to send yet.
+   */
+  const finishNow = (): boolean => {
+    const frames = frameRecordsRef.current;
+    const { onComplete } = optsRef.current;
+    if (!frames.length || !onComplete || !shouldContinueRef.current) return false;
+    addDebugLog(`scan cut short after ${frames.length} frame(s) (time cap)`, 'warn');
+    stopCamera();
+    setStatus('complete');
+    onComplete({ identifier: lockedIdentifierRef.current ?? '', passed: false, bestBer: NaN, frames: [...frames] });
+    return true;
   };
 
   /** Debug panel: restart the camera on a specific back lens (same scan, counters kept). */
@@ -1085,6 +1210,8 @@ export function useWatermarkScanner(options: ScannerOptions = {}) {
     clearDebugLogs,
     start,
     stop,
+    finishNow,
+    collectedFrames,
     checkImage,
     textError,
     guide,

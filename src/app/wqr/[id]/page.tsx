@@ -1,0 +1,221 @@
+"use client";
+
+// Watermarked QR (WQR) — signature landing + Scan & Verify. Spec:
+// WQR_API_Reference.md; screens shared with /sqr and /sdm (SecureScanUI).
+//
+//   /wqr/<signature-ID> -> Signature Details API (grid size, coeff pairs,
+//   company) -> landing -> "Scan QR Code" -> camera + location -> each frame:
+//   read the QR, align it, read the watermark into a bit string (one bit per
+//   8x8 block at grid_size*8 px) -> after 20 frames (or 10 s after the first)
+//   -> Authenticate API with the bit strings + the QR text -> result card.
+//
+// The pattern stays on the server, so the phone can't score frames: nothing
+// is decided here, and no scan can end early.
+import React, { useEffect, useRef, useState } from "react";
+import { useParams } from "next/navigation";
+import { useDebug } from "@/lib/debug-context";
+import { useLocationManager } from "@/hooks/useLocationManager";
+import { checkLocationPermission } from "@/utils/location";
+import { DETECT_IDEAL_SIZE, DETECT_MAX_SIZE, DETECT_MIN_SIZE } from "@/lib/watermark-scan/core";
+import { useWatermarkScanner, type ScanSummary } from "@/lib/watermark-scan/useWatermarkScanner";
+import { getWqrSignature, postWqrAuth, WqrApiError, WqrGoneError, type WqrAuthResult, type WqrSignature } from "@/lib/wqr-api";
+import type { SqrProduct } from "@/lib/sqr-api";
+import {
+  CENTER_ZONE_FRACTION,
+  COMMON_RESULT_UI,
+  LoadFailedScreen,
+  LoadingScreen,
+  preloadImage,
+  SecureLanding,
+  SecurePageShell,
+  SecureResult,
+  SecureScanView,
+  SLOW_NETWORK_MS,
+  StatusBanner,
+  type ResultUi,
+} from "@/components/SecureScanUI";
+
+const FRAMES = 20; // spec: 5-20 frames per request
+const MAX_SCAN_MS = 10_000; // after the first frame: send what we have rather than wait for all 20
+const MAX_QR_TEXT = 255; // server limit; longer text is left out (exact-match is useless truncated)
+
+type Verdict = WqrAuthResult | "error" | "network_error" | "code_inactive" | "signature_inactive";
+type Load =
+  | { kind: "loading" }
+  | { kind: "ready"; sig: WqrSignature; logoOk: boolean }
+  | { kind: "not_found" }
+  | { kind: "gone" }
+  | { kind: "failed" };
+type Screen = "landing" | "scan" | "result";
+
+const RESULT_UI: Record<Verdict, ResultUi> = {
+  ...COMMON_RESULT_UI,
+  companyMismatch: { icon: "/Result Error.png", title: "Code Not Recognised", body: "This code doesn't belong to this brand" },
+  code_inactive: { icon: "/Result Error.png", title: "Code No Longer Active", body: "This QR code has been deactivated" },
+  signature_inactive: { icon: "/Result Error.png", title: "Brand Code No Longer Active", body: "This brand's codes can't be verified anymore" },
+};
+
+export default function WqrPage() {
+  const params = useParams();
+  const signatureId = String(params.id ?? "");
+  const { isDebug, addLog, qrSizeRange, setQRSizeRange } = useDebug();
+  const location = useLocationManager();
+
+  const [load, setLoad] = useState<Load>({ kind: "loading" });
+  const [screen, setScreen] = useState<Screen>("landing");
+  const [verifying, setVerifying] = useState(false);
+  const [slowNetwork, setSlowNetwork] = useState(false);
+  const [verdict, setVerdict] = useState<Verdict | null>(null);
+  const [product, setProduct] = useState<SqrProduct | null>(null);
+  const [registered, setRegistered] = useState<boolean | null>(null);
+  const [locationDenied, setLocationDenied] = useState(false);
+  const slowTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const sig = load.kind === "ready" ? load.sig : null;
+
+  const onComplete = async (summary: ScanSummary) => {
+    if (!sig) return;
+    setVerifying(true);
+    setSlowNetwork(false);
+    slowTimer.current = setTimeout(() => setSlowNetwork(true), SLOW_NETWORK_MS);
+    try {
+      const bit_stream = summary.frames.map((f) => f.bits ?? "");
+      // Wrong length is the likeliest silent 400 (a grid_size != module-count assumption) — fail loudly here instead.
+      const bad = bit_stream.findIndex((b) => b.length !== sig.bitCount || /[^01]/.test(b));
+      if (bad >= 0) throw new Error(`frame ${bad} has ${bit_stream[bad].length} bits, expected ${sig.bitCount}`);
+      const loc = await location.ensure(addLog);
+      const text = summary.identifier;
+      const res = await postWqrAuth({
+        signature_id: signatureId,
+        bit_stream,
+        qr_text: text.length <= MAX_QR_TEXT ? text : undefined,
+        frame_details: summary.frames.map((f, i) => ({ frame: i, timestamp: f.timestamp, rho: Number(f.rho.toFixed(3)), qr_version: f.version })),
+        latitude: loc?.latitude ?? null,
+        longitude: loc?.longitude ?? null,
+      });
+      addLog(`[WQR] ${summary.frames.length} frame(s) -> ${res.result}, registered=${res.registered}`);
+      setVerdict(res.result);
+      setProduct(res.product);
+      setRegistered(res.registered);
+    } catch (e) {
+      addLog(`[WQR] auth failed: ${e instanceof Error ? e.message : String(e)}`);
+      setVerdict(e instanceof WqrGoneError ? (e.what === "code" ? "code_inactive" : "signature_inactive") : e instanceof WqrApiError && e.status === null ? "network_error" : "error");
+      setProduct(null);
+      setRegistered(null);
+    } finally {
+      if (slowTimer.current) clearTimeout(slowTimer.current);
+      setVerifying(false);
+      setSlowNetwork(false);
+      setScreen("result");
+    }
+  };
+
+  const scanner = useWatermarkScanner({
+    maxAttempts: Infinity,
+    technicalOverlay: isDebug,
+    maxBerFrames: FRAMES,
+    onComplete: (s) => void onComplete(s),
+    sizeRange: isDebug ? qrSizeRange : undefined,
+    centerZoneFraction: CENTER_ZONE_FRACTION,
+    progressOverlay: true,
+    htmlGuide: true,
+    onLog: isDebug ? (msg) => addLog(`[WQR] ${msg}`) : undefined,
+  });
+
+  // Time cap: once the first frame is in, give the rest MAX_SCAN_MS, then send what we have.
+  const finishRef = useRef(scanner.finishNow);
+  finishRef.current = scanner.finishNow;
+  useEffect(() => {
+    if (scanner.collectedFrames !== 1) return;
+    const t = setTimeout(() => finishRef.current(), MAX_SCAN_MS);
+    return () => clearTimeout(t);
+  }, [scanner.collectedFrames]);
+
+  useEffect(() => {
+    if (!signatureId || signatureId.length > 64) {
+      setLoad({ kind: "not_found" });
+      return;
+    }
+    let cancelled = false;
+    getWqrSignature(signatureId)
+      .then(async (s) => {
+        // Keep the spinner until the logo is ready (or known broken), so the header never changes after it first appears.
+        const logoOk = s.company?.logo ? await preloadImage(s.company.logo) : false;
+        if (!cancelled) setLoad({ kind: "ready", sig: s, logoOk });
+      })
+      .catch((e) => {
+        if (cancelled) return;
+        setLoad(e instanceof WqrGoneError ? { kind: "gone" } : e instanceof WqrApiError && e.status === 404 ? { kind: "not_found" } : { kind: "failed" });
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [signatureId]);
+
+  useEffect(() => () => {
+    if (slowTimer.current) clearTimeout(slowTimer.current);
+  }, []);
+
+  const startScan = () => {
+    if (!sig) return;
+    setVerdict(null);
+    setProduct(null);
+    setRegistered(null);
+    setLocationDenied(false);
+    setScreen("scan");
+    setQRSizeRange({ min: DETECT_MIN_SIZE, ideal: DETECT_IDEAL_SIZE, max: DETECT_MAX_SIZE });
+    location.prefetch(addLog);
+    scanner.start({
+      identifier: "",
+      thresholdPct: -1, // nothing is scored on the phone
+      gridSize: null,
+      wqr: { gridSize: sig.gridSize, pairs: sig.coeffPairs },
+      // Lock to the first QR in view; a different code appearing mid-scan would poison the bit stream.
+      identifierFromText: (text) => text,
+      lockedMismatchText: "Different QR code in view — scan one code at a time",
+    });
+    checkLocationPermission().then((ok) => {
+      if (!ok) {
+        scanner.stop();
+        setLocationDenied(true);
+      }
+    });
+  };
+
+  if (load.kind === "loading") return <LoadingScreen />;
+  if (load.kind === "failed") return <LoadFailedScreen />;
+
+  const company = sig?.company ?? null;
+  const logoOk = load.kind === "ready" && load.logoOk;
+  const notes: string[] = [];
+  if (verdict === "genuine" && registered === false) notes.push("The watermark is valid, but this exact QR code isn't in the brand's registry.");
+  if (sig?.status === "Calibration" && verdict && verdict !== "error" && verdict !== "network_error") notes.push("Test signature (calibration) — this result is for testing only.");
+
+  return (
+    <SecurePageShell company={company} logoOk={logoOk}>
+      {load.kind === "not_found" ? (
+        <StatusBanner title="Signature Not Found" body="We didn't find any watermark signature for this link. Please check the URL again." />
+      ) : load.kind === "gone" ? (
+        <StatusBanner title="Signature No Longer Active" body="This brand's watermarked codes can't be verified anymore." />
+      ) : screen === "landing" ? (
+        <SecureLanding
+          icon="/Landing-Page-Mock-Fingerprint.png"
+          subtitle="Scan the QR Code and verify product authenticity in seconds"
+          cta="Scan QR Code"
+          onScan={startScan}
+        />
+      ) : screen === "result" && verdict ? (
+        <SecureResult ui={RESULT_UI[verdict]} product={verdict === "genuine" ? product : null} notes={notes} onScanAgain={startScan} />
+      ) : (
+        <SecureScanView
+          scanner={scanner}
+          instruction={"Fit the QR Code in the green square frame\nand hold steady to verify authenticity"}
+          locationDenied={locationDenied}
+          verifying={verifying}
+          slowNetwork={slowNetwork}
+          onRetry={startScan}
+        />
+      )}
+    </SecurePageShell>
+  );
+}
