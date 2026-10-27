@@ -1,13 +1,13 @@
 // SQR (Secure QR) Details + Authentication APIs — see sqr_api_docs_latest.md.
 // Both endpoints are public (no auth header).
 
+import { baseURL } from '@/utils/constants';
 import type { FrameRecord } from '@/lib/watermark-scan/useWatermarkScanner';
 
-// SQR always uses the STAGING backend, on purpose: the SQR endpoints exist
-// only on staging-api (prod api.witomark.com returns 404 for them). This
-// deliberately bypasses the env-driven `baseURL` in utils/constants. When
-// SQR ships to the prod backend, switch back to `baseURL`.
-export const SQR_API_BASE_URL = 'https://staging-api.witomark.com/api';
+// Secure QR / Secure DM API base: the app-wide env-driven `baseURL` (prod by
+// default, staging-api on the staging deployment via NEXT_PUBLIC_API_BASE_URL),
+// now that the SQR/SDM endpoints are on the prod backend too.
+export const SQR_API_BASE_URL = baseURL;
 
 export type SqrStatus = 'Active' | 'Inactive' | 'Expired';
 export type SqrAuthResult = 'genuine' | 'counterfeit' | 'blurred';

@@ -409,13 +409,16 @@ export function SecureResult({
   product,
   referenceId,
   notes,
+  extra,
   onScanAgain,
 }: {
   ui: ResultUi;
   product: SecureProduct | null;
   referenceId?: string | null;
-  /** Yellow notices under the card (e.g. a test signature, or a code that isn't in the registry). */
+  /** Yellow notices under the card (e.g. a test signature). */
   notes?: string[];
+  /** Extra content under the card (e.g. company contact details). */
+  extra?: React.ReactNode;
   onScanAgain: () => void;
 }) {
   return (
@@ -426,6 +429,7 @@ export function SecureResult({
           <p className="text-ref text-black">{n}</p>
         </div>
       ))}
+      {extra}
       <button onClick={onScanAgain} className="mx-auto px-[3rem] py-[0.9rem] bg-black text-white rounded-full text-btn font-medium">
         Scan Again
       </button>

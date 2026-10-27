@@ -19,7 +19,6 @@ import { checkLocationPermission } from "@/utils/location";
 import { DETECT_IDEAL_SIZE, DETECT_MAX_SIZE, DETECT_MIN_SIZE } from "@/lib/watermark-scan/core";
 import { useWatermarkScanner, type ScanSummary } from "@/lib/watermark-scan/useWatermarkScanner";
 import { getWqrSignature, postWqrAuth, WqrApiError, WqrGoneError, type WqrAuthResult, type WqrSignature } from "@/lib/wqr-api";
-import type { SqrProduct } from "@/lib/sqr-api";
 import {
   CENTER_ZONE_FRACTION,
   COMMON_RESULT_UI,
@@ -35,11 +34,31 @@ import {
   type ResultUi,
 } from "@/components/SecureScanUI";
 
+/** Company details from the signature call (website / email), shown under the verdict. */
+function CompanyContact({ company }: { company: WqrSignature["company"] }) {
+  if (!company || (!company.website && !company.email)) return null;
+  return (
+    <div className="border border-gray-200 rounded-xl bg-white px-4 py-3">
+      {company.name && <p className="text-body font-bold text-black">{company.name}</p>}
+      {company.website && (
+        <a href={company.website} target="_blank" rel="noopener noreferrer" className="block text-ref text-[#02BC5F] mt-1 break-all">
+          {company.website.replace(/^https?:\/\//, "")}
+        </a>
+      )}
+      {company.email && (
+        <a href={`mailto:${company.email}`} className="block text-ref text-[#02BC5F] mt-0.5 break-all">
+          {company.email}
+        </a>
+      )}
+    </div>
+  );
+}
+
 const FRAMES = 20; // spec: 5-20 frames per request
 const MAX_SCAN_MS = 10_000; // after the first frame: send what we have rather than wait for all 20
 const MAX_QR_TEXT = 255; // server limit; longer text is left out (exact-match is useless truncated)
 
-type Verdict = WqrAuthResult | "error" | "network_error" | "code_inactive" | "signature_inactive";
+type Verdict = WqrAuthResult | "error" | "network_error" | "signature_inactive";
 type Load =
   | { kind: "loading" }
   | { kind: "ready"; sig: WqrSignature; logoOk: boolean }
@@ -51,7 +70,6 @@ type Screen = "landing" | "scan" | "result";
 const RESULT_UI: Record<Verdict, ResultUi> = {
   ...COMMON_RESULT_UI,
   companyMismatch: { icon: "/Result Error.png", title: "Code Not Recognised", body: "This code doesn't belong to this brand" },
-  code_inactive: { icon: "/Result Error.png", title: "Code No Longer Active", body: "This QR code has been deactivated" },
   signature_inactive: { icon: "/Result Error.png", title: "Brand Code No Longer Active", body: "This brand's codes can't be verified anymore" },
 };
 
@@ -66,8 +84,6 @@ export default function WqrPage() {
   const [verifying, setVerifying] = useState(false);
   const [slowNetwork, setSlowNetwork] = useState(false);
   const [verdict, setVerdict] = useState<Verdict | null>(null);
-  const [product, setProduct] = useState<SqrProduct | null>(null);
-  const [registered, setRegistered] = useState<boolean | null>(null);
   const [locationDenied, setLocationDenied] = useState(false);
   const slowTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -93,15 +109,11 @@ export default function WqrPage() {
         latitude: loc?.latitude ?? null,
         longitude: loc?.longitude ?? null,
       });
-      addLog(`[WQR] ${summary.frames.length} frame(s) -> ${res.result}, registered=${res.registered}`);
+      addLog(`[WQR] ${summary.frames.length} frame(s) -> ${res.result}`);
       setVerdict(res.result);
-      setProduct(res.product);
-      setRegistered(res.registered);
     } catch (e) {
       addLog(`[WQR] auth failed: ${e instanceof Error ? e.message : String(e)}`);
-      setVerdict(e instanceof WqrGoneError ? (e.what === "code" ? "code_inactive" : "signature_inactive") : e instanceof WqrApiError && e.status === null ? "network_error" : "error");
-      setProduct(null);
-      setRegistered(null);
+      setVerdict(e instanceof WqrGoneError ? "signature_inactive" : e instanceof WqrApiError && e.status === null ? "network_error" : "error");
     } finally {
       if (slowTimer.current) clearTimeout(slowTimer.current);
       setVerifying(false);
@@ -159,8 +171,6 @@ export default function WqrPage() {
   const startScan = () => {
     if (!sig) return;
     setVerdict(null);
-    setProduct(null);
-    setRegistered(null);
     setLocationDenied(false);
     setScreen("scan");
     setQRSizeRange({ min: DETECT_MIN_SIZE, ideal: DETECT_IDEAL_SIZE, max: DETECT_MAX_SIZE });
@@ -188,7 +198,6 @@ export default function WqrPage() {
   const company = sig?.company ?? null;
   const logoOk = load.kind === "ready" && load.logoOk;
   const notes: string[] = [];
-  if (verdict === "genuine" && registered === false) notes.push("The watermark is valid, but this exact QR code isn't in the brand's registry.");
   if (sig?.status === "Calibration" && verdict && verdict !== "error" && verdict !== "network_error") notes.push("Test signature (calibration) — this result is for testing only.");
 
   return (
@@ -205,7 +214,13 @@ export default function WqrPage() {
           onScan={startScan}
         />
       ) : screen === "result" && verdict ? (
-        <SecureResult ui={RESULT_UI[verdict]} product={verdict === "genuine" ? product : null} notes={notes} onScanAgain={startScan} />
+        <SecureResult
+          ui={RESULT_UI[verdict]}
+          product={null}
+          notes={notes}
+          extra={verdict === "genuine" || verdict === "counterfeit" ? <CompanyContact company={company} /> : null}
+          onScanAgain={startScan}
+        />
       ) : (
         <SecureScanView
           scanner={scanner}

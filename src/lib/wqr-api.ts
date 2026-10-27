@@ -5,7 +5,7 @@
 // production (the endpoints are only documented for staging). When it does,
 // switch WQR_API_BASE_URL to `baseURL` from utils/constants like lib/sqr-api.ts.
 
-import { request, SqrApiError, normalizeProduct, type SqrProduct } from '@/lib/sqr-api';
+import { request, SqrApiError } from '@/lib/sqr-api';
 
 export { SqrApiError as WqrApiError };
 
@@ -42,26 +42,21 @@ export interface WqrAuthRequest {
   signature_id: string;
   /** One 0/1 string per frame, each exactly bitCount long. */
   bit_stream: string[];
-  /** Omitted when the text is over the server's 255-character limit (then `registered` comes back null). */
+  /** Optional and only recorded (not matched against anything). Omitted when over the server's 255-character limit. */
   qr_text?: string;
   frame_details: Record<string, unknown>[];
   latitude: number | null;
   longitude: number | null;
 }
 
+/** The server returns only the verdict ({ "auth_result": ... }); product/registered no longer exist. */
 export interface WqrAuthResponse {
   result: WqrAuthResult;
-  product: SqrProduct | null;
-  /** true: qr_text matches a code generated under the signature; false: it matches none; null: no text sent. */
-  registered: boolean | null;
 }
 
-/** 410 means the signature (or, on authenticate, the matched QR code) is Inactive/Expired. */
+/** 410 means the signature is Inactive or Expired (both endpoints). */
 export class WqrGoneError extends SqrApiError {
-  constructor(
-    readonly what: 'signature' | 'code',
-    message: string,
-  ) {
+  constructor(message: string) {
     super(message, 410);
   }
 }
@@ -83,7 +78,7 @@ function parsePairs(raw: any): number[][][] {
 
 export async function getWqrSignature(signatureId: string): Promise<WqrSignature> {
   const res = await request(`${WQR_API_BASE_URL}/fingerprints/wqr-signature/${encodeURIComponent(signatureId)}/`);
-  if (res.status === 410) throw new WqrGoneError('signature', 'signature is no longer active');
+  if (res.status === 410) throw new WqrGoneError('signature is no longer active');
   if (!res.ok) throw new SqrApiError(`signature HTTP ${res.status}`, res.status);
   const b = await res.json();
   const gridSize = Number(b.grid_size);
@@ -115,17 +110,12 @@ export async function postWqrAuth(req: WqrAuthRequest): Promise<WqrAuthResponse>
   });
   if (res.status === 410) {
     const body = await res.json().catch(() => ({}));
-    // "This signature is no longer active" vs "This QR code is no longer active"
-    throw new WqrGoneError(/qr code/i.test(String(body?.error)) ? 'code' : 'signature', String(body?.error ?? 'no longer active'));
+    throw new WqrGoneError(String(body?.error ?? 'signature is no longer active'));
   }
   if (!res.ok) throw new SqrApiError(`auth HTTP ${res.status}`, res.status);
   const body = await res.json();
   if (!['genuine', 'counterfeit', 'blurred', 'companyMismatch'].includes(body.auth_result)) {
     throw new SqrApiError(`unexpected auth_result ${JSON.stringify(body.auth_result)}`, res.status);
   }
-  return {
-    result: body.auth_result as WqrAuthResult,
-    product: normalizeProduct(body.product),
-    registered: typeof body.registered === 'boolean' ? body.registered : null,
-  };
+  return { result: body.auth_result as WqrAuthResult };
 }
