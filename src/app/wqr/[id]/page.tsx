@@ -3,10 +3,10 @@
 // Watermarked QR (WQR) — signature landing + Scan & Verify. Spec:
 // WQR_API_Reference.md; screens shared with /sqr and /sdm (SecureScanUI).
 //
-//   /wqr/<signature-ID> -> Signature Details API (grid size, coeff pairs,
+//   /wqr/<signature-ID> -> Signature Details API (grid sizes, coeff pairs,
 //   company) -> landing -> "Scan QR Code" -> camera + location -> each frame:
 //   read the QR, align it, read the watermark into a bit string (one bit per
-//   8x8 block at grid_size*8 px) -> after 20 frames (or 10 s after the first)
+//   8x8 block at (grid*8) px, grid = the code's own module count) -> after 20 frames (or 10 s after the first)
 //   -> Authenticate API with the bit strings + the QR text -> result card.
 //
 // The pattern stays on the server, so the phone can't score frames: nothing
@@ -96,9 +96,11 @@ export default function WqrPage() {
     slowTimer.current = setTimeout(() => setSlowNetwork(true), SLOW_NETWORK_MS);
     try {
       const bit_stream = summary.frames.map((f) => f.bits ?? "");
-      // Wrong length is the likeliest silent 400 (a grid_size != module-count assumption) — fail loudly here instead.
-      const bad = bit_stream.findIndex((b) => b.length !== sig.bitCount || /[^01]/.test(b));
-      if (bad >= 0) throw new Error(`frame ${bad} has ${bit_stream[bad].length} bits, expected ${sig.bitCount}`);
+      // The server needs one grid*grid length per request, a supported grid, and only 0/1 — fail loudly here instead of a silent 400.
+      const want = bit_stream[0]?.length ?? 0;
+      const bad = bit_stream.findIndex((b) => b.length !== want || /[^01]/.test(b));
+      if (bad >= 0) throw new Error(`frame ${bad} has ${bit_stream[bad].length} bits, expected ${want}`);
+      if (!sig.gridSizes.some((g) => g * g === want)) throw new Error(`${want} bits is not a supported grid (${sig.gridSizes.join("/")})`);
       const loc = await location.ensure(addLog);
       const text = summary.identifier;
       const res = await postWqrAuth({
@@ -179,7 +181,7 @@ export default function WqrPage() {
       identifier: "",
       thresholdPct: -1, // nothing is scored on the phone
       gridSize: null,
-      wqr: { gridSize: sig.gridSize, pairs: sig.coeffPairs },
+      wqr: { gridSizes: sig.gridSizes, pairs: sig.coeffPairs },
       // Lock to the first QR in view; a different code appearing mid-scan would poison the bit stream.
       identifierFromText: (text) => text,
       lockedMismatchText: "Different QR code in view — scan one code at a time",

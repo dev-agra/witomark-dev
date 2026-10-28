@@ -96,7 +96,7 @@ export interface ScanConfig {
    * bit string with the signature's grid size and coefficient pairs and kept in
    * FrameRecord.bits for the page to send.
    */
-  wqr?: { gridSize: number; pairs: number[][][] };
+  wqr?: { gridSizes: number[]; pairs: number[][][] };
 }
 
 /** One BER-scored frame — what the SQR auth request reports per frame. */
@@ -746,9 +746,14 @@ export function useWatermarkScanner(options: ScannerOptions = {}) {
       addDebugLog(`format bits unreadable or disagree with zxing (${fmt ? fmt.ecl : 'none'} vs ${ecl}) — next frame`, 'warn');
       return null;
     }
-    // Align at the signature's canonical size (grid_size * 8) so the aligned frame is
-    // read as-is — no second resample between alignment and the DCT blocks.
-    const canonicalSize = (configRef.current.wqr?.gridSize ?? modules) * BLOCK_PX;
+    // The watermark grid is the code's own module count (4v+17), and the server only knows v1-v5.
+    const allowed = configRef.current.wqr?.gridSizes;
+    if (allowed && !allowed.includes(modules)) {
+      addDebugLog(`QR v${v} (${modules}x${modules}) is not a supported watermark grid (${allowed.join('/')})`, 'warn');
+      return null;
+    }
+    // Align at grid * 8 so the aligned frame is read as-is — no second resample between alignment and the DCT blocks.
+    const canonicalSize = modules * BLOCK_PX;
     const key = `${result.data}|${v}|${ecl}|${fmt.mask}|${canonicalSize}`;
     let refNorm = wqrRefCache.current.get(key);
     if (!refNorm) {
@@ -856,7 +861,7 @@ export function useWatermarkScanner(options: ScannerOptions = {}) {
     if (wqr) {
       // Read the bits exactly as the API doc describes; the server scores them.
       const { luma, size } = canvasToLuma(best.canonical);
-      return { kind: 'bits', bits: readWatermarkBits(luma, size, wqr.gridSize, wqr.pairs), best };
+      return { kind: 'bits', bits: readWatermarkBits(luma, size, best.modules, wqr.pairs), best };
     }
 
     // Watermark grid is independent of module count (generation's

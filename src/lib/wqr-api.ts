@@ -27,12 +27,8 @@ export interface WqrSignature {
   status: 'Active' | 'Calibration';
   /** Information only — the server applies it. */
   threshold: number;
-  /** Watermark blocks per side. */
-  gridSize: number;
-  /** gridSize * 8: the square size to read the code at. */
-  canonicalSize: number;
-  /** gridSize^2: the length of every bit string sent. */
-  bitCount: number;
+  /** Possible watermark grids (modules per side of QR v1-v5). A code's grid is its own module count. */
+  gridSizes: number[];
   /** [[u1,v1],[u2,v2]] pairs; one today. u = row (vertical) frequency, v = column. */
   coeffPairs: number[][][];
   company: WqrCompany | null;
@@ -40,7 +36,7 @@ export interface WqrSignature {
 
 export interface WqrAuthRequest {
   signature_id: string;
-  /** One 0/1 string per frame, each exactly bitCount long. */
+  /** One 0/1 string per frame, each grid*grid long (the code's modules per side); all the same length. */
   bit_stream: string[];
   /** Optional and only recorded (not matched against anything). Omitted when over the server's 255-character limit. */
   qr_text?: string;
@@ -81,10 +77,9 @@ export async function getWqrSignature(signatureId: string): Promise<WqrSignature
   if (res.status === 410) throw new WqrGoneError('signature is no longer active');
   if (!res.ok) throw new SqrApiError(`signature HTTP ${res.status}`, res.status);
   const b = await res.json();
-  const gridSize = Number(b.grid_size);
-  const bitCount = Number(b.bit_count);
-  if (!Number.isInteger(gridSize) || gridSize < 1 || gridSize > 256 || bitCount !== gridSize * gridSize) {
-    throw new SqrApiError(`signature has inconsistent grid_size/bit_count (${b.grid_size}/${b.bit_count})`, 200);
+  const gridSizes: number[] = Array.isArray(b.grid_sizes) ? b.grid_sizes.map(Number) : [];
+  if (!gridSizes.length || !gridSizes.every((g) => Number.isInteger(g) && g >= 21 && g <= 177)) {
+    throw new SqrApiError(`signature has invalid grid_sizes (${JSON.stringify(b.grid_sizes)})`, 200);
   }
   const threshold = Number(b.threshold);
   return {
@@ -92,9 +87,7 @@ export async function getWqrSignature(signatureId: string): Promise<WqrSignature
     name: String(b.name ?? ''),
     status: b.status === 'Calibration' ? 'Calibration' : 'Active',
     threshold: Number.isFinite(threshold) ? threshold : NaN,
-    gridSize,
-    canonicalSize: gridSize * 8,
-    bitCount,
+    gridSizes,
     coeffPairs: parsePairs(b.coeff_pairs),
     company: b.company
       ? { name: String(b.company.name ?? ''), logo: b.company.logo || null, website: b.company.website || null, email: b.company.email || null }
