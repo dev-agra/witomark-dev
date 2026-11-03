@@ -224,6 +224,24 @@ export interface EccAlignResult {
   det: number; // p0*p4 - p1*p3 of the solved affine — negative means a reflection
   rho: number | null; // last correlation-coefficient value from the solver
   usedFallback: boolean; // true if the solve was rejected and `oriented` was returned as-is
+  p: number[]; // the solved affine (src = [p0 p1; p3 p4]·dst + [p2; p5]) in `size`-px coordinates
+}
+
+/**
+ * Re-apply an ECC warp solved at `size` px to `oriented` sampled at `size * k`
+ * px (k=2: detail the canonical size can't hold). Pixel centres:
+ * x_size = (X + 0.5)/k - 0.5, so the translation becomes k·t + (k-1)/2·(1 - rowsum(A)).
+ * Returns grayscale 0-1.
+ */
+export function eccWarpScaled(oriented: HTMLCanvasElement, p: number[], size: number, k: number): Float32Array {
+  const S = Math.round(size * k);
+  const c = document.createElement("canvas");
+  c.width = S;
+  c.height = S;
+  c.getContext("2d")!.drawImage(oriented, 0, 0, S, S);
+  const h = (k - 1) / 2;
+  const q = [p[0], p[1], k * p[2] + h * (1 - p[0] - p[1]), p[3], p[4], k * p[5] + h * (1 - p[3] - p[4])];
+  return eccWarpAffine(eccCanvasToGray(c, S, S), S, S, q);
 }
 
 // Affine-align `oriented` onto the reference (MOTION_AFFINE, 50 iterations
@@ -267,9 +285,9 @@ export function eccAlignToReference(oriented: HTMLCanvasElement, refGrayNorm: Fl
   const det = p[0] * p[4] - p[1] * p[3];
   if (det <= 0 || rho === null || rho < MIN_RHO) {
     console.warn("[ECC-JS] rejected: reflection or low correlation", { det, rho, p });
-    return { canvas: eccGrayToCanvas(testG, size, size), det, rho, usedFallback: true };
+    return { canvas: eccGrayToCanvas(testG, size, size), det, rho, usedFallback: true, p };
   }
 
   const aligned = eccWarpAffine(testG, size, size, p);
-  return { canvas: eccGrayToCanvas(aligned, size, size), det, rho, usedFallback: false };
+  return { canvas: eccGrayToCanvas(aligned, size, size), det, rho, usedFallback: false, p };
 }

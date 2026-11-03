@@ -28,6 +28,8 @@ export interface DetectAttempt {
   ecl: number;
   rho: number;
   canonical: HTMLCanvasElement;
+  /** The ECC affine that produced `canonical` (QR path only). */
+  warp?: number[];
 }
 
 export type LogFn = (msg: string, type?: 'info' | 'warn' | 'error' | 'success') => void;
@@ -201,11 +203,25 @@ function buildReferenceQR(text: string, version: number, ecl: EccLevel, modules:
 // once per code, not every frame. `null` cached too so impossible candidates
 // aren't retried.
 const refNormCache = new Map<string, Float32Array | null>();
+
+/**
+ * Optional: paint known non-module content (the SQR noise block) onto the clean
+ * QR reference before alignment, so ECC correlates against what is printed.
+ * `key` must identify everything the painting depends on (it joins the cache key).
+ */
+type RefPainter = { key: string; paint: (ref: HTMLCanvasElement, text: string, modules: number) => void };
+let refPainter: RefPainter | null = null;
+export function setReferencePainter(p: RefPainter | null) {
+  refPainter = p;
+  refNormCache.clear();
+}
+
 function getRefNorm(text: string, version: number, modules: number, eclIdx: number, mask: number | null): Float32Array | null {
-  const key = `${text}|${version}|${eclIdx}|${mask ?? 'auto'}`;
+  const key = `${text}|${version}|${eclIdx}|${mask ?? 'auto'}|${refPainter?.key ?? ''}`;
   if (refNormCache.has(key)) return refNormCache.get(key)!;
   if (refNormCache.size > 64) refNormCache.clear();
   const ref = buildReferenceQR(text, version, ECC_LEVELS[eclIdx], modules, mask);
+  if (ref && refPainter) refPainter.paint(ref, text, modules);
   const norm = ref ? computeReferenceGrayNorm(ref, modules * BLOCK_PX) : null;
   refNormCache.set(key, norm);
   return norm;
@@ -239,7 +255,7 @@ export function findBestVersion(
     if (candidate) {
       const result = evalCandidate(croppedQR, text, candidate.version, candidate.modules, preferred.eclIdx);
       if (result && !result.usedFallback && result.rho !== null) {
-        return { version: candidate.version, modules: candidate.modules, ecl: preferred.eclIdx, rho: result.rho, canonical: result.canvas };
+        return { version: candidate.version, modules: candidate.modules, ecl: preferred.eclIdx, rho: result.rho, canonical: result.canvas, warp: result.p };
       }
       log(`fast-path candidate v${candidate.version} ecl=${preferred.eclIdx} missed (rho=${result?.rho?.toFixed(3) ?? 'n/a'}) — full search`, 'warn');
     }
@@ -259,7 +275,7 @@ export function findBestVersion(
       }
       if (result.usedFallback) continue;
       if (!best || result.rho! > best.rho) {
-        best = { version, modules, ecl: eclIdx, rho: result.rho!, canonical: result.canvas };
+        best = { version, modules, ecl: eclIdx, rho: result.rho!, canonical: result.canvas, warp: result.p };
       }
     }
   }

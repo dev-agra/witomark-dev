@@ -18,7 +18,9 @@ import { useDebug } from "@/lib/debug-context";
 import { useLocationManager } from "@/hooks/useLocationManager";
 import { checkLocationPermission } from "@/utils/location";
 import { DETECT_IDEAL_SIZE, DETECT_MAX_SIZE, DETECT_MIN_SIZE } from "@/lib/watermark-scan/core";
+import { setReferencePainter } from "@/lib/watermark-scan/core";
 import { useWatermarkScanner, type ScanSummary } from "@/lib/watermark-scan/useWatermarkScanner";
+import { hybridSetup, makeHybridEvaluator, noisePainter } from "@/lib/sqr-hybrid";
 import { getSqrDetails, postSqrAuth, sqrIdFromText, SqrApiError, type SqrAuthResult, type SqrDetails } from "@/lib/sqr-api";
 import {
   CENTER_ZONE_FRACTION,
@@ -127,9 +129,13 @@ export default function SqrPage() {
     };
   }, [sqrId]);
 
-  useEffect(() => () => {
-    if (slowTimer.current) clearTimeout(slowTimer.current);
-  }, []);
+  useEffect(
+    () => () => {
+      if (slowTimer.current) clearTimeout(slowTimer.current);
+      setReferencePainter(null);
+    },
+    [],
+  );
 
   const startScan = () => {
     if (!details) return;
@@ -143,11 +149,17 @@ export default function SqrPage() {
     // Camera starts immediately; location is fetched in parallel and only
     // awaited when the auth request is sent (same as the QR Fingerprint flow).
     location.prefetch(addLog);
+    // Noise codes (SQR + Noise): watermark minus the noise block, noise and cyan checks, folded into
+    // the per-frame BER. Older codes (noise_check false) scan exactly as before.
+    const hybrid = hybridSetup(details);
+    setReferencePainter(hybrid ? noisePainter(hybrid, sqrId) : null);
+    if (details.noiseCheck && !hybrid) addLog("[SQR] noise code details unusable or hybrid disabled — scanning watermark only");
     scanner.start({
       identifier: sqrId,
       thresholdPct: details.threshold,
       gridSize: null, // one bit per module: v3 = 29x29 = 841 bits
       seedHash: "crc32",
+      hybrid: hybrid ? { evaluate: makeHybridEvaluator(hybrid) } : undefined,
       checkText: (text) => {
         const id = sqrIdFromText(text);
         if (!id) return "Not a valid Secure QR";

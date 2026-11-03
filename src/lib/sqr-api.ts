@@ -34,6 +34,19 @@ export interface SqrDetails {
   /** Backend returns Witomark's own details when no company is linked. */
   company: SqrCompany | null;
   product: SqrProduct | null;
+  /** SQR + Noise (SQR_productionising.md). Older codes: noiseCheck false and the rest null. */
+  noiseCheck: boolean;
+  /** Cells per side of the noise grid: 28, 56 or 112. */
+  noiseGridSize: number | null;
+  /** The 7x7-module noise block (top-left module); the watermark skips it. */
+  noiseBlock: { row: number; col: number; modules: number } | null;
+  /** Pass limits for the noise check; null = not set (not enforced). */
+  noiseBerThreshold: number | null;
+  noiseNccThreshold: number | null;
+  cyanCheck: boolean;
+  cyanMark: { col: number; row: number; modulesWide: number; modulesHigh: number } | null;
+  /** Watermark bits compared (792 for noise codes, else the whole code). Information only. */
+  watermarkBits: number | null;
 }
 
 export interface SqrAuthRequest {
@@ -88,7 +101,26 @@ export async function getSqrDetails(sqrId: string): Promise<SqrDetails> {
   const body = await res.json();
   const threshold = Number(body.threshold);
   if (!Number.isFinite(threshold)) throw new SqrApiError('details response has no numeric threshold', res.status);
-  return { status: body.status, threshold, company: body.company ?? null, product: normalizeProduct(body.product) };
+  const num = (v: unknown) => (v === null || v === undefined || v === '' || !Number.isFinite(Number(v)) ? null : Number(v));
+  const nb = body.noise_block;
+  const cm = body.cyan_mark;
+  return {
+    status: body.status,
+    threshold,
+    company: body.company ?? null,
+    product: normalizeProduct(body.product),
+    noiseCheck: body.noise_check === true,
+    noiseGridSize: num(body.noise_grid_size),
+    noiseBlock: nb && num(nb.row) !== null && num(nb.col) !== null && num(nb.modules) !== null ? { row: Number(nb.row), col: Number(nb.col), modules: Number(nb.modules) } : null,
+    noiseBerThreshold: num(body.noise_ber_threshold),
+    noiseNccThreshold: num(body.noise_ncc_threshold),
+    cyanCheck: body.cyan_check === true,
+    cyanMark:
+      cm && num(cm.col) !== null && num(cm.row) !== null && num(cm.modules_wide) !== null && num(cm.modules_high) !== null
+        ? { col: Number(cm.col), row: Number(cm.row), modulesWide: Number(cm.modules_wide), modulesHigh: Number(cm.modules_high) }
+        : null,
+    watermarkBits: num(body.watermark_bits),
+  };
 }
 
 export interface SqrAuthResponse {

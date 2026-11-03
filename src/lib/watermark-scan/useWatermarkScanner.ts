@@ -97,6 +97,28 @@ export interface ScanConfig {
    * FrameRecord.bits for the page to send.
    */
   wqr?: { gridSizes: number[]; pairs: number[][][] };
+  /**
+   * SQR + Noise: after the watermark bits are read, the page scores the frame
+   * (watermark BER without the noise block, noise, cyan). The returned `ber`
+   * replaces the frame's BER for pass/fail and the error stream; `extra` is
+   * kept on FrameRecord for frame_details.
+   */
+  hybrid?: { evaluate: (d: HybridFrame) => { ber: number; extra: Record<string, unknown> } };
+}
+
+/** Everything the page needs to score one frame of an SQR + Noise code. */
+export interface HybridFrame {
+  /** Decoded QR text and its seed identifier. */
+  text: string;
+  identifier: string;
+  /** Watermark bits read / expected, one per module, row-major. */
+  scanned: number[];
+  expected: number[];
+  /** Perspective-corrected colour code, and the ECC warp that aligned it (at modules*8 px). */
+  cropped: HTMLCanvasElement;
+  warp: number[] | undefined;
+  modules: number;
+  rho: number;
 }
 
 /** One BER-scored frame — what the SQR auth request reports per frame. */
@@ -108,6 +130,8 @@ export interface FrameRecord {
   timestamp: string;
   /** WQR mode only: the frame's watermark bit string ("0"/"1" x bit_count). `ber` is NaN there. */
   bits?: string;
+  /** SQR + Noise: the per-check results (watermark/noise BER, NCC, cyan) behind `ber`. */
+  extra?: Record<string, unknown>;
 }
 
 /** Handed to `onComplete` when a capped scan ends. */
@@ -591,7 +615,7 @@ export function useWatermarkScanner(options: ScannerOptions = {}) {
       if (mask === null) addDebugLog(`format bits unreadable or disagree with zxing (${fmt ? fmt.ecl : 'none'}) — using library mask`, 'warn');
       const r = evalCandidate(croppedQR, result.data, zxCandidate.version, zxCandidate.modules, zxEclIdx, mask);
       if (r && !r.usedFallback && r.rho !== null) {
-        return { version: zxCandidate.version, modules: zxCandidate.modules, ecl: zxEclIdx, rho: r.rho, canonical: r.canvas };
+        return { version: zxCandidate.version, modules: zxCandidate.modules, ecl: zxEclIdx, rho: r.rho, canonical: r.canvas, warp: r.p };
       }
       addDebugLog(`align miss on zxing-reported v${zxCandidate.version}/${result.eccLevel} mask=${mask ?? 'auto'} (rho=${r?.rho?.toFixed(3) ?? 'n/a'}) — next frame`, 'warn');
       return null;
@@ -788,7 +812,7 @@ export function useWatermarkScanner(options: ScannerOptions = {}) {
 
   type Analysis =
     | { kind: 'fail'; reason: string; overlay?: [string, string, string?] }
-    | { kind: 'ber'; ber: number; best: DetectAttempt; gridSize: number }
+    | { kind: 'ber'; ber: number; best: DetectAttempt; gridSize: number; scanned: number[]; expected: number[]; cropped: HTMLCanvasElement }
     | { kind: 'bits'; bits: string; best: DetectAttempt };
 
   /** Crop -> perspective -> align -> BER, given a decode in `source`'s coordinates. Shared by camera frames and uploads. */
@@ -886,7 +910,7 @@ export function useWatermarkScanner(options: ScannerOptions = {}) {
     let mismatches = 0;
     const len = Math.min(scannedBits.length, expectedBits.length);
     for (let i = 0; i < len; i++) if (scannedBits[i] !== expectedBits[i]) mismatches++;
-    return { kind: 'ber', ber: (mismatches / len) * 100, best, gridSize };
+    return { kind: 'ber', ber: (mismatches / len) * 100, best, gridSize, scanned: scannedBits, expected: expectedBits, cropped: croppedQR };
   };
 
   const describe = (best: DetectAttempt) => (optsRef.current.symbology === 'dm' ? `DM v${best.version}` : `v${best.version}`);
@@ -1025,7 +1049,16 @@ export function useWatermarkScanner(options: ScannerOptions = {}) {
         return;
       }
 
-      const { ber, best, gridSize } = a;
+      const { best, gridSize } = a;
+      let ber = a.ber;
+      let extra: Record<string, unknown> | undefined;
+      const { hybrid } = configRef.current;
+      if (hybrid) {
+        const r = hybrid.evaluate({ text: result.data, identifier: frameIdentifier, scanned: a.scanned, expected: a.expected, cropped: a.cropped, warp: best.warp, modules: best.modules, rho: best.rho });
+        ber = r.ber;
+        extra = r.extra;
+        if (typeof r.extra.note === 'string') addDebugLog(r.extra.note, (r.extra.failed as unknown[] | undefined)?.length ? 'warn' : 'info');
+      }
       const { thresholdPct } = configRef.current;
       addDebugLog(`${describe(best)} (${best.modules}x${best.modules} modules) grid=${gridSize}x${gridSize} BER=${ber.toFixed(2)}% threshold=${thresholdPct}%`);
       setBestSoFar((prev) => (!prev || ber < prev.ber ? { ber, version: best.version } : prev));
@@ -1036,7 +1069,7 @@ export function useWatermarkScanner(options: ScannerOptions = {}) {
           lockedIdentifierRef.current = frameIdentifier;
           addDebugLog(`scan locked to code ${frameIdentifier}`);
         }
-        frameRecordsRef.current.push({ ber, version: best.version, modules: best.modules, rho: best.rho, timestamp: new Date().toISOString() });
+        frameRecordsRef.current.push({ ber, version: best.version, modules: best.modules, rho: best.rho, timestamp: new Date().toISOString(), ...(extra ? { extra } : {}) });
         const frames = frameRecordsRef.current;
         const passed = ber <= thresholdPct;
         if (passed || frames.length >= maxBerFrames) {
