@@ -5,8 +5,9 @@
 //   - watermark BER over the modules outside the noise block (792 of 841),
 //   - noise BER and NCC of the extracted 112x112 px block (the 2x PNG size),
 //   - the cyan mark (is it really printed in colour?).
-// The server only takes one BER per frame, so a frame that fails an enabled
-// check is reported as BER 100 and the real values go in frame_details.
+// The raw numbers (wError, nError, nNCC, colorPresent) go to the backend, which
+// applies its own thresholds. Locally, a frame that fails an enabled check is
+// scored BER 100 only so the scan keeps going until a frame passes everything.
 //
 // Bits: seed = CRC-32(ID); the noise is the first grid^2 draws of the same
 // mulberry32 stream as the watermark (bit 1 = black cell). Verified against the
@@ -14,10 +15,9 @@
 import { binarizeCanvas, extractBinaryArray, resizeToGridSize } from '@/lib/qr-processing';
 import { eccWarpScaled } from '@/lib/ecc-align-js';
 import { BLOCK_PX, seedToBits } from '@/lib/watermark-scan/core';
-import type { HybridFrame } from '@/lib/watermark-scan/useWatermarkScanner';
+import type { HybridFrame, HybridMeasures } from '@/lib/watermark-scan/useWatermarkScanner';
 import type { SqrDetails } from '@/lib/sqr-api';
 
-export const HYBRID_VERSION = 'sqr-noise-1';
 const QR_MODULES = 29;
 const CANONICAL = QR_MODULES * BLOCK_PX; // 232
 const K = 2; // the noise is read at 2x (464 px)
@@ -205,16 +205,13 @@ function readCyan(cropped: HTMLCanvasElement, c: NonNullable<HybridSetup['cyan']
   return { fraction: hits / n, meanHue: hueSum / n, meanStrength: strSum / n };
 }
 
-/** The scanner hook: scores one frame; the returned ber is what the server sees. */
+/** The scanner hook: scores one frame. `ber` drives the local early stop; `measures` is what the backend gets. */
 export function makeHybridEvaluator(s: HybridSetup) {
-  return (d: HybridFrame): { ber: number; extra: Record<string, unknown> } => {
-    const failed: string[] = [];
-    const extra: Record<string, unknown> = { hybrid: HYBRID_VERSION };
-
+  return (d: HybridFrame): { ber: number; measures: HybridMeasures; note?: string; failed?: boolean } => {
     if (d.modules !== QR_MODULES || !d.warp) {
       // The block position assumes a 29-module code; anything else is a bad read, never a guess.
-      failed.push(d.modules !== QR_MODULES ? `modules ${d.modules}` : 'no alignment');
-      return { ber: FAILED_BER, extra: { ...extra, failed, note: `hybrid: unusable frame (${failed[0]})` } };
+      const why = d.modules !== QR_MODULES ? `modules ${d.modules}` : 'no alignment';
+      return { ber: FAILED_BER, measures: { wError: FAILED_BER, nError: FAILED_BER, nNCC: 0, colorPresent: s.cyan ? false : null }, note: `hybrid: unusable frame (${why})`, failed: true };
     }
 
     let n = 0, wrong = 0;
@@ -224,26 +221,22 @@ export function makeHybridEvaluator(s: HybridSetup) {
       if (d.scanned[e] !== d.expected[e]) wrong++;
     }
     const wmBer = (100 * wrong) / n;
-    extra.watermarkBer = Number(wmBer.toFixed(2));
-    extra.watermarkBits = n;
 
     const noise = readNoise(d.cropped, d.warp, s, noiseBits(d.identifier, s.gridSize));
-    extra.noiseBer = Number(noise.ber.toFixed(2));
-    extra.noiseNcc = Number(noise.ncc.toFixed(3));
+    const failed: string[] = [];
     if (s.berThreshold !== null && noise.ber > s.berThreshold) failed.push('noiseBer');
     if (s.nccThreshold !== null && noise.ncc < s.nccThreshold) failed.push('noiseNcc');
 
+    let colorPresent: boolean | null = null;
+    let cyanFraction = 0;
     if (s.cyan) {
-      const cy = readCyan(d.cropped, s.cyan);
-      extra.cyan = cy.fraction >= CYAN_MATCH_FRACTION;
-      extra.cyanFraction = Number(cy.fraction.toFixed(2));
-      extra.cyanHue = Math.round(cy.meanHue);
-      extra.cyanStrength = Number(cy.meanStrength.toFixed(2));
-      if (!extra.cyan) failed.push('cyan');
+      cyanFraction = readCyan(d.cropped, s.cyan).fraction;
+      colorPresent = cyanFraction >= CYAN_MATCH_FRACTION;
+      if (!colorPresent) failed.push('cyan');
     }
 
-    extra.failed = failed;
-    extra.note = `hybrid: wm ${wmBer.toFixed(2)}% noise ${noise.ber.toFixed(2)}% ncc ${noise.ncc.toFixed(3)}${s.cyan ? ` cyan ${extra.cyanFraction}` : ''}${failed.length ? ` -> FAIL (${failed.join(', ')})` : ''}`;
-    return { ber: failed.length ? FAILED_BER : wmBer, extra };
+    const measures: HybridMeasures = { wError: Number(wmBer.toFixed(2)), nError: Number(noise.ber.toFixed(2)), nNCC: Number(noise.ncc.toFixed(3)), colorPresent };
+    const note = `hybrid: wm ${wmBer.toFixed(2)}% noise ${noise.ber.toFixed(2)}% ncc ${noise.ncc.toFixed(3)}${s.cyan ? ` cyan ${cyanFraction.toFixed(2)}` : ''}${failed.length ? ` -> FAIL (${failed.join(', ')})` : ''}`;
+    return { ber: failed.length ? FAILED_BER : wmBer, measures, note, failed: failed.length > 0 };
   };
 }

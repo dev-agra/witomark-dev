@@ -2,7 +2,6 @@
 // Both endpoints are public (no auth header).
 
 import { baseURL } from '@/utils/constants';
-import type { FrameRecord } from '@/lib/watermark-scan/useWatermarkScanner';
 
 // Secure QR / Secure DM API base: the app-wide env-driven `baseURL` (prod by
 // default, staging-api on the staging deployment via NEXT_PUBLIC_API_BASE_URL),
@@ -34,7 +33,7 @@ export interface SqrDetails {
   /** Backend returns Witomark's own details when no company is linked. */
   company: SqrCompany | null;
   product: SqrProduct | null;
-  /** SQR + Noise (SQR_productionising.md). Older codes: noiseCheck false and the rest null. */
+  /** SQR + Noise. Older codes: nGrid null/0 -> noiseCheck false. Block and cyan mark positions are fixed (see sqr-hybrid.ts). */
   noiseCheck: boolean;
   /** Cells per side of the noise grid: 28, 56 or 112. */
   noiseGridSize: number | null;
@@ -49,14 +48,27 @@ export interface SqrDetails {
   watermarkBits: number | null;
 }
 
+/** One scored frame, as the backend wants it. It decides genuine/counterfeit/blurred from these and its own thresholds. */
+export interface SqrFrameDetail {
+  /** Watermark BER, percent. */
+  wError: number;
+  /** Noise BER, percent (null: not a noise code). */
+  nError: number | null;
+  nNCC: number | null;
+  /** Cyan found (null: no colour check). */
+  colorPresent: boolean | null;
+  /** Not measured yet: dummy 0. */
+  entropy: number;
+  psnr: number;
+  mse: number;
+  ssim: number;
+}
+
 export interface SqrAuthRequest {
   sqr_id: string;
-  /** BER (%) of every scored frame, in scan order. */
-  error_stream: number[];
   latitude: number | null;
   longitude: number | null;
-  /** Docs ask only for dummy details; we send what the scanner measured per frame. */
-  frame_details: FrameRecord[];
+  frame_details: SqrFrameDetail[];
 }
 
 export class SqrApiError extends Error {
@@ -95,30 +107,33 @@ export function sqrIdFromText(text: string): string | null {
   return m ? m[1] : null;
 }
 
+// Fixed positions of the noise block and cyan mark (the backend no longer sends them).
+const NOISE_BLOCK = { row: 9, col: 11, modules: 7 };
+const CYAN_MARK = { col: 0, row: 18, modulesWide: 2, modulesHigh: 3 };
+
 export async function getSqrDetails(sqrId: string): Promise<SqrDetails> {
   const res = await request(`${SQR_API_BASE_URL}/fingerprints/sqr/${encodeURIComponent(sqrId)}/`);
   if (!res.ok) throw new SqrApiError(`details HTTP ${res.status}`, res.status);
   const body = await res.json();
-  const threshold = Number(body.threshold);
+  // New keys (wThreshold, nGrid, nThreshold, nNCCThreshold, colorCheck); the older snake_case ones are read as a fallback.
+  const threshold = Number(body.wThreshold ?? body.threshold);
   if (!Number.isFinite(threshold)) throw new SqrApiError('details response has no numeric threshold', res.status);
   const num = (v: unknown) => (v === null || v === undefined || v === '' || !Number.isFinite(Number(v)) ? null : Number(v));
-  const nb = body.noise_block;
-  const cm = body.cyan_mark;
+  const grid = num(body.nGrid ?? body.noise_grid_size);
+  const noiseCheck = grid !== null && grid > 0;
+  const colorCheck = (body.colorCheck ?? body.cyan_check) === true;
   return {
     status: body.status,
     threshold,
     company: body.company ?? null,
     product: normalizeProduct(body.product),
-    noiseCheck: body.noise_check === true,
-    noiseGridSize: num(body.noise_grid_size),
-    noiseBlock: nb && num(nb.row) !== null && num(nb.col) !== null && num(nb.modules) !== null ? { row: Number(nb.row), col: Number(nb.col), modules: Number(nb.modules) } : null,
-    noiseBerThreshold: num(body.noise_ber_threshold),
-    noiseNccThreshold: num(body.noise_ncc_threshold),
-    cyanCheck: body.cyan_check === true,
-    cyanMark:
-      cm && num(cm.col) !== null && num(cm.row) !== null && num(cm.modules_wide) !== null && num(cm.modules_high) !== null
-        ? { col: Number(cm.col), row: Number(cm.row), modulesWide: Number(cm.modules_wide), modulesHigh: Number(cm.modules_high) }
-        : null,
+    noiseCheck,
+    noiseGridSize: noiseCheck ? grid : null,
+    noiseBlock: noiseCheck ? NOISE_BLOCK : null,
+    noiseBerThreshold: num(body.nThreshold ?? body.noise_ber_threshold),
+    noiseNccThreshold: num(body.nNCCThreshold ?? body.noise_ncc_threshold),
+    cyanCheck: colorCheck,
+    cyanMark: colorCheck ? CYAN_MARK : null,
     watermarkBits: num(body.watermark_bits),
   };
 }

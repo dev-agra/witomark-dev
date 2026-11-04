@@ -100,10 +100,19 @@ export interface ScanConfig {
   /**
    * SQR + Noise: after the watermark bits are read, the page scores the frame
    * (watermark BER without the noise block, noise, cyan). The returned `ber`
-   * replaces the frame's BER for pass/fail and the error stream; `extra` is
-   * kept on FrameRecord for frame_details.
+   * replaces the frame's BER for the scan's own pass/fail (early stop); the
+   * raw measurements are kept on FrameRecord for the auth request.
    */
-  hybrid?: { evaluate: (d: HybridFrame) => { ber: number; extra: Record<string, unknown> } };
+  hybrid?: { evaluate: (d: HybridFrame) => { ber: number; measures: HybridMeasures; note?: string; failed?: boolean } };
+}
+
+/** Raw per-frame measurements of an SQR + Noise code (what the backend judges). */
+export interface HybridMeasures {
+  /** Watermark BER (%), noise block excluded. */
+  wError: number;
+  nError: number | null;
+  nNCC: number | null;
+  colorPresent: boolean | null;
 }
 
 /** Everything the page needs to score one frame of an SQR + Noise code. */
@@ -130,8 +139,8 @@ export interface FrameRecord {
   timestamp: string;
   /** WQR mode only: the frame's watermark bit string ("0"/"1" x bit_count). `ber` is NaN there. */
   bits?: string;
-  /** SQR + Noise: the per-check results (watermark/noise BER, NCC, cyan) behind `ber`. */
-  extra?: Record<string, unknown>;
+  /** SQR + Noise: the raw checks (watermark/noise BER, NCC, cyan) behind `ber`. */
+  measures?: HybridMeasures;
 }
 
 /** Handed to `onComplete` when a capped scan ends. */
@@ -1051,13 +1060,13 @@ export function useWatermarkScanner(options: ScannerOptions = {}) {
 
       const { best, gridSize } = a;
       let ber = a.ber;
-      let extra: Record<string, unknown> | undefined;
+      let measures: HybridMeasures | undefined;
       const { hybrid } = configRef.current;
       if (hybrid) {
         const r = hybrid.evaluate({ text: result.data, identifier: frameIdentifier, scanned: a.scanned, expected: a.expected, cropped: a.cropped, warp: best.warp, modules: best.modules, rho: best.rho });
         ber = r.ber;
-        extra = r.extra;
-        if (typeof r.extra.note === 'string') addDebugLog(r.extra.note, (r.extra.failed as unknown[] | undefined)?.length ? 'warn' : 'info');
+        measures = r.measures;
+        if (r.note) addDebugLog(r.note, r.failed ? 'warn' : 'info');
       }
       const { thresholdPct } = configRef.current;
       addDebugLog(`${describe(best)} (${best.modules}x${best.modules} modules) grid=${gridSize}x${gridSize} BER=${ber.toFixed(2)}% threshold=${thresholdPct}%`);
@@ -1069,7 +1078,7 @@ export function useWatermarkScanner(options: ScannerOptions = {}) {
           lockedIdentifierRef.current = frameIdentifier;
           addDebugLog(`scan locked to code ${frameIdentifier}`);
         }
-        frameRecordsRef.current.push({ ber, version: best.version, modules: best.modules, rho: best.rho, timestamp: new Date().toISOString(), ...(extra ? { extra } : {}) });
+        frameRecordsRef.current.push({ ber, version: best.version, modules: best.modules, rho: best.rho, timestamp: new Date().toISOString(), ...(measures ? { measures } : {}) });
         const frames = frameRecordsRef.current;
         const passed = ber <= thresholdPct;
         if (passed || frames.length >= maxBerFrames) {

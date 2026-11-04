@@ -77,10 +77,19 @@ export default function SqrPage() {
       const loc = await location.ensure(addLog);
       const res = await postSqrAuth({
         sqr_id: sqrId,
-        error_stream: summary.frames.map((f) => Number(f.ber.toFixed(2))),
         latitude: loc?.latitude ?? null,
         longitude: loc?.longitude ?? null,
-        frame_details: summary.frames,
+        // Raw per-frame numbers; the backend judges them against its thresholds. Entropy/PSNR/MSE/SSIM are dummies for now.
+        frame_details: summary.frames.map((f) => ({
+          wError: f.measures?.wError ?? Number(f.ber.toFixed(2)),
+          nError: f.measures?.nError ?? null,
+          nNCC: f.measures?.nNCC ?? null,
+          colorPresent: f.measures?.colorPresent ?? null,
+          entropy: 0,
+          psnr: 0,
+          mse: 0,
+          ssim: 0,
+        })),
       });
       setVerdict(res.result);
       setReferenceId(res.referenceId);
