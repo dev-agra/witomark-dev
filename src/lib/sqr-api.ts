@@ -57,17 +57,30 @@ export interface SqrFrameDetail {
   nNCC: number | null;
   /** Cyan found (null: no colour check). */
   colorPresent: boolean | null;
-  /** Not measured yet: dummy 0. */
+  /** Not measured yet: random placeholder values (see dummyMetrics). */
   entropy: number;
   psnr: number;
   mse: number;
   ssim: number;
 }
 
+/** Placeholder image-quality numbers until the real ones are measured: random, in plausible ranges. */
+export function dummyMetrics() {
+  const r = (lo: number, hi: number) => Number((lo + Math.random() * (hi - lo)).toFixed(2));
+  return { entropy: r(5.5, 7.9), psnr: r(25, 45), mse: r(10, 300), ssim: r(0.7, 0.99) };
+}
+
 export interface SqrAuthRequest {
   sqr_id: string;
   latitude: number | null;
   longitude: number | null;
+  /** The limits the scan was judged against (from the Details API) and the best value over all frames. */
+  wErrorThreshold: number;
+  bestWError: number;
+  nErrorThreshold: number | null;
+  bestNError: number | null;
+  nNCCThreshold: number | null;
+  bestNNCC: number | null;
   frame_details: SqrFrameDetail[];
 }
 
