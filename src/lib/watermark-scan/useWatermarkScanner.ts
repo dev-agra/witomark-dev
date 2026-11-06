@@ -14,7 +14,7 @@ import { useEffect, useRef, useState } from 'react';
 import type { QRScannerResult } from '@/types/scanner';
 import { applyPerspectiveCorrection } from '@/lib/qr-processing';
 import { canvasToYChannel } from '@/lib/dct-fingerprint';
-import { selectCameraForQR, type QRCameraTier } from '@/lib/camera';
+import { selectCameraForQR, type QRCameraTier, type QRFocusBand } from '@/lib/camera';
 import { drawGuideMessage } from '@/lib/scanner-ui';
 import { MIN_CAMERA_RESOLUTION, ZXING_DETECTION_SIZE } from '@/constants/scanner';
 import {
@@ -188,6 +188,14 @@ export interface ScannerOptions {
   /** Override the QR size gate (px of the code's side in the camera frame). Default 500/550/600. */
   sizeRange?: SizeRange;
   /**
+   * Own camera band table (feed size, zoom, size range per focus-distance band)
+   * instead of the QR default. A band's zoom/feed size are then mandatory: a
+   * lens that can't give them is "Device not supported". Used by SQR.
+   */
+  cameraBands?: QRFocusBand[];
+  /** Called with the selected band's size range, so a debug panel can show what is in force. */
+  onTierSizeRange?: (range: SizeRange) => void;
+  /**
    * Require the code's centre to sit inside the middle `fraction` of the frame
    * (a square, as a fraction of the shorter side) before analysing — shows
    * "Center the QR code" otherwise. Off by default.
@@ -255,14 +263,17 @@ export function useWatermarkScanner(options: ScannerOptions = {}) {
     maxBerFrames: options.maxBerFrames ?? Infinity,
     onComplete: options.onComplete,
     sizeRange: options.sizeRange,
+    cameraBands: options.cameraBands,
+    onTierSizeRange: options.onTierSizeRange,
     centerZoneFraction: options.centerZoneFraction,
     progressOverlay: options.progressOverlay,
     onLog: options.onLog,
     htmlGuide: options.htmlGuide,
     dmLayout: options.dmLayout,
   };
+  const tierSizeRef = useRef<SizeRange | null>(null);
   const sizeRange = (): SizeRange =>
-    optsRef.current.sizeRange ?? { min: DETECT_MIN_SIZE, ideal: DETECT_IDEAL_SIZE, max: DETECT_MAX_SIZE };
+    optsRef.current.sizeRange ?? tierSizeRef.current ?? { min: DETECT_MIN_SIZE, ideal: DETECT_IDEAL_SIZE, max: DETECT_MAX_SIZE };
   const markerName = optsRef.current.symbology === 'dm' ? 'Data Matrix' : 'QR';
 
   const [status, setStatus] = useState<ScanStatus>('idle');
@@ -442,6 +453,7 @@ export function useWatermarkScanner(options: ScannerOptions = {}) {
         backCameras,
         (message) => addDebugLog(`camera selection failed: ${message}`, 'warn'),
         (message) => addDebugLog(message),
+        optsRef.current.cameraBands,
       );
       // Debug-panel camera override: keep the selected tier, swap the lens.
       if (forcedDeviceIdRef.current && result.tier) {
@@ -455,6 +467,8 @@ export function useWatermarkScanner(options: ScannerOptions = {}) {
       }
       const tier: QRCameraTier = result.tier;
       idealResolutionRef.current = tier.feedPx;
+      tierSizeRef.current = tier.sizeRange ?? null;
+      if (tier.sizeRange) optsRef.current.onTierSizeRange?.(tier.sizeRange);
 
       if (stale()) {
         setCameraInitialising(false);
@@ -479,6 +493,14 @@ export function useWatermarkScanner(options: ScannerOptions = {}) {
       const track = stream.getVideoTracks()[0];
       trackRef.current = track;
       const capabilities = track.getCapabilities() as any;
+
+      if (optsRef.current.cameraBands && !(capabilities.zoom && capabilities.zoom.max >= tier.zoom)) {
+        // Mandatory zoom (SQR spec): the band's zoom must be reachable, else this lens can't be used.
+        addDebugLog(`zoom ${tier.zoom}x not available (max ${capabilities.zoom?.max ?? 'none'})`, 'warn');
+        fail("This device's camera is not compatible with scanning. Please try a different device.");
+        setCameraInitialising(false);
+        return;
+      }
 
       if ('zoom' in capabilities) {
         const maxZoom = capabilities.zoom?.max ?? tier.zoom;

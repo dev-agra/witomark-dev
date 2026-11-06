@@ -229,19 +229,35 @@ function pickBestInBand(results: CameraCapabilityResult[]): CameraCapabilityResu
 // futures; duplicating the ~30 lines of band-matching logic is cheaper than
 // coupling them). Same three minFocusDistance bands, tried in order, first
 // match wins; no match in any band → hard "Device not supported".
-export interface QRCameraTier { feedPx: number; zoom: number }
+export interface QRCameraTier {
+  feedPx: number;
+  zoom: number;
+  /** Tier-specific QR size gate (px of the code's side in the camera frame); SQR only. */
+  sizeRange?: { min: number; ideal: number; max: number };
+}
+export interface QRFocusBand { min: number; max: number; tier: QRCameraTier }
 export interface QRCameraSelection { deviceId: string; tier: QRCameraTier | null }
 
-const QR_FOCUS_BANDS: Array<{ min: number; max: number; tier: QRCameraTier }> = [
+const QR_FOCUS_BANDS: QRFocusBand[] = [
   { min: 0.01, max: 0.11, tier: { feedPx: 1080, zoom: 3.2 } },
   { min: 0.11, max: 0.16, tier: { feedPx: 3000, zoom: 2.4 } },
   { min: 0.16, max: 0.21, tier: { feedPx: 3000, zoom: 3.4 } },
+];
+
+// Secure QR (SQR) fingerprints — "Camera setting setup for SQR Fingerprints":
+// same bands, but its own zoom and a size range per band. Zoom and feed size
+// are mandatory for SQR (the scanner shows "Device not supported" without them).
+export const SQR_CAMERA_BANDS: QRFocusBand[] = [
+  { min: 0.01, max: 0.11, tier: { feedPx: 1080, zoom: 5, sizeRange: { min: 620, ideal: 700, max: 780 } } },
+  { min: 0.11, max: 0.16, tier: { feedPx: 3000, zoom: 2.4, sizeRange: { min: 470, ideal: 570, max: 670 } } },
+  { min: 0.16, max: 0.21, tier: { feedPx: 3000, zoom: 3.4, sizeRange: { min: 470, ideal: 570, max: 670 } } },
 ];
 
 export const selectCameraForQR = async (
   devices: MediaDeviceInfo[],
   onError: (message: string) => void,
   onCandidate?: (message: string) => void,
+  bands: QRFocusBand[] = QR_FOCUS_BANDS,
 ): Promise<QRCameraSelection> => {
   if (devices.length === 0) {
     onError("Device not supported");
@@ -277,7 +293,7 @@ export const selectCameraForQR = async (
 
   const validResults = results.filter((r) => r.capabilities !== null);
 
-  for (const band of QR_FOCUS_BANDS) {
+  for (const band of bands) {
     const inBand = validResults.filter((r) => {
       const focusMin = (r.capabilities as unknown as { focusDistance?: { min?: number } }).focusDistance?.min;
       if (focusMin === undefined) return false;

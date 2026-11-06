@@ -17,11 +17,12 @@ import { useParams } from "next/navigation";
 import { useDebug } from "@/lib/debug-context";
 import { useLocationManager } from "@/hooks/useLocationManager";
 import { checkLocationPermission } from "@/utils/location";
+import { SQR_CAMERA_BANDS } from "@/lib/camera";
 import { DETECT_IDEAL_SIZE, DETECT_MAX_SIZE, DETECT_MIN_SIZE } from "@/lib/watermark-scan/core";
 import { setReferencePainter } from "@/lib/watermark-scan/core";
 import { useWatermarkScanner, type ScanSummary } from "@/lib/watermark-scan/useWatermarkScanner";
 import { hybridSetup, makeHybridEvaluator, noisePainter } from "@/lib/sqr-hybrid";
-import { getSqrDetails, postSqrAuth, sqrIdFromText, SqrApiError, type SqrAuthResult, type SqrDetails } from "@/lib/sqr-api";
+import { dummyMetrics, getSqrDetails, postSqrAuth, type SqrFrameDetail, sqrIdFromText, SqrApiError, type SqrAuthResult, type SqrDetails } from "@/lib/sqr-api";
 import {
   CENTER_ZONE_FRACTION,
   COMMON_RESULT_UI,
@@ -75,21 +76,29 @@ export default function SqrPage() {
     slowTimer.current = setTimeout(() => setSlowNetwork(true), SLOW_NETWORK_MS);
     try {
       const loc = await location.ensure(addLog);
+      const frames: SqrFrameDetail[] = summary.frames.map((f) => ({
+        wError: f.measures?.wError ?? Number(f.ber.toFixed(2)),
+        nError: f.measures?.nError ?? null,
+        nNCC: f.measures?.nNCC ?? null,
+        colorPresent: f.measures?.colorPresent ?? null,
+        ...dummyMetrics(),
+      }));
+      const best = (xs: (number | null)[], pick: (...n: number[]) => number) => {
+        const v = xs.filter((x): x is number => x !== null);
+        return v.length ? pick(...v) : null;
+      };
       const res = await postSqrAuth({
         sqr_id: sqrId,
         latitude: loc?.latitude ?? null,
         longitude: loc?.longitude ?? null,
-        // Raw per-frame numbers; the backend judges them against its thresholds. Entropy/PSNR/MSE/SSIM are dummies for now.
-        frame_details: summary.frames.map((f) => ({
-          wError: f.measures?.wError ?? Number(f.ber.toFixed(2)),
-          nError: f.measures?.nError ?? null,
-          nNCC: f.measures?.nNCC ?? null,
-          colorPresent: f.measures?.colorPresent ?? null,
-          entropy: 0,
-          psnr: 0,
-          mse: 0,
-          ssim: 0,
-        })),
+        wErrorThreshold: details?.threshold ?? 0,
+        bestWError: best(frames.map((f) => f.wError), Math.min) ?? 0,
+        nErrorThreshold: details?.noiseCheck ? details.noiseBerThreshold : null,
+        bestNError: best(frames.map((f) => f.nError), Math.min),
+        nNCCThreshold: details?.noiseCheck ? details.noiseNccThreshold : null,
+        bestNNCC: best(frames.map((f) => f.nNCC), Math.max),
+        // Raw per-frame numbers; the backend judges them against its thresholds. Entropy/PSNR/MSE/SSIM are random placeholders for now.
+        frame_details: frames,
       });
       setVerdict(res.result);
       setReferenceId(res.referenceId);
@@ -111,6 +120,8 @@ export default function SqrPage() {
     maxBerFrames: MAX_FRAMES,
     onComplete: (s) => void onComplete(s),
     sizeRange: isDebug ? qrSizeRange : undefined,
+    cameraBands: SQR_CAMERA_BANDS,
+    onTierSizeRange: (r) => setQRSizeRange(r),
     centerZoneFraction: CENTER_ZONE_FRACTION,
     progressOverlay: true,
     htmlGuide: true,
