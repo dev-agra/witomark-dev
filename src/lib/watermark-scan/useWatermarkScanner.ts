@@ -91,10 +91,11 @@ export interface ScanConfig {
   identifierFromText?: (text: string) => string | null;
   lockedMismatchText?: string;
   /**
-   * WQR mode (WQR_API_Reference.md): the watermark pattern lives on the server,
-   * so frames are not scored on the phone. Each aligned frame is read into a
-   * bit string with the signature's grid size and coefficient pairs and kept in
-   * FrameRecord.bits for the page to send.
+   * WQR / WDM mode (WQR_API_Reference.md, WDM_API_Reference.md): the watermark
+   * pattern lives on the server, so frames are not scored on the phone. Each
+   * aligned frame is read into a bit string with the signature's grid size and
+   * coefficient pairs and kept in FrameRecord.bits for the page to send. With
+   * symbology 'dm' (WDM) the grid is the Data Matrix's own module count.
    */
   wqr?: { gridSizes: number[]; pairs: number[][][] };
   /**
@@ -783,6 +784,23 @@ export function useWatermarkScanner(options: ScannerOptions = {}) {
    * zxing decodes the rendered grid back to the same text. Cached per code.
    */
   const wqrRefCache = useRef<Map<string, Float32Array>>(new Map());
+  /**
+   * WDM: a Data Matrix with arbitrary text. The grid is the symbol's own module
+   * count, taken from zxing's ECC200 size index (exact; the spec's clock-track
+   * estimate exists for decoders that report no size), and must be one of the
+   * signature's grid_sizes. Alignment is alignDM's: the reference is sampled
+   * from the capture and accepted only if zxing decodes it back to the same text.
+   */
+  const alignWDM = async (croppedDM: HTMLCanvasElement, result: QRScanResult): Promise<DetectAttempt | null> => {
+    const info = result.version !== null ? dmSymbolInfo(result.version) : null;
+    const allowed = configRef.current.wqr?.gridSizes;
+    if (!info || (allowed && !allowed.includes(info.modules))) {
+      addDebugLog(`DM v${result.version}${info ? ` (${info.modules}x${info.modules})` : ''} is not a supported watermark grid${allowed ? ` (${allowed.join('/')})` : ''}`, 'warn');
+      return null;
+    }
+    return alignDM(croppedDM, result);
+  };
+
   const alignWQR = async (croppedQR: HTMLCanvasElement, result: QRScanResult): Promise<DetectAttempt | null> => {
     if (result.mirrored) {
       // A mirrored QR would need its warp reflected back; that orientation is untested for QR, so skip rather than send scrambled bits.
@@ -902,7 +920,9 @@ export function useWatermarkScanner(options: ScannerOptions = {}) {
     const { dmLayout } = optsRef.current;
     const wqr = configRef.current.wqr;
     const best = wqr
-      ? await alignWQR(croppedQR, result)
+      ? optsRef.current.symbology === 'dm'
+        ? await alignWDM(croppedQR, result)
+        : await alignWQR(croppedQR, result)
       : optsRef.current.symbology === 'dm'
         ? dmLayout
           ? await alignDMCanvas(croppedQR, result, dmLayout)
@@ -1056,8 +1076,14 @@ export function useWatermarkScanner(options: ScannerOptions = {}) {
       }
 
       if (a.kind === 'bits') {
-        // WQR: collect the bit string, no scoring here. Lock to the first code seen.
+        // WQR / WDM: collect the bit string, no scoring here. Lock to the first code seen.
         const { onComplete, maxBerFrames } = optsRef.current;
+        const firstBits = frameRecordsRef.current[0]?.bits;
+        if (firstBits && a.bits.length !== firstBits.length) {
+          // The server wants one grid*grid length per request: never mix sizes (a bad read of the grid would 400 the whole scan).
+          addDebugLog(`frame skipped: ${a.bits.length} bits, this scan is on ${firstBits.length}`, 'warn');
+          return;
+        }
         if (configRef.current.identifierFromText && !lockedIdentifierRef.current) {
           lockedIdentifierRef.current = frameIdentifier;
           addDebugLog(`scan locked to code ${frameIdentifier.slice(0, 60)}`);

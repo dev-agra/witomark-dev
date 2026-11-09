@@ -58,7 +58,7 @@ export class WqrGoneError extends SqrApiError {
 }
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
-function parsePairs(raw: any): number[][][] {
+export function parsePairs(raw: any): number[][][] {
   const ok =
     Array.isArray(raw) &&
     raw.length > 0 &&
