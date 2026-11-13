@@ -248,9 +248,9 @@ const QR_FOCUS_BANDS: QRFocusBand[] = [
 // same bands, but its own zoom and a size range per band. Zoom and feed size
 // are mandatory for SQR (the scanner shows "Device not supported" without them).
 export const SQR_CAMERA_BANDS: QRFocusBand[] = [
-  { min: 0.01, max: 0.11, tier: { feedPx: 1080, zoom: 5, sizeRange: { min: 620, ideal: 700, max: 780 } } },
-  { min: 0.11, max: 0.16, tier: { feedPx: 3000, zoom: 2.4, sizeRange: { min: 470, ideal: 570, max: 670 } } },
-  { min: 0.16, max: 0.21, tier: { feedPx: 3000, zoom: 3.4, sizeRange: { min: 470, ideal: 570, max: 670 } } },
+  { min: 0.01, max: 0.11, tier: { feedPx: 1080, zoom: 4, sizeRange: { min: 470, ideal: 550, max: 600 } } },
+  { min: 0.11, max: 0.16, tier: { feedPx: 3000, zoom: 3, sizeRange: { min: 470, ideal: 550, max: 600 } } },
+  { min: 0.16, max: 0.21, tier: { feedPx: 3000, zoom: 4, sizeRange: { min: 470, ideal: 550, max: 600 } } },
 ];
 
 export const selectCameraForQR = async (
