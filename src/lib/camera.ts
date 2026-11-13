@@ -232,6 +232,8 @@ function pickBestInBand(results: CameraCapabilityResult[]): CameraCapabilityResu
 export interface QRCameraTier {
   feedPx: number;
   zoom: number;
+  /** Zoom to use on iOS instead of `zoom` (SQR band 2: 4x on Android, 3x on iOS). */
+  zoomIOS?: number;
   /** Tier-specific QR size gate (px of the code's side in the camera frame); SQR only. */
   sizeRange?: { min: number; ideal: number; max: number };
 }
@@ -249,7 +251,7 @@ const QR_FOCUS_BANDS: QRFocusBand[] = [
 // are mandatory for SQR (the scanner shows "Device not supported" without them).
 export const SQR_CAMERA_BANDS: QRFocusBand[] = [
   { min: 0.01, max: 0.11, tier: { feedPx: 1080, zoom: 4, sizeRange: { min: 470, ideal: 550, max: 600 } } },
-  { min: 0.11, max: 0.16, tier: { feedPx: 3000, zoom: 3, sizeRange: { min: 470, ideal: 550, max: 600 } } },
+  { min: 0.11, max: 0.16, tier: { feedPx: 3000, zoom: 4, zoomIOS: 3, sizeRange: { min: 470, ideal: 550, max: 600 } } },
   { min: 0.16, max: 0.21, tier: { feedPx: 3000, zoom: 4, sizeRange: { min: 470, ideal: 550, max: 600 } } },
 ];
 
@@ -302,10 +304,12 @@ export const selectCameraForQR = async (
     if (inBand.length === 0) continue;
 
     const selected = pickBestInBand(inBand);
+    // A band can name a different zoom for iOS (resolved here, at call time, so it is correct in the browser).
+    const tier: QRCameraTier = isIOSDevice() && band.tier.zoomIOS ? { ...band.tier, zoom: band.tier.zoomIOS } : band.tier;
     console.log(
-      `[Camera/QR] Selected: "${selected.label}" (deviceId: ${selected.deviceId}) → tier ${band.tier.feedPx}px/${band.tier.zoom}x`,
+      `[Camera/QR] Selected: "${selected.label}" (deviceId: ${selected.deviceId}) → tier ${tier.feedPx}px/${tier.zoom}x`,
     );
-    return { deviceId: selected.deviceId, tier: band.tier };
+    return { deviceId: selected.deviceId, tier };
   }
 
   onError("Device not supported");
