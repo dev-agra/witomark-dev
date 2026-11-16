@@ -13,7 +13,6 @@
 // consumed in capture order, so the scan is as fast as the device allows. See README.md for the full spec.
 
 import React, { useRef, useState, useCallback, useEffect } from "react";
-import Link from "next/link";
 import { RotateCcw, Upload, Camera, Download } from "lucide-react";
 import { type DecodeDebugInfo, type AlignedGeometry, type Roi } from "@/lib/aztec/aztec-detector";
 import { decodeWithFallbacks, type DecodeOptions } from "@/lib/aztec/decode";
@@ -862,9 +861,6 @@ export function AztecDecoder({ hooks }: { hooks?: AztecScanHooks }) {
 
         <div className="mt-2 flex items-center justify-between">
           <h1 className="text-h2 font-bold text-black">Decode Aztec marker</h1>
-          <Link href="/aztec/generate" className="text-ref text-gray-400 underline">
-            Generate a marker →
-          </Link>
         </div>
         <p className="mt-1 text-body text-gray-500">
           Upload a photo/screenshot of a marker, or scan live with the camera.
