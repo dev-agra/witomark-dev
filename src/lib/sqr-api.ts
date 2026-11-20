@@ -1,4 +1,4 @@
-// SQR (Secure QR) Details + Authentication APIs — see sqr_api_docs_latest.md.
+// SQR (Secure QR) Details + Authentication APIs — see SQR_API_Sample_Responses.md (new SQR, v5-H black-module watermark).
 // Both endpoints are public (no auth header).
 
 import { baseURL } from '@/utils/constants';
@@ -8,7 +8,7 @@ import { baseURL } from '@/utils/constants';
 // now that the SQR/SDM endpoints are on the prod backend too.
 export const SQR_API_BASE_URL = baseURL;
 
-export type SqrStatus = 'Active' | 'Inactive' | 'Expired';
+export type SqrStatus = 'Active' | 'Inactive' | 'Expired' | 'Calibration';
 export type SqrAuthResult = 'genuine' | 'counterfeit' | 'blurred';
 
 export interface SqrCompany {
@@ -26,37 +26,34 @@ export interface SqrProduct {
   sku?: string;
 }
 
+/** Cyan box position, in modules (top-left module, then size). */
+export interface SqrCyanMark {
+  col: number;
+  row: number;
+  modulesWide: number;
+  modulesHigh: number;
+}
+
 export interface SqrDetails {
   status: SqrStatus;
-  /** BER threshold, percent. */
+  /** Watermark BER threshold (%): a frame passes at or below it. */
   threshold: number;
   /** Backend returns Witomark's own details when no company is linked. */
   company: SqrCompany | null;
   product: SqrProduct | null;
-  /** SQR + Noise. Older codes: nGrid null/0 -> noiseCheck false. Block and cyan mark positions are fixed (see sqr-hybrid.ts). */
-  noiseCheck: boolean;
-  /** Cells per side of the noise grid: 28, 56 or 112. */
-  noiseGridSize: number | null;
-  /** The 7x7-module noise block (top-left module); the watermark skips it. */
-  noiseBlock: { row: number; col: number; modules: number } | null;
-  /** Pass limits for the noise check; null = not set (not enforced). */
-  noiseBerThreshold: number | null;
-  noiseNccThreshold: number | null;
+  /** Check that the cyan box is really printed in colour (colorCheck). */
   cyanCheck: boolean;
-  cyanMark: { col: number; row: number; modulesWide: number; modulesHigh: number } | null;
-  /** Watermark bits compared (792 for noise codes, else the whole code). Information only. */
-  watermarkBits: number | null;
+  cyanMark: SqrCyanMark | null;
 }
 
-/** One scored frame, as the backend wants it. It decides genuine/counterfeit/blurred from these and its own thresholds. */
+/** One scored frame, as the backend wants it. It decides genuine/counterfeit/blurred from these and its own threshold. */
 export interface SqrFrameDetail {
-  /** Watermark BER, percent. */
+  /** Watermark BER (%) over the first 600 black modules. */
   wError: number;
-  /** Noise BER, percent (null: not a noise code). */
-  nError: number | null;
-  nNCC: number | null;
-  /** Cyan found (null: no colour check). */
-  colorPresent: boolean | null;
+  /** Average signed DCT coefficient difference over the same 600 modules (bit on the wrong side counts negative). */
+  avgDiff: number;
+  /** Cyan found. Sent only for codes with the cyan check. */
+  colorPresent?: boolean;
   /** Not measured yet: random placeholder values (see dummyMetrics). */
   entropy: number;
   psnr: number;
@@ -74,13 +71,7 @@ export interface SqrAuthRequest {
   sqr_id: string;
   latitude: number | null;
   longitude: number | null;
-  /** The limits the scan was judged against (from the Details API) and the best value over all frames. */
-  wErrorThreshold: number;
-  bestWError: number;
-  nErrorThreshold: number | null;
-  bestNError: number | null;
-  nNCCThreshold: number | null;
-  bestNNCC: number | null;
+  /** 1 to 200 frames. */
   frame_details: SqrFrameDetail[];
 }
 
@@ -114,46 +105,35 @@ export function normalizeProduct(p: any): SqrProduct | null {
   };
 }
 
-/** SQR IDs are 8 characters; the QR encodes https://witomark.com/sqr/<id>. */
+/** SQR IDs are 8 characters. The QR encodes https://witomark.com/sqr/<id> (a bare 8-character ID is accepted too). */
 export function sqrIdFromText(text: string): string | null {
-  const m = text.match(/\/sqr\/([A-Za-z0-9_-]{8})\/?$/);
+  const m = text.match(/\/sqr\/([A-Za-z0-9_-]{8})\/?$/) ?? text.match(/^([A-Za-z0-9_-]{8})$/);
   return m ? m[1] : null;
 }
-
-// Fixed positions of the noise block and cyan mark (the backend no longer sends them).
-const NOISE_BLOCK = { row: 9, col: 11, modules: 7 };
-const CYAN_MARK = { col: 0, row: 18, modulesWide: 2, modulesHigh: 3 };
 
 export async function getSqrDetails(sqrId: string): Promise<SqrDetails> {
   const res = await request(`${SQR_API_BASE_URL}/fingerprints/sqr/${encodeURIComponent(sqrId)}/`);
   if (!res.ok) throw new SqrApiError(`details HTTP ${res.status}`, res.status);
   const body = await res.json();
-  // New keys (wThreshold, nGrid, nThreshold, nNCCThreshold, colorCheck); the older snake_case ones are read as a fallback.
-  const threshold = Number(body.wThreshold ?? body.threshold);
-  if (!Number.isFinite(threshold)) throw new SqrApiError('details response has no numeric threshold', res.status);
-  const num = (v: unknown) => (v === null || v === undefined || v === '' || !Number.isFinite(Number(v)) ? null : Number(v));
-  const grid = num(body.nGrid ?? body.noise_grid_size);
-  const noiseCheck = grid !== null && grid > 0;
-  const colorCheck = (body.colorCheck ?? body.cyan_check) === true;
+  const threshold = Number(body.wThreshold);
+  if (!Number.isFinite(threshold)) throw new SqrApiError('details response has no numeric wThreshold', res.status);
+  const m = body.cyanMark;
+  const markOk = m && [m.col, m.row, m.modulesWide, m.modulesHigh].every((v) => Number.isInteger(v) && v >= 0) && m.modulesWide > 0 && m.modulesHigh > 0;
+  const cyanCheck = body.colorCheck === true;
+  // A cyan-check code without a usable box position can't be checked on the phone; the backend then fails it (no colorPresent).
   return {
     status: body.status,
     threshold,
     company: body.company ?? null,
     product: normalizeProduct(body.product),
-    noiseCheck,
-    noiseGridSize: noiseCheck ? grid : null,
-    noiseBlock: noiseCheck ? NOISE_BLOCK : null,
-    noiseBerThreshold: num(body.nThreshold ?? body.noise_ber_threshold),
-    noiseNccThreshold: num(body.nNCCThreshold ?? body.noise_ncc_threshold),
-    cyanCheck: colorCheck,
-    cyanMark: colorCheck ? CYAN_MARK : null,
-    watermarkBits: num(body.watermark_bits),
+    cyanCheck,
+    cyanMark: cyanCheck && markOk ? { col: m.col, row: m.row, modulesWide: m.modulesWide, modulesHigh: m.modulesHigh } : null,
   };
 }
 
 export interface SqrAuthResponse {
   result: SqrAuthResult;
-  /** Shown as "Ref ID" on the result screen. Not in the documented response yet — null until backend adds it. */
+  /** Shown as "Ref ID" on the result screen. */
   referenceId: string | null;
 }
 

@@ -1,13 +1,13 @@
 "use client";
 
-// Secure QR (SQR) — landing + Scan & Verify. Spec: "Secure QR Code Product
-// Outline" + sqr_api_docs_latest.md; UI: SQR-Auth-App-UI.jpg.jpeg.
+// Secure QR (SQR) — landing + Scan & Verify. Spec: "New SQR Implementation"
+// + SQR_API_Sample_Responses.md; camera: "Camera setup for SQR 2.0 Fingerprints".
 //
 //   /sqr/<8-char-SQR-ID> -> Details API -> landing -> "Scan Secure QR"
-//   -> camera + location -> per-frame BER against the watermark bits from
-//   mulberry32(CRC32(SQR ID)), one bit per QR module (v3 = 29x29 = 841),
-//   until a frame is within threshold or 30 frames are scored -> Auth API
-//   with the BER stream -> result card.
+//   -> camera + location -> version 5 / ECC H code, aligned at 296 px -> per frame:
+//   watermark BER over the first 600 black modules (bits from mulberry32(djb2(ID)))
+//   and the cyan check -> stop at the first frame passing both, or after 40 frames
+//   -> Auth API with every frame -> result card. Scoring: lib/sqr-black.ts.
 //
 // The detection pipeline is lib/watermark-scan (shared with the
 // witomark-testing POC apps, where this flow was proven first); the screens
@@ -18,10 +18,9 @@ import { useDebug } from "@/lib/debug-context";
 import { useLocationManager } from "@/hooks/useLocationManager";
 import { checkLocationPermission } from "@/utils/location";
 import { SQR_CAMERA_BANDS } from "@/lib/camera";
-import { DETECT_IDEAL_SIZE, DETECT_MAX_SIZE, DETECT_MIN_SIZE } from "@/lib/watermark-scan/core";
-import { setReferencePainter } from "@/lib/watermark-scan/core";
+import { DETECT_IDEAL_SIZE, DETECT_MAX_SIZE, DETECT_MIN_SIZE, setReferencePainter, setStepDownscale } from "@/lib/watermark-scan/core";
 import { useWatermarkScanner, type ScanSummary } from "@/lib/watermark-scan/useWatermarkScanner";
-import { hybridSetup, makeHybridEvaluator, noisePainter } from "@/lib/sqr-hybrid";
+import { cyanPainter, makeSqrEvaluator, SQR_VERSION } from "@/lib/sqr-black";
 import { dummyMetrics, getSqrDetails, postSqrAuth, type SqrFrameDetail, sqrIdFromText, SqrApiError, type SqrAuthResult, type SqrDetails } from "@/lib/sqr-api";
 import {
   CENTER_ZONE_FRACTION,
@@ -37,7 +36,7 @@ import {
   StatusBanner,
 } from "@/components/SecureScanUI";
 
-const MAX_FRAMES = 30;
+const MAX_FRAMES = 40;
 
 type Verdict = SqrAuthResult | "error" | "network_error";
 type Load =
@@ -76,28 +75,18 @@ export default function SqrPage() {
     slowTimer.current = setTimeout(() => setSlowNetwork(true), SLOW_NETWORK_MS);
     try {
       const loc = await location.ensure(addLog);
+      // colorPresent only for cyan-check codes (the backend fails a cyan-check frame without it).
       const frames: SqrFrameDetail[] = summary.frames.map((f) => ({
         wError: f.measures?.wError ?? Number(f.ber.toFixed(2)),
-        nError: f.measures?.nError ?? null,
-        nNCC: f.measures?.nNCC ?? null,
-        colorPresent: f.measures?.colorPresent ?? null,
+        avgDiff: f.measures?.avgDiff ?? 0,
+        ...(details?.cyanCheck ? { colorPresent: f.measures?.colorPresent === true } : {}),
         ...dummyMetrics(),
       }));
-      const best = (xs: (number | null)[], pick: (...n: number[]) => number) => {
-        const v = xs.filter((x): x is number => x !== null);
-        return v.length ? pick(...v) : null;
-      };
+      // Raw per-frame numbers; the backend judges them against its threshold. Entropy/PSNR/MSE/SSIM are random placeholders for now.
       const res = await postSqrAuth({
         sqr_id: sqrId,
         latitude: loc?.latitude ?? null,
         longitude: loc?.longitude ?? null,
-        wErrorThreshold: details?.threshold ?? 0,
-        bestWError: best(frames.map((f) => f.wError), Math.min) ?? 0,
-        nErrorThreshold: details?.noiseCheck ? details.noiseBerThreshold : null,
-        bestNError: best(frames.map((f) => f.nError), Math.min),
-        nNCCThreshold: details?.noiseCheck ? details.noiseNccThreshold : null,
-        bestNNCC: best(frames.map((f) => f.nNCC), Math.max),
-        // Raw per-frame numbers; the backend judges them against its thresholds. Entropy/PSNR/MSE/SSIM are random placeholders for now.
         frame_details: frames,
       });
       setVerdict(res.result);
@@ -153,6 +142,7 @@ export default function SqrPage() {
     () => () => {
       if (slowTimer.current) clearTimeout(slowTimer.current);
       setReferencePainter(null);
+      setStepDownscale(false);
     },
     [],
   );
@@ -169,17 +159,20 @@ export default function SqrPage() {
     // Camera starts immediately; location is fetched in parallel and only
     // awaited when the auth request is sent (same as the QR Fingerprint flow).
     location.prefetch(addLog);
-    // Noise codes (SQR + Noise): watermark minus the noise block, noise and cyan checks, folded into
-    // the per-frame BER. Older codes (noise_check false) scan exactly as before.
-    const hybrid = hybridSetup(details);
-    setReferencePainter(hybrid ? noisePainter(hybrid, sqrId) : null);
-    if (details.noiseCheck && !hybrid) addLog("[SQR] noise code details unusable or hybrid disabled — scanning watermark only");
+    // Cyan check: the box position comes from the details API. A cyan-check code without a usable
+    // position can't be checked here, so every frame reports colorPresent false (the backend decides).
+    const cyan = details.cyanCheck ? details.cyanMark : null;
+    if (details.cyanCheck && !cyan) addLog("[SQR] cyan check on but no usable cyanMark in details — frames will report colorPresent false");
+    setReferencePainter(cyan ? cyanPainter(cyan) : null);
+    setStepDownscale(true);
     scanner.start({
       identifier: sqrId,
       thresholdPct: details.threshold,
-      gridSize: null, // one bit per module: v3 = 29x29 = 841 bits
-      seedHash: "crc32",
-      hybrid: hybrid ? { evaluate: makeHybridEvaluator(hybrid) } : undefined,
+      gridSize: null, // one bit per module: v5 = 37x37; only the first 600 black modules are scored
+      seedHash: "djb2",
+      onlyVersion: SQR_VERSION,
+      versionMismatchText: "Not a valid Secure QR",
+      hybrid: { evaluate: details.cyanCheck && !cyan ? makeSqrEvaluator(null, true) : makeSqrEvaluator(cyan) },
       checkText: (text) => {
         const id = sqrIdFromText(text);
         if (!id) return "Not a valid Secure QR";

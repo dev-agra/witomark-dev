@@ -9,6 +9,7 @@
 import QRCode from 'qrcode';
 import { computeReferenceGrayNorm, eccAlignToReference } from '@/lib/ecc-align-js';
 import { extractLevelBitsSized, type FingerprintLevel } from '@/lib/dct-fingerprint';
+import { dct8x8, makeBlock } from '@/lib/dct';
 
 export type EccLevel = 'L' | 'M' | 'Q' | 'H';
 
@@ -88,6 +89,21 @@ const DEFAULT_COEFF_PAIR: FingerprintLevel = { name: 'watermark', coeff1: { u: 3
 
 export function extractBits(yChannel: Float64Array, canonicalSize: number): number[] {
   return extractLevelBitsSized(yChannel, DEFAULT_COEFF_PAIR, canonicalSize);
+}
+
+/** F(3,1) - F(1,3) per 8x8 block (row-major), same DCT as extractBits; > 0 reads as bit 1. */
+export function coeffDiffs(yChannel: Float64Array, canonicalSize: number): number[] {
+  const n = canonicalSize / 8;
+  const out: number[] = new Array(n * n);
+  const block = makeBlock();
+  for (let br = 0; br < n; br++) {
+    for (let bc = 0; bc < n; bc++) {
+      for (let y = 0; y < 8; y++) for (let x = 0; x < 8; x++) block[y][x] = yChannel[(br * 8 + y) * canonicalSize + bc * 8 + x];
+      const F = dct8x8(block);
+      out[br * n + bc] = F[3][1] - F[1][3];
+    }
+  }
+  return out;
 }
 
 // ---- Geometry -----------------------------------------------------------------
@@ -227,15 +243,46 @@ function getRefNorm(text: string, version: number, modules: number, eclIdx: numb
   return norm;
 }
 
+/**
+ * Shrink a square canvas to `size` px without skipping source pixels: one resize to size * 2^k
+ * (k = floor(log2(src / size))), then k exact 2x halvings (each a 2x2 box average). A crop at or
+ * under twice the target (k = 0) gets the plain single resize.
+ */
+export function downscaleHalving(src: HTMLCanvasElement, size: number): HTMLCanvasElement {
+  const k = Math.max(0, Math.floor(Math.log2(src.width / size)));
+  let cur = document.createElement('canvas');
+  cur.width = cur.height = size * 2 ** k;
+  cur.getContext('2d')!.drawImage(src, 0, 0, cur.width, cur.height);
+  for (let i = 0; i < k; i++) {
+    const next = document.createElement('canvas');
+    next.width = next.height = cur.width / 2;
+    next.getContext('2d')!.drawImage(cur, 0, 0, next.width, next.height);
+    cur = next;
+  }
+  return cur;
+}
+
+// SQR's 8x camera bands give a ~1500 px crop for a 296 px alignment; one 5x resize there skips most pixels,
+// so noise aliases in. Opt-in (the SQR page turns it on) so the other flows keep their validated single resize.
+let stepDownscale = false;
+export function setStepDownscale(on: boolean) {
+  stepDownscale = on;
+}
+
 /** One (version, ECC level[, mask]) candidate: cached reference, resize capture to match, ECC-align. */
 export function evalCandidate(croppedQR: HTMLCanvasElement, text: string, version: number, modules: number, eclIdx: number, mask: number | null = null) {
   const canonicalSize = modules * BLOCK_PX;
   const refNorm = getRefNorm(text, version, modules, eclIdx, mask);
   if (!refNorm) return null;
-  const resized = document.createElement('canvas');
-  resized.width = canonicalSize;
-  resized.height = canonicalSize;
-  resized.getContext('2d')!.drawImage(croppedQR, 0, 0, canonicalSize, canonicalSize);
+  let resized: HTMLCanvasElement;
+  if (stepDownscale) {
+    resized = downscaleHalving(croppedQR, canonicalSize);
+  } else {
+    resized = document.createElement('canvas');
+    resized.width = canonicalSize;
+    resized.height = canonicalSize;
+    resized.getContext('2d')!.drawImage(croppedQR, 0, 0, canonicalSize, canonicalSize);
+  }
   return eccAlignToReference(resized, refNorm, canonicalSize);
 }
 

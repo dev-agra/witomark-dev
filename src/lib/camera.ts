@@ -246,13 +246,14 @@ const QR_FOCUS_BANDS: QRFocusBand[] = [
   { min: 0.16, max: 0.21, tier: { feedPx: 3000, zoom: 3.4 } },
 ];
 
-// Secure QR (SQR) fingerprints — "Camera setting setup for SQR Fingerprints":
+// Secure QR (SQR) fingerprints — "Camera setup for SQR 2.0 Fingerprints":
 // same bands, but its own zoom and a size range per band. Zoom and feed size
 // are mandatory for SQR (the scanner shows "Device not supported" without them).
 export const SQR_CAMERA_BANDS: QRFocusBand[] = [
-  { min: 0.01, max: 0.11, tier: { feedPx: 1080, zoom: 4, sizeRange: { min: 470, ideal: 550, max: 600 } } },
-  { min: 0.11, max: 0.16, tier: { feedPx: 3000, zoom: 4, zoomIOS: 3, sizeRange: { min: 470, ideal: 550, max: 600 } } },
-  { min: 0.16, max: 0.21, tier: { feedPx: 3000, zoom: 4, sizeRange: { min: 470, ideal: 550, max: 600 } } },
+  // "Camera setup for SQR 2.0 Fingerprints" — the same values on Android and iOS.
+  { min: 0.01, max: 0.11, tier: { feedPx: 1080, zoom: 4, sizeRange: { min: 500, ideal: 550, max: 600 } } },
+  { min: 0.11, max: 0.16, tier: { feedPx: 3000, zoom: 8, sizeRange: { min: 1400, ideal: 1500, max: 1600 } } },
+  { min: 0.16, max: 0.21, tier: { feedPx: 3000, zoom: 8, sizeRange: { min: 1400, ideal: 1500, max: 1600 } } },
 ];
 
 export const selectCameraForQR = async (

@@ -90,6 +90,9 @@ export interface ScanConfig {
    */
   identifierFromText?: (text: string) => string | null;
   lockedMismatchText?: string;
+  /** Only score QR codes of this version (zxing-reported); others are skipped with `versionMismatchText`, so they don't use up frames. */
+  onlyVersion?: number;
+  versionMismatchText?: string;
   /**
    * WQR / WDM mode (WQR_API_Reference.md, WDM_API_Reference.md): the watermark
    * pattern lives on the server, so frames are not scored on the phone. Each
@@ -107,13 +110,15 @@ export interface ScanConfig {
   hybrid?: { evaluate: (d: HybridFrame) => { ber: number; measures: HybridMeasures; note?: string; failed?: boolean } };
 }
 
-/** Raw per-frame measurements of an SQR + Noise code (what the backend judges). */
+/** Raw per-frame measurements of an SQR code (what the backend judges). */
 export interface HybridMeasures {
-  /** Watermark BER (%), noise block excluded. */
+  /** Watermark BER (%) over the modules the page scores (SQR: the first 600 black modules). */
   wError: number;
   nError: number | null;
   nNCC: number | null;
   colorPresent: boolean | null;
+  /** SQR: average signed coefficient difference over the scored modules (see sqr-black.ts). */
+  avgDiff?: number;
 }
 
 /** Everything the page needs to score one frame of an SQR + Noise code. */
@@ -129,6 +134,8 @@ export interface HybridFrame {
   warp: number[] | undefined;
   modules: number;
   rho: number;
+  /** Aligned luma the bits were read from (modules*8 px square, row-major). */
+  yChannel: Float64Array;
 }
 
 /** One BER-scored frame — what the SQR auth request reports per frame. */
@@ -861,7 +868,7 @@ export function useWatermarkScanner(options: ScannerOptions = {}) {
 
   type Analysis =
     | { kind: 'fail'; reason: string; overlay?: [string, string, string?] }
-    | { kind: 'ber'; ber: number; best: DetectAttempt; gridSize: number; scanned: number[]; expected: number[]; cropped: HTMLCanvasElement }
+    | { kind: 'ber'; ber: number; best: DetectAttempt; gridSize: number; scanned: number[]; expected: number[]; cropped: HTMLCanvasElement; yChannel: Float64Array }
     | { kind: 'bits'; bits: string; best: DetectAttempt };
 
   /** Crop -> perspective -> align -> BER, given a decode in `source`'s coordinates. Shared by camera frames and uploads. */
@@ -961,7 +968,7 @@ export function useWatermarkScanner(options: ScannerOptions = {}) {
     let mismatches = 0;
     const len = Math.min(scannedBits.length, expectedBits.length);
     for (let i = 0; i < len; i++) if (scannedBits[i] !== expectedBits[i]) mismatches++;
-    return { kind: 'ber', ber: (mismatches / len) * 100, best, gridSize, scanned: scannedBits, expected: expectedBits, cropped: croppedQR };
+    return { kind: 'ber', ber: (mismatches / len) * 100, best, gridSize, scanned: scannedBits, expected: expectedBits, cropped: croppedQR, yChannel };
   };
 
   const describe = (best: DetectAttempt) => (optsRef.current.symbology === 'dm' ? `DM v${best.version}` : `v${best.version}`);
@@ -1023,14 +1030,16 @@ export function useWatermarkScanner(options: ScannerOptions = {}) {
       }
       let frameIdentifier = configRef.current.identifier;
       const { identifierFromText, lockedMismatchText } = configRef.current;
+      const { onlyVersion, versionMismatchText } = configRef.current;
       let reason = checkText ? checkText(result.data) : null;
+      if (!reason && onlyVersion && result.version !== onlyVersion) reason = versionMismatchText ?? `Version ${result.version ?? '?'} code — only version ${onlyVersion} is read`;
       if (!reason && identifierFromText) {
         const id = identifierFromText(result.data);
         if (!id) reason = lockedMismatchText ?? 'Unreadable code';
         else if (lockedIdentifierRef.current && id !== lockedIdentifierRef.current) reason = lockedMismatchText ?? 'Different code in view';
         else frameIdentifier = id;
       }
-      if (checkText || identifierFromText) {
+      if (checkText || identifierFromText || onlyVersion) {
         setTextError(reason);
         if (reason) {
           clearOverlay();
@@ -1111,7 +1120,7 @@ export function useWatermarkScanner(options: ScannerOptions = {}) {
       let measures: HybridMeasures | undefined;
       const { hybrid } = configRef.current;
       if (hybrid) {
-        const r = hybrid.evaluate({ text: result.data, identifier: frameIdentifier, scanned: a.scanned, expected: a.expected, cropped: a.cropped, warp: best.warp, modules: best.modules, rho: best.rho });
+        const r = hybrid.evaluate({ text: result.data, identifier: frameIdentifier, scanned: a.scanned, expected: a.expected, cropped: a.cropped, warp: best.warp, modules: best.modules, rho: best.rho, yChannel: a.yChannel });
         ber = r.ber;
         measures = r.measures;
         if (r.note) addDebugLog(r.note, r.failed ? 'warn' : 'info');
@@ -1211,6 +1220,7 @@ export function useWatermarkScanner(options: ScannerOptions = {}) {
       }
       if (!detResult) return { ok: false, message: `No ${markerName} found in the image.` };
       addDebugLog(`decoded "${detResult.data}" version=${detResult.version}${detResult.mirrored ? ' (mirrored)' : ''}`);
+      if (config.onlyVersion && detResult.version !== config.onlyVersion) return { ok: false, message: `Decoded "${detResult.data}" but it is a version ${detResult.version ?? '?'} QR — only version ${config.onlyVersion} is read.` };
 
       const a = await analyze(canvas, detResult, zxingMs, config.identifierFromText?.(detResult.data) ?? config.identifier);
       if (a.kind === 'fail') return { ok: false, message: `Decoded "${detResult.data}" but ${a.reason}.` };
