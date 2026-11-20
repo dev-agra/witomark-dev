@@ -5,7 +5,7 @@
 //
 //   /sqr/<8-char-SQR-ID> -> Details API -> landing -> "Scan Secure QR"
 //   -> camera + location -> version 5 / ECC H code, aligned at 296 px -> per frame:
-//   watermark BER over the first 600 black modules (bits from mulberry32(djb2(ID)))
+//   watermark BER over the first 600 black modules (bits from mulberry32(crc32(ID)))
 //   and the cyan check -> stop at the first frame passing both, or after 40 frames
 //   -> Auth API with every frame -> result card. Scoring: lib/sqr-black.ts.
 //
@@ -169,7 +169,7 @@ export default function SqrPage() {
       identifier: sqrId,
       thresholdPct: details.threshold,
       gridSize: null, // one bit per module: v5 = 37x37; only the first 600 black modules are scored
-      seedHash: "djb2",
+      seedHash: "crc32", // the production generator; verified on 8EiQwHl8 (0.0% BER). djb2 reads ~50%.
       onlyVersion: SQR_VERSION,
       versionMismatchText: "Not a valid Secure QR",
       hybrid: { evaluate: details.cyanCheck && !cyan ? makeSqrEvaluator(null, true) : makeSqrEvaluator(cyan) },

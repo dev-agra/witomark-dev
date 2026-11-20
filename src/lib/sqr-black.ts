@@ -3,10 +3,11 @@
 // The code is a version 5, ECC H QR (37x37 modules). Only its black modules carry
 // the watermark: one bit per module, read by the scanner from the module's 8x8 DCT
 // block at the 296 px alignment size ((3,1) vs (1,3)). Expected bits: mulberry32
-// seeded with djb2(fingerprint ID), one per module, row-major — the black module at
+// seeded with crc32(fingerprint ID), one per module, row-major — the black module at
 // (row, col) carries bits[row*37 + col]. The scanner already supplies both strings;
 // this file picks the black modules, scores the first 600 and checks the cyan box.
-// Verified on the backend's sample 1I4QL5YE (0.00% BER) in witomark-testing /qr-black-ber.
+// Verified on the staging code 8EiQwHl8 (0.0% BER with crc32; djb2 reads ~50%). The earlier POC sample
+// 1I4QL5YE used djb2 — production codes do not.
 //
 // Which modules are black: the decoded text re-encoded at v5/H with the code's own
 // mask (read from its format bits) — the printed code, not a guess from the photo.
