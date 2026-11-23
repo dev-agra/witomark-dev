@@ -191,9 +191,19 @@ export function readFormatInfo(canvas: HTMLCanvasElement, modules: number): { ec
  * identical input. `mask` (from readFormatInfo) overrides the library's own
  * mask choice so the reference matches whatever generator made the code.
  */
+// The SQR backend writes the whole text as ONE byte-mode segment. The `qrcode` library instead optimises into mixed
+// segments (e.g. byte + alphanumeric for ".../sqr/674DERBP"), which gives a different module pattern for the same text
+// (410 of 1369 modules for that code) and breaks alignment. Opt-in, so WQR/SDM keep the library's own choice.
+let byteModeReference = false;
+export function setByteModeReference(on: boolean) {
+  byteModeReference = on;
+  refNormCache.clear();
+}
+
 function buildReferenceQR(text: string, version: number, ecl: EccLevel, modules: number, mask: number | null): HTMLCanvasElement | null {
   try {
-    const qr = QRCode.create(text, mask === null ? { errorCorrectionLevel: ecl, version } : { errorCorrectionLevel: ecl, version, maskPattern: mask as QRCode.QRCodeMaskPattern });
+    const input = byteModeReference ? [{ data: new TextEncoder().encode(text), mode: 'byte' as const }] : text;
+    const qr = QRCode.create(input, mask === null ? { errorCorrectionLevel: ecl, version } : { errorCorrectionLevel: ecl, version, maskPattern: mask as QRCode.QRCodeMaskPattern });
     const { size, data } = qr.modules;
     if (size !== modules) return null;
     const canonicalSize = modules * BLOCK_PX;
@@ -233,7 +243,7 @@ export function setReferencePainter(p: RefPainter | null) {
 }
 
 function getRefNorm(text: string, version: number, modules: number, eclIdx: number, mask: number | null): Float32Array | null {
-  const key = `${text}|${version}|${eclIdx}|${mask ?? 'auto'}|${refPainter?.key ?? ''}`;
+  const key = `${text}|${version}|${eclIdx}|${mask ?? 'auto'}|${refPainter?.key ?? ''}|${byteModeReference ? 'byte' : 'opt'}`;
   if (refNormCache.has(key)) return refNormCache.get(key)!;
   if (refNormCache.size > 64) refNormCache.clear();
   const ref = buildReferenceQR(text, version, ECC_LEVELS[eclIdx], modules, mask);

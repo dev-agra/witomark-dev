@@ -41,7 +41,8 @@ function blackModules(text: string, cropped: HTMLCanvasElement): number[] | null
   if (!fmt) return null; // format bits unreadable on this frame: try the next one
   let out: number[] | null = null;
   try {
-    const qr = QRCode.create(text, { version: SQR_VERSION, errorCorrectionLevel: fmt.ecl, maskPattern: fmt.mask as QRCode.QRCodeMaskPattern });
+    // One byte-mode segment, like the backend's generator (the library's mixed-segment choice differs for some IDs).
+    const qr = QRCode.create([{ data: new TextEncoder().encode(text), mode: 'byte' }], { version: SQR_VERSION, errorCorrectionLevel: fmt.ecl, maskPattern: fmt.mask as QRCode.QRCodeMaskPattern });
     if (qr.modules.size === SQR_MODULES) {
       out = [];
       qr.modules.data.forEach((dark, i) => {

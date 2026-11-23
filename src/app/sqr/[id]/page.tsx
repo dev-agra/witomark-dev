@@ -18,7 +18,7 @@ import { useDebug } from "@/lib/debug-context";
 import { useLocationManager } from "@/hooks/useLocationManager";
 import { checkLocationPermission } from "@/utils/location";
 import { SQR_CAMERA_BANDS } from "@/lib/camera";
-import { DETECT_IDEAL_SIZE, DETECT_MAX_SIZE, DETECT_MIN_SIZE, setReferencePainter, setStepDownscale } from "@/lib/watermark-scan/core";
+import { DETECT_IDEAL_SIZE, DETECT_MAX_SIZE, DETECT_MIN_SIZE, setByteModeReference, setReferencePainter, setStepDownscale } from "@/lib/watermark-scan/core";
 import { useWatermarkScanner, type ScanSummary } from "@/lib/watermark-scan/useWatermarkScanner";
 import { cyanPainter, makeSqrEvaluator, SQR_VERSION } from "@/lib/sqr-black";
 import { dummyMetrics, getSqrDetails, postSqrAuth, type SqrFrameDetail, sqrIdFromText, SqrApiError, type SqrAuthResult, type SqrDetails } from "@/lib/sqr-api";
@@ -143,6 +143,7 @@ export default function SqrPage() {
       if (slowTimer.current) clearTimeout(slowTimer.current);
       setReferencePainter(null);
       setStepDownscale(false);
+      setByteModeReference(false);
     },
     [],
   );
@@ -165,6 +166,7 @@ export default function SqrPage() {
     if (details.cyanCheck && !cyan) addLog("[SQR] cyan check on but no usable cyanMark in details — frames will report colorPresent false");
     setReferencePainter(cyan ? cyanPainter(cyan) : null);
     setStepDownscale(true);
+    setByteModeReference(true);
     scanner.start({
       identifier: sqrId,
       thresholdPct: details.threshold,
