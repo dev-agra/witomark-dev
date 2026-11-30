@@ -113,6 +113,8 @@ export default function SqrPage() {
     onTierSizeRange: (r) => setQRSizeRange(r),
     centerZoneFraction: CENTER_ZONE_FRACTION,
     progressOverlay: true,
+    // Low-end phones: never enlarge the frame for zxing, shrink by averaging, retry a miss at QR ~300 px (detection only).
+    robustDetect: true,
     htmlGuide: true,
     onLog: isDebug ? (msg) => addLog(`[SQR] ${msg}`) : undefined,
   });

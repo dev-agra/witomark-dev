@@ -211,6 +211,12 @@ export interface ScannerOptions {
   centerZoneFraction?: number;
   /** In onComplete mode, show "Scanning... N%" (scored frames / maxBerFrames) with a progress bar. */
   progressOverlay?: boolean;
+  /**
+   * More robust QR finding for noisy low-end cameras (SQR). The frame is never enlarged for zxing and is shrunk by
+   * averaging; a frame where nothing is found is retried once on an averaged copy where the QR is ~300 px.
+   * Detection only gives corners and text; the watermark is still read from the full-res frame.
+   */
+  robustDetect?: boolean;
   /** Also forward every log line here (e.g. the app's shared debug panel). */
   onLog?: (msg: string) => void;
   /**
@@ -278,6 +284,7 @@ export function useWatermarkScanner(options: ScannerOptions = {}) {
     onLog: options.onLog,
     htmlGuide: options.htmlGuide,
     dmLayout: options.dmLayout,
+    robustDetect: options.robustDetect,
   };
   const tierSizeRef = useRef<SizeRange | null>(null);
   const sizeRange = (): SizeRange =>
@@ -301,6 +308,8 @@ export function useWatermarkScanner(options: ScannerOptions = {}) {
   const [guide, setGuide] = useState<ScanGuide | null>(null);
   const guideKeyRef = useRef('');
   const missedFramesRef = useRef(0);
+  /** robustDetect stats: frames found on the first pass, on the shrunk retry, and not found. */
+  const detectStatsRef = useRef({ first: 0, retry: 0, missed: 0 });
   const [cameraInitialising, setCameraInitialising] = useState(false);
   const [backCameras, setBackCameras] = useState<MediaDeviceInfo[]>([]);
   const [selectedDeviceId, setSelectedDeviceId] = useState<string | null>(null);
@@ -971,6 +980,27 @@ export function useWatermarkScanner(options: ScannerOptions = {}) {
     return { kind: 'ber', ber: (mismatches / len) * 100, best, gridSize, scanned: scannedBits, expected: expectedBits, cropped: croppedQR, yChannel };
   };
 
+  /** Shrink by averaging: exact 2x halvings (each a 2x2 box average) while still 2x+ too big, then one final resize. */
+  const shrinkAveraged = (src: HTMLCanvasElement, w: number, h: number): HTMLCanvasElement => {
+    let cur = src;
+    while (cur.width >= w * 2 && cur.height >= h * 2) {
+      const next = document.createElement('canvas');
+      next.width = Math.round(cur.width / 2);
+      next.height = Math.round(cur.height / 2);
+      next.getContext('2d')!.drawImage(cur, 0, 0, next.width, next.height);
+      cur = next;
+    }
+    if (cur.width === w && cur.height === h && cur !== src) return cur;
+    const out = document.createElement('canvas');
+    out.width = w;
+    out.height = h;
+    const c = out.getContext('2d', { willReadFrequently: true })!;
+    c.imageSmoothingEnabled = true;
+    c.imageSmoothingQuality = 'high';
+    c.drawImage(cur, 0, 0, w, h);
+    return out;
+  };
+
   const describe = (best: DetectAttempt) => (optsRef.current.symbology === 'dm' ? `DM v${best.version}` : `v${best.version}`);
 
   const processFrame = async () => {
@@ -994,7 +1024,11 @@ export function useWatermarkScanner(options: ScannerOptions = {}) {
       }
       ctx.drawImage(video, 0, 0);
 
-      const detScale = Math.min(ZXING_DETECTION_SIZE / video.videoWidth, ZXING_DETECTION_SIZE / video.videoHeight);
+      // robustDetect: never enlarge the frame for zxing (a square 1080 feed was being scaled UP to 1200, pushing the
+      // QR to ~670 px), and shrink by averaging instead of sampling (sampling keeps all the sensor noise).
+      const fitScale = Math.min(ZXING_DETECTION_SIZE / video.videoWidth, ZXING_DETECTION_SIZE / video.videoHeight);
+      const robust = !!optsRef.current.robustDetect;
+      const detScale = robust ? Math.min(1, fitScale) : fitScale;
       const detW = Math.round(video.videoWidth * detScale);
       const detH = Math.round(video.videoHeight * detScale);
       if (!detectionCanvasRef.current) detectionCanvasRef.current = document.createElement('canvas');
@@ -1005,11 +1039,32 @@ export function useWatermarkScanner(options: ScannerOptions = {}) {
         detectionContextRef.current = detCanvas.getContext('2d', { willReadFrequently: true });
       }
       if (!detectionContextRef.current) detectionContextRef.current = detCanvas.getContext('2d', { willReadFrequently: true });
-      detectionContextRef.current!.drawImage(video, 0, 0, detW, detH);
+      if (robust) detectionContextRef.current!.drawImage(shrinkAveraged(canvas, detW, detH), 0, 0);
+      else detectionContextRef.current!.drawImage(video, 0, 0, detW, detH);
       const smallImageData = detectionContextRef.current!.getImageData(0, 0, detW, detH);
 
       const tZxingStart = performance.now();
-      const detResult = await scanWithZxingWasm(smallImageData);
+      let detResult = await scanWithZxingWasm(smallImageData);
+      // robustDetect retry: an averaged (smoothed) copy where the QR is ~300 px, the size zxing finds noisy codes at.
+      // Bench, 160 low-end-style frames: before 107/160 found, with this 156/160 (~250 px was too small: 86/160).
+      let usedScale = detScale;
+      if (!detResult && robust && optsRef.current.symbology !== 'dm') {
+        const retryScale = Math.min(detScale, 310 / sizeRange().ideal);
+        if (retryScale < detScale * 0.9) {
+          const rw = Math.max(1, Math.round(video.videoWidth * retryScale)), rh = Math.max(1, Math.round(video.videoHeight * retryScale));
+          const rc = shrinkAveraged(canvas, rw, rh);
+          detResult = await scanWithZxingWasm(rc.getContext('2d', { willReadFrequently: true })!.getImageData(0, 0, rw, rh));
+          if (detResult) usedScale = retryScale;
+        }
+      }
+      if (robust) {
+        const st = detectStatsRef.current;
+        if (!detResult) st.missed++;
+        else if (usedScale === detScale) st.first++;
+        else st.retry++;
+        const total = st.first + st.retry + st.missed;
+        if (total % 25 === 0) addDebugLog(`detection: ${st.first + st.retry}/${total} frames found (${st.first} first pass, ${st.retry} on the shrunk retry, ${st.missed} not found)`);
+      }
       const zxingMs = performance.now() - tZxingStart;
       if (!shouldContinueRef.current) return;
       if (!detResult) {
@@ -1022,7 +1077,7 @@ export function useWatermarkScanner(options: ScannerOptions = {}) {
       }
 
       missedFramesRef.current = 0;
-      const result: QRScanResult = { ...detResult, cornerPoints: detResult.cornerPoints.map((p) => ({ x: p.x / detScale, y: p.y / detScale })) };
+      const result: QRScanResult = { ...detResult, cornerPoints: detResult.cornerPoints.map((p) => ({ x: p.x / usedScale, y: p.y / usedScale })) };
       const { acceptText, checkText } = configRef.current;
       if (acceptText && !acceptText(result.data)) {
         drawOverlay(`Different ${markerName} code — scan the one for this page`, '#ad3b00');
@@ -1257,6 +1312,7 @@ export function useWatermarkScanner(options: ScannerOptions = {}) {
     setTextError(null);
     idealResolutionRef.current = MIN_CAMERA_RESOLUTION;
     setStatus('scanning');
+    detectStatsRef.current = { first: 0, retry: 0, missed: 0 };
     addDebugLog(`=== starting scan (identifier="${config.identifier}" threshold=${config.thresholdPct}% grid=${config.gridSize ?? 'auto'}) ===`);
     openCVInit();
     zxingWasmInit();
