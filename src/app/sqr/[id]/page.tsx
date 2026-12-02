@@ -198,7 +198,9 @@ export default function SqrPage() {
   if (load.kind === "loading") return <LoadingScreen />;
   if (load.kind === "failed") return <LoadFailedScreen />;
 
-  const banner = load.kind === "not_found" ? STATUS_BANNER.NotFound : details && details.status !== "Active" ? STATUS_BANNER[details.status] ?? STATUS_BANNER.Inactive : null;
+  // Calibration codes scan like Active ones (as in the QR Fingerprint flow); the backend answers "recorded".
+  const scannable = details && (details.status === "Active" || details.status === "Calibration");
+  const banner = load.kind === "not_found" ? STATUS_BANNER.NotFound : details && !scannable ? STATUS_BANNER[details.status] ?? STATUS_BANNER.Inactive : null;
   return (
     <SecurePageShell company={company} logoOk={logoOk}>
       {banner ? (

@@ -9,7 +9,8 @@ import { baseURL } from '@/utils/constants';
 export const SQR_API_BASE_URL = baseURL;
 
 export type SqrStatus = 'Active' | 'Inactive' | 'Expired' | 'Calibration';
-export type SqrAuthResult = 'genuine' | 'counterfeit' | 'blurred';
+// 'recorded': the code is in Calibration status — the backend saved this scan as calibration values.
+export type SqrAuthResult = 'genuine' | 'counterfeit' | 'blurred' | 'recorded';
 
 export interface SqrCompany {
   name?: string;
@@ -145,7 +146,7 @@ export async function postSqrAuth(req: SqrAuthRequest): Promise<SqrAuthResponse>
   });
   if (!res.ok) throw new SqrApiError(`auth HTTP ${res.status}`, res.status);
   const body = await res.json();
-  if (!['genuine', 'counterfeit', 'blurred'].includes(body.auth_result)) {
+  if (!['genuine', 'counterfeit', 'blurred', 'recorded'].includes(body.auth_result)) {
     throw new SqrApiError(`unexpected auth_result ${JSON.stringify(body.auth_result)}`, res.status);
   }
   const ref = body.reference_id ?? body.ref_id ?? null;

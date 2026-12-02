@@ -34,6 +34,8 @@ export const COMMON_RESULT_UI = {
   genuine: { icon: "/Result Genuine.png", title: "Genuine Product", body: "Product verification successful" },
   counterfeit: { icon: "/Result Counterfeit.png", title: "Counterfeit Suspected", body: "This product might not be genuine" },
   blurred: { icon: "/Result Blur.png", title: "Blurry Scan Detected", body: "Hold still and scan again" },
+  // Calibration codes: same card as the QR Fingerprint flow's "recorded" result.
+  recorded: { icon: "/Result Recorded.png", title: "Values Recorded", body: "Calibration values recorded" },
   error: { icon: "/Result Error.png", title: "Something went wrong", body: "Please scan again" },
   network_error: { icon: "/Result Error.png", title: "Unstable Internet", body: "Please scan with better connection" },
 } satisfies Record<string, ResultUi>;
