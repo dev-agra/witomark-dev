@@ -11,7 +11,8 @@ export { SqrApiError as WqrApiError };
 
 export const WQR_API_BASE_URL = 'https://staging-api.witomark.com/api';
 
-export type WqrAuthResult = 'genuine' | 'counterfeit' | 'blurred' | 'companyMismatch';
+// 'recorded': a Calibration signature — the frames were saved, nothing judged (only when black_mask is sent).
+export type WqrAuthResult = 'genuine' | 'counterfeit' | 'blurred' | 'recorded' | 'companyMismatch';
 
 export interface WqrCompany {
   name: string;
@@ -36,8 +37,13 @@ export interface WqrSignature {
 
 export interface WqrAuthRequest {
   signature_id: string;
-  /** One 0/1 string per frame, each grid*grid long (the code's modules per side); all the same length. */
+  /** One 0/1 string per frame, each grid*grid long (the code's modules per side); all the same length. Max 100 frames. */
   bit_stream: string[];
+  /**
+   * One string per frame, same length as its bits: "1" = black module. The server scores only these
+   * (the watermark is in the black modules only), so the seed never leaves the backend.
+   */
+  black_mask: string[];
   /** Optional and only recorded (not matched against anything). Omitted when over the server's 255-character limit. */
   qr_text?: string;
   frame_details: Record<string, unknown>[];
@@ -45,9 +51,10 @@ export interface WqrAuthRequest {
   longitude: number | null;
 }
 
-/** The server returns only the verdict ({ "auth_result": ... }); product/registered no longer exist. */
 export interface WqrAuthResponse {
   result: WqrAuthResult;
+  /** Shown as "Ref ID" on the result screen. */
+  referenceId: string | null;
 }
 
 /** 410 means the signature is Inactive or Expired (both endpoints). */
@@ -105,10 +112,14 @@ export async function postWqrAuth(req: WqrAuthRequest): Promise<WqrAuthResponse>
     const body = await res.json().catch(() => ({}));
     throw new WqrGoneError(String(body?.error ?? 'signature is no longer active'));
   }
-  if (!res.ok) throw new SqrApiError(`auth HTTP ${res.status}`, res.status);
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new SqrApiError(`auth HTTP ${res.status}${err?.error ? `: ${err.error}` : ''}`, res.status);
+  }
   const body = await res.json();
-  if (!['genuine', 'counterfeit', 'blurred', 'companyMismatch'].includes(body.auth_result)) {
+  if (!['genuine', 'counterfeit', 'blurred', 'recorded', 'companyMismatch'].includes(body.auth_result)) {
     throw new SqrApiError(`unexpected auth_result ${JSON.stringify(body.auth_result)}`, res.status);
   }
-  return { result: body.auth_result as WqrAuthResult };
+  const ref = body.reference_id ?? null;
+  return { result: body.auth_result as WqrAuthResult, referenceId: ref === null ? null : String(ref) };
 }

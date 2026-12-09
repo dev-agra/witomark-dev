@@ -44,16 +44,28 @@ function coefficient(img: Float64Array, n: number, row0: number, col0: number, u
  * Returns grid*grid characters, "0" or "1" — one entry of bit_stream.
  */
 export function readWatermarkBits(luma: Float64Array, size: number, grid: number, pairs: number[][][]): string {
+  return readWatermark(luma, size, grid, pairs).bits;
+}
+
+/** Same read, also returning each module's summed coefficient difference (the bit is `score > 0`). */
+export function readWatermark(luma: Float64Array, size: number, grid: number, pairs: number[][][]): { bits: string; scores: Float64Array } {
   const n = grid * 8; // canonical_size
   const img = size === n ? luma : resizeAlignCorners(luma, size, n);
+  const scores = new Float64Array(grid * grid);
   let bits = '';
   for (let i = 0; i < grid * grid; i++) {
     const row0 = Math.floor(i / grid) * 8, col0 = (i % grid) * 8;
     let score = 0;
     for (const [[u1, v1], [u2, v2]] of pairs) score += coefficient(img, n, row0, col0, u1, v1) - coefficient(img, n, row0, col0, u2, v2);
+    scores[i] = score;
     bits += score > 0 ? '1' : '0';
   }
-  return bits;
+  return { bits, scores };
+}
+
+/** The sampled module grid (true = dark) as a black_mask string: "1" = black module, row-major. */
+export function gridToMask(grid: boolean[][]): string {
+  return grid.map((row) => row.map((dark) => (dark ? '1' : '0')).join('')).join('');
 }
 
 /** Grayscale (0..255) of a square canvas, at its own size, row-major. */

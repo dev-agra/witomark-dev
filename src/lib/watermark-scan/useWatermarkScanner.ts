@@ -34,7 +34,7 @@ import {
   type QRScanResult,
 } from './core';
 import { computeReferenceGrayNorm, eccAlignToReference } from '@/lib/ecc-align-js';
-import { canvasToLuma, qrModules, readWatermarkBits, renderQRGridAt, sampleQRGrid } from './core-wqr';
+import { canvasToLuma, gridToMask, qrModules, readWatermark, renderQRGridAt, sampleQRGrid } from './core-wqr';
 import {
   dmSymbolInfo,
   findCodeExtent,
@@ -147,6 +147,10 @@ export interface FrameRecord {
   timestamp: string;
   /** WQR mode only: the frame's watermark bit string ("0"/"1" x bit_count). `ber` is NaN there. */
   bits?: string;
+  /** WQR (QR) only: black_mask for this frame, "1" = black module, same length as `bits`. */
+  mask?: string;
+  /** WQR (QR) only: mean |coefficient difference| over the black modules. */
+  avgAbsDiff?: number;
   /** SQR + Noise: the raw checks (watermark/noise BER, NCC, cyan) behind `ber`. */
   measures?: HybridMeasures;
 }
@@ -799,7 +803,7 @@ export function useWatermarkScanner(options: ScannerOptions = {}) {
    * mask, data modules thresholded at their cell centre, and accepted only if
    * zxing decodes the rendered grid back to the same text. Cached per code.
    */
-  const wqrRefCache = useRef<Map<string, Float32Array>>(new Map());
+  const wqrRefCache = useRef<Map<string, { norm: Float32Array; mask: string }>>(new Map());
   /**
    * WDM: a Data Matrix with arbitrary text. The grid is the symbol's own module
    * count, taken from zxing's ECC200 size index (exact; the spec's clock-track
@@ -844,8 +848,8 @@ export function useWatermarkScanner(options: ScannerOptions = {}) {
     // Align at grid * 8 so the aligned frame is read as-is — no second resample between alignment and the DCT blocks.
     const canonicalSize = modules * BLOCK_PX;
     const key = `${result.data}|${v}|${ecl}|${fmt.mask}|${canonicalSize}`;
-    let refNorm = wqrRefCache.current.get(key);
-    if (!refNorm) {
+    let cached = wqrRefCache.current.get(key);
+    if (!cached) {
       const sampled = sampleQRGrid(croppedQR, v, ecl, fmt.mask);
       if (!sampled) {
         addDebugLog('QR grid sampling failed (low contrast between finder and background)', 'warn');
@@ -859,26 +863,27 @@ export function useWatermarkScanner(options: ScannerOptions = {}) {
       }
       const norm = computeReferenceGrayNorm(renderQRGridAt(sampled.grid, canonicalSize), canonicalSize);
       if (!norm) return null;
-      refNorm = norm;
-      wqrRefCache.current.set(key, norm);
+      // The same verified grid is the code's black-module map (black_mask): exact, not a per-frame luma guess.
+      cached = { norm, mask: gridToMask(sampled.grid) };
+      wqrRefCache.current.set(key, cached);
       addDebugLog(`WQR reference ready: v${v}/${ecl} mask ${fmt.mask}, ${modules}x${modules} modules at ${canonicalSize}px, contrast ${sampled.contrast.toFixed(0)}`, 'success');
     }
     const resized = document.createElement('canvas');
     resized.width = canonicalSize;
     resized.height = canonicalSize;
     resized.getContext('2d')!.drawImage(croppedQR, 0, 0, canonicalSize, canonicalSize);
-    const r = eccAlignToReference(resized, refNorm, canonicalSize);
+    const r = eccAlignToReference(resized, cached.norm, canonicalSize);
     if (r.usedFallback || r.rho === null) {
       addDebugLog(`align miss on v${v}/${ecl} (rho=${r.rho?.toFixed(3) ?? 'n/a'}) — next frame`, 'warn');
       return null;
     }
-    return { version: v, modules, ecl: ECC_LEVELS.indexOf(ecl), rho: r.rho, canonical: r.canvas };
+    return { version: v, modules, ecl: ECC_LEVELS.indexOf(ecl), rho: r.rho, canonical: r.canvas, blackMask: cached.mask };
   };
 
   type Analysis =
     | { kind: 'fail'; reason: string; overlay?: [string, string, string?] }
     | { kind: 'ber'; ber: number; best: DetectAttempt; gridSize: number; scanned: number[]; expected: number[]; cropped: HTMLCanvasElement; yChannel: Float64Array }
-    | { kind: 'bits'; bits: string; best: DetectAttempt };
+    | { kind: 'bits'; bits: string; best: DetectAttempt; mask?: string; avgAbsDiff?: number };
 
   /** Crop -> perspective -> align -> BER, given a decode in `source`'s coordinates. Shared by camera frames and uploads. */
   const analyze = async (source: HTMLCanvasElement, result: QRScanResult, zxingMs: number, identifier: string): Promise<Analysis> => {
@@ -952,7 +957,17 @@ export function useWatermarkScanner(options: ScannerOptions = {}) {
     if (wqr) {
       // Read the bits exactly as the API doc describes; the server scores them.
       const { luma, size } = canvasToLuma(best.canonical);
-      return { kind: 'bits', bits: readWatermarkBits(luma, size, best.modules, wqr.pairs), best };
+      const { bits, scores } = readWatermark(luma, size, best.modules, wqr.pairs);
+      const mask = best.blackMask && best.blackMask.length === bits.length ? best.blackMask : undefined;
+      // Mean |coefficient difference| over the black modules: how strongly the watermark reads (the signed
+      // avgDiff needs the reference bits, which stay on the server).
+      let avgAbsDiff: number | undefined;
+      if (mask) {
+        let sum = 0, n = 0;
+        for (let i = 0; i < mask.length; i++) if (mask[i] === '1') { sum += Math.abs(scores[i]); n++; }
+        avgAbsDiff = n ? Number((sum / n).toFixed(2)) : undefined;
+      }
+      return { kind: 'bits', bits, best, mask, avgAbsDiff };
     }
 
     // Watermark grid is independent of module count (generation's
@@ -1152,7 +1167,7 @@ export function useWatermarkScanner(options: ScannerOptions = {}) {
           lockedIdentifierRef.current = frameIdentifier;
           addDebugLog(`scan locked to code ${frameIdentifier.slice(0, 60)}`);
         }
-        frameRecordsRef.current.push({ ber: NaN, version: a.best.version, modules: a.best.modules, rho: a.best.rho, timestamp: new Date().toISOString(), bits: a.bits });
+        frameRecordsRef.current.push({ ber: NaN, version: a.best.version, modules: a.best.modules, rho: a.best.rho, timestamp: new Date().toISOString(), bits: a.bits, ...(a.mask ? { mask: a.mask } : {}), ...(a.avgAbsDiff !== undefined ? { avgAbsDiff: a.avgAbsDiff } : {}) });
         const frames = frameRecordsRef.current;
         setCollectedFrames(frames.length);
         addDebugLog(`WQR frame ${frames.length}/${maxBerFrames}: v${a.best.version} rho=${a.best.rho.toFixed(3)} ${a.bits.length} bits (${a.bits.split('1').length - 1} ones)`);

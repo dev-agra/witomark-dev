@@ -31,6 +31,8 @@ export interface DetectAttempt {
   canonical: HTMLCanvasElement;
   /** The ECC affine that produced `canonical` (QR path only). */
   warp?: number[];
+  /** WQR: the code's own module map sampled from the capture (verified by decoding it back), "1" = black, row-major. */
+  blackMask?: string;
 }
 
 export type LogFn = (msg: string, type?: 'info' | 'warn' | 'error' | 'success') => void;

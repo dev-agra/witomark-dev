@@ -6,11 +6,13 @@
 //   /wqr/<signature-ID> -> Signature Details API (grid sizes, coeff pairs,
 //   company) -> landing -> "Scan QR Code" -> camera + location -> each frame:
 //   read the QR, align it, read the watermark into a bit string (one bit per
-//   8x8 block at (grid*8) px, grid = the code's own module count) -> after 20 frames (or 10 s after the first)
-//   -> Authenticate API with the bit strings + the QR text -> result card.
+//   8x8 block at (grid*8) px, grid = the code's own module count) plus the code's
+//   black-module mask -> after 20 frames (or 10 s after the first)
+//   -> Authenticate API with bits + black_mask + the QR text -> result card.
 //
-// The pattern stays on the server, so the phone can't score frames: nothing
-// is decided here, and no scan can end early.
+// The watermark is in the black modules only (WQR_Frontend_Integration.md). The
+// pattern stays on the server, which scores each frame over the black modules
+// the phone reports: nothing is decided here, and no scan can end early.
 import React, { useEffect, useRef, useState } from "react";
 import { useParams } from "next/navigation";
 import { useDebug } from "@/lib/debug-context";
@@ -84,6 +86,7 @@ export default function WqrPage() {
   const [verifying, setVerifying] = useState(false);
   const [slowNetwork, setSlowNetwork] = useState(false);
   const [verdict, setVerdict] = useState<Verdict | null>(null);
+  const [referenceId, setReferenceId] = useState<string | null>(null);
   const [locationDenied, setLocationDenied] = useState(false);
   const slowTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -101,21 +104,34 @@ export default function WqrPage() {
       const bad = bit_stream.findIndex((b) => b.length !== want || /[^01]/.test(b));
       if (bad >= 0) throw new Error(`frame ${bad} has ${bit_stream[bad].length} bits, expected ${want}`);
       if (!sig.gridSizes.some((g) => g * g === want)) throw new Error(`${want} bits is not a supported grid (${sig.gridSizes.join("/")})`);
+      // Black-modules-only scoring needs a mask per frame (same length as its bits, at least one black module).
+      const black_mask = summary.frames.map((f) => f.mask ?? "");
+      const badMask = black_mask.findIndex((m, i) => m.length !== bit_stream[i].length || !m.includes("1"));
+      if (badMask >= 0) throw new Error(`frame ${badMask} has no usable black mask`);
       const loc = await location.ensure(addLog);
       const text = summary.identifier;
       const res = await postWqrAuth({
         signature_id: signatureId,
         bit_stream,
+        black_mask,
         qr_text: text.length <= MAX_QR_TEXT ? text : undefined,
-        frame_details: summary.frames.map((f, i) => ({ frame: i, timestamp: f.timestamp, rho: Number(f.rho.toFixed(3)), qr_version: f.version })),
+        frame_details: summary.frames.map((f, i) => ({
+          frame: i,
+          timestamp: f.timestamp,
+          rho: Number(f.rho.toFixed(3)),
+          qr_version: f.version,
+          ...(f.avgAbsDiff !== undefined ? { avgAbsDiff: f.avgAbsDiff } : {}),
+        })),
         latitude: loc?.latitude ?? null,
         longitude: loc?.longitude ?? null,
       });
-      addLog(`[WQR] ${summary.frames.length} frame(s) -> ${res.result}`);
+      addLog(`[WQR] ${summary.frames.length} frame(s), ${black_mask[0].split("1").length - 1} black modules -> ${res.result} (ref ${res.referenceId ?? "none"})`);
       setVerdict(res.result);
+      setReferenceId(res.referenceId);
     } catch (e) {
       addLog(`[WQR] auth failed: ${e instanceof Error ? e.message : String(e)}`);
       setVerdict(e instanceof WqrGoneError ? "signature_inactive" : e instanceof WqrApiError && e.status === null ? "network_error" : "error");
+      setReferenceId(null);
     } finally {
       if (slowTimer.current) clearTimeout(slowTimer.current);
       setVerifying(false);
@@ -173,6 +189,7 @@ export default function WqrPage() {
   const startScan = () => {
     if (!sig) return;
     setVerdict(null);
+    setReferenceId(null);
     setLocationDenied(false);
     setScreen("scan");
     setQRSizeRange({ min: DETECT_MIN_SIZE, ideal: DETECT_IDEAL_SIZE, max: DETECT_MAX_SIZE });
@@ -200,7 +217,7 @@ export default function WqrPage() {
   const company = sig?.company ?? null;
   const logoOk = load.kind === "ready" && load.logoOk;
   const notes: string[] = [];
-  if (sig?.status === "Calibration" && verdict && verdict !== "error" && verdict !== "network_error") notes.push("Test signature (calibration) — this result is for testing only.");
+  if (sig?.status === "Calibration" && verdict && verdict !== "error" && verdict !== "network_error" && verdict !== "recorded") notes.push("Test signature (calibration) — this result is for testing only.");
 
   return (
     <SecurePageShell company={company} logoOk={logoOk}>
@@ -220,6 +237,7 @@ export default function WqrPage() {
           ui={RESULT_UI[verdict]}
           product={null}
           notes={notes}
+          referenceId={referenceId}
           extra={verdict === "genuine" || verdict === "counterfeit" ? <CompanyContact company={company} /> : null}
           onScanAgain={startScan}
         />
