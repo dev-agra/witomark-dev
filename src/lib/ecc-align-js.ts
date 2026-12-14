@@ -191,6 +191,100 @@ function eccIterate(T_n: Float32Array, test: Float32Array, W: number, H: number,
   return { p: newP, rho, delta: Math.sqrt(d2) };
 }
 
+let warpBuf = new Float32Array(0);
+
+// Same step as eccIterate (warp, normalise, gradient, Gauss-Newton solve), but the sums are accumulated in one
+// pass over the image instead of filling ten full-size arrays per iteration. Used by the `fast` solve.
+function eccIterateFused(T: Float32Array, test: Float32Array, W: number, H: number, p: number[]): { p: number[]; rho: number; delta: number } | null {
+  const n = W * H;
+  if (warpBuf.length < n) warpBuf = new Float32Array(n);
+  const Iw = warpBuf;
+  const [p0, p1, p2, p3, p4, p5] = p;
+  const Wm1 = W - 1,
+    Hm1 = H - 1;
+  let sum = 0;
+  for (let y = 0; y < H; y++) {
+    const base = y * W;
+    const rx = p1 * y + p2,
+      ry = p4 * y + p5;
+    for (let x = 0; x < W; x++) {
+      const sx = p0 * x + rx,
+        sy = p3 * x + ry;
+      let v = 0;
+      if (sx >= 0 && sy >= 0 && sx < W && sy < H) {
+        const x0 = sx | 0,
+          y0 = sy | 0;
+        const x1 = x0 < Wm1 ? x0 + 1 : Wm1,
+          y1 = y0 < Hm1 ? y0 + 1 : Hm1;
+        const fx = sx - x0,
+          fy = sy - y0;
+        const ifx = 1 - fx,
+          ify = 1 - fy;
+        v = test[y0 * W + x0] * ifx * ify + test[y0 * W + x1] * fx * ify + test[y1 * W + x0] * ifx * fy + test[y1 * W + x1] * fx * fy;
+      }
+      Iw[base + x] = v;
+      sum += v;
+    }
+  }
+  const mean = sum / n;
+  let norm2 = 0;
+  for (let i = 0; i < n; i++) norm2 += (Iw[i] - mean) * (Iw[i] - mean);
+  const normI = Math.sqrt(norm2);
+  if (!(normI >= 1e-10)) return null;
+  const inv = 1 / normI;
+
+  // Jacobian columns are gx*x, gx*y, gx, gy*x, gy*y, gy. y is constant along a row, so each row only needs its
+  // x-moments; they are folded into the 6x6 sums with y at the end of the row.
+  const JJ = new Float64Array(36), // upper triangle of J'J
+    JtT = new Float64Array(6),
+    JtI = new Float64Array(6);
+  let rho = 0;
+  for (let y = 0; y < H; y++) {
+    const row = y * W;
+    const rowP = y < Hm1 ? row + W : row;
+    const rowM = y > 0 ? row - W : row;
+    let xx0 = 0, xx1 = 0, xx2 = 0, xy0 = 0, xy1 = 0, xy2 = 0, yy0 = 0, yy1 = 0, yy2 = 0;
+    let tx0 = 0, tx1 = 0, ty0 = 0, ty1 = 0, ix0 = 0, ix1 = 0, iy0 = 0, iy1 = 0;
+    for (let x = 0; x < W; x++) {
+      const i = row + x;
+      const gx = (Iw[x < Wm1 ? i + 1 : i] - Iw[x > 0 ? i - 1 : i]) * 0.5 * inv;
+      const gy = (Iw[rowP + x] - Iw[rowM + x]) * 0.5 * inv;
+      const im = (Iw[i] - mean) * inv;
+      const t = T[i];
+      const gxx = gx * gx, gxy = gx * gy, gyy = gy * gy;
+      xx0 += gxx; xx1 += gxx * x; xx2 += gxx * x * x;
+      xy0 += gxy; xy1 += gxy * x; xy2 += gxy * x * x;
+      yy0 += gyy; yy1 += gyy * x; yy2 += gyy * x * x;
+      tx0 += gx * t; tx1 += gx * t * x; ty0 += gy * t; ty1 += gy * t * x;
+      ix0 += gx * im; ix1 += gx * im * x; iy0 += gy * im; iy1 += gy * im * x;
+      rho += t * im;
+    }
+    const y2 = y * y;
+    JJ[0] += xx2; JJ[1] += xx1 * y; JJ[2] += xx1; JJ[3] += xy2; JJ[4] += xy1 * y; JJ[5] += xy1;
+    JJ[7] += xx0 * y2; JJ[8] += xx0 * y; JJ[9] += xy1 * y; JJ[10] += xy0 * y2; JJ[11] += xy0 * y;
+    JJ[14] += xx0; JJ[15] += xy1; JJ[16] += xy0 * y; JJ[17] += xy0;
+    JJ[21] += yy2; JJ[22] += yy1 * y; JJ[23] += yy1;
+    JJ[28] += yy0 * y2; JJ[29] += yy0 * y;
+    JJ[35] += yy0;
+    JtT[0] += tx1; JtT[1] += tx0 * y; JtT[2] += tx0; JtT[3] += ty1; JtT[4] += ty0 * y; JtT[5] += ty0;
+    JtI[0] += ix1; JtI[1] += ix0 * y; JtI[2] += ix0; JtI[3] += iy1; JtI[4] += iy0 * y; JtI[5] += iy0;
+  }
+
+  const Hmat: number[][] = [];
+  const rhs: number[] = [];
+  for (let k = 0; k < 6; k++) {
+    const r: number[] = [];
+    for (let l = 0; l < 6; l++) r.push((k <= l ? JJ[k * 6 + l] : JJ[l * 6 + k]) - JtI[k] * JtI[l]);
+    Hmat.push(r);
+    rhs.push(JtT[k] - rho * JtI[k]);
+  }
+  const dp = eccSolve(Hmat, rhs);
+  if (!dp) return null;
+  let d2 = 0;
+  for (let k = 0; k < 6; k++) d2 += dp[k] * dp[k];
+  return { p: p.map((v, k) => v + dp[k]), rho, delta: Math.sqrt(d2) };
+}
+
 function eccGrayToCanvas(gray: Float32Array, W: number, H: number): HTMLCanvasElement {
   const out = document.createElement("canvas");
   out.width = W;
@@ -256,22 +350,38 @@ export function eccWarpScaled(oriented: HTMLCanvasElement, p: number[], size: nu
 // trust whatever comes out, reject a negative-determinant result and fall
 // back to the pre-ECC `oriented` frame — matching the pattern the ported-from
 // TS page already uses for other ECC failure modes (e.g. singular solver).
-export function eccAlignToReference(oriented: HTMLCanvasElement, refGrayNorm: Float32Array, size: number): EccAlignResult {
+//
+// `fast` (SQR): the same solve, but it also stops once the correlation has stopped improving — on a noisy frame the
+// parameter step never gets under EPS, so the plain solve always runs all 50 iterations there. This is OpenCV
+// findTransformECC's own stop rule (|rho - last_rho| < eps, modules/video/src/ecc.cpp). The solve can also bounce
+// between two warps for good (seen on ~1/3 of test frames); that is caught by comparing with the warp two steps ago, on
+// odd iterations only, so it ends on the same one of the two as the plain solve (which stops at iteration index 49).
+export function eccAlignToReference(oriented: HTMLCanvasElement, refGrayNorm: Float32Array, size: number, fast = false): EccAlignResult {
   const testG = eccCanvasToGray(oriented, size, size);
   let p = [1, 0, 0, 0, 1, 0];
   let rho: number | null = null;
   const MAX_ITER = 50,
-    EPS = 1e-3;
+    EPS = 1e-3,
+    RHO_EPS = 1e-4;
+  let pBefore: number[] | null = null; // the warp two iterations ago
+  const iterate = fast ? eccIterateFused : eccIterate;
 
   for (let iter = 0; iter < MAX_ITER; iter++) {
-    const res = eccIterate(refGrayNorm, testG, size, size, p);
+    const res = iterate(refGrayNorm, testG, size, size, p);
     if (!res) {
       console.warn("[ECC-JS] solver singular at iter", iter);
+      if (fast) rho = null; // the last step left the image: don't accept it on the previous step's correlation
       break;
     }
+    const gain = Math.abs(res.rho - (rho ?? Infinity));
+    const back = pBefore;
+    pBefore = p;
     p = res.p;
     rho = res.rho;
     if (res.delta < EPS && iter > 1) break;
+    if (!fast || iter <= 1) continue;
+    if (gain < RHO_EPS) break;
+    if (iter % 2 === 1 && back && Math.hypot(...p.map((v, k) => v - back[k])) < EPS) break;
   }
 
   // Healthy convergence on a clean digital code sits around rho 0.89-0.94; a

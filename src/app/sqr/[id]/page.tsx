@@ -18,7 +18,7 @@ import { useDebug } from "@/lib/debug-context";
 import { useLocationManager } from "@/hooks/useLocationManager";
 import { checkLocationPermission } from "@/utils/location";
 import { SQR_CAMERA_BANDS } from "@/lib/camera";
-import { DETECT_IDEAL_SIZE, DETECT_MAX_SIZE, DETECT_MIN_SIZE, setByteModeReference, setReferencePainter, setStepDownscale } from "@/lib/watermark-scan/core";
+import { DETECT_IDEAL_SIZE, DETECT_MAX_SIZE, DETECT_MIN_SIZE, setByteModeReference, setFastPath, setReferencePainter, setStepDownscale } from "@/lib/watermark-scan/core";
 import { useWatermarkScanner, type ScanSummary } from "@/lib/watermark-scan/useWatermarkScanner";
 import { cyanPainter, makeSqrEvaluator, SQR_VERSION } from "@/lib/sqr-black";
 import { dummyMetrics, getSqrDetails, postSqrAuth, type SqrFrameDetail, sqrIdFromText, SqrApiError, type SqrAuthResult, type SqrDetails } from "@/lib/sqr-api";
@@ -37,6 +37,17 @@ import {
 } from "@/components/SecureScanUI";
 
 const MAX_FRAMES = 40;
+/**
+ * Speed path (see ScannerOptions.fast and core's setFastPath). `?fast=0` / `?fast=1` on the link overrides it for one
+ * visit, to compare both on the same phone; set this to false to switch everyone back to the previous scanner.
+ */
+const FAST_SCAN_DEFAULT = true;
+
+function fastScanEnabled(): boolean {
+  if (typeof window === "undefined") return FAST_SCAN_DEFAULT;
+  const v = new URLSearchParams(window.location.search).get("fast");
+  return v === "0" ? false : v === "1" ? true : FAST_SCAN_DEFAULT;
+}
 
 type Verdict = SqrAuthResult | "error" | "network_error";
 type Load =
@@ -57,6 +68,7 @@ export default function SqrPage() {
   const sqrId = String(params.id ?? "");
   const { isDebug, addLog, qrSizeRange, setQRSizeRange } = useDebug();
   const location = useLocationManager();
+  const [fast] = useState(fastScanEnabled);
 
   const [load, setLoad] = useState<Load>({ kind: "loading" });
   const [screen, setScreen] = useState<Screen>("landing");
@@ -115,6 +127,7 @@ export default function SqrPage() {
     progressOverlay: true,
     // Low-end phones: never enlarge the frame for zxing, shrink by averaging, retry a miss at QR ~300 px (detection only).
     robustDetect: true,
+    fast,
     htmlGuide: true,
     onLog: isDebug ? (msg) => addLog(`[SQR] ${msg}`) : undefined,
   });
@@ -146,6 +159,7 @@ export default function SqrPage() {
       setReferencePainter(null);
       setStepDownscale(false);
       setByteModeReference(false);
+      setFastPath(false);
     },
     [],
   );
@@ -169,6 +183,8 @@ export default function SqrPage() {
     setReferencePainter(cyan ? cyanPainter(cyan) : null);
     setStepDownscale(true);
     setByteModeReference(true);
+    setFastPath(fast);
+    addLog(`[SQR] fast scan ${fast ? "on" : "off"}`);
     scanner.start({
       identifier: sqrId,
       thresholdPct: details.threshold,

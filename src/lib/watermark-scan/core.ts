@@ -89,12 +89,45 @@ export function seedToBits(seed: string, bitCount: number, hash: SeedHash = 'djb
 // Single pair (3,1)/(1,3), confirmed from the generation tool's own UI.
 const DEFAULT_COEFF_PAIR: FingerprintLevel = { name: 'watermark', coeff1: { u: 3, v: 1 }, coeff2: { u: 1, v: 3 } };
 
+// Opt-in speed path (SQR turns it on): early-stopping alignment and only the two DCT coefficients that are used.
+// Same scoring rules; the other flows keep the original code.
+let fastPath = false;
+export function setFastPath(on: boolean) {
+  fastPath = on;
+}
+
+const COS1 = Array.from({ length: 8 }, (_, x) => Math.cos(((2 * x + 1) * 1 * Math.PI) / 16));
+const COS3 = Array.from({ length: 8 }, (_, x) => Math.cos(((2 * x + 1) * 3 * Math.PI) / 16));
+
+/** F(3,1) - F(1,3) per 8x8 block without the other 62 coefficients. Same order of operations as dct8x8, so the values are identical. */
+export function coeffDiffsFast(yChannel: Float64Array, canonicalSize: number): number[] {
+  const n = canonicalSize / 8;
+  const out: number[] = new Array(n * n);
+  for (let br = 0; br < n; br++) {
+    for (let bc = 0; bc < n; bc++) {
+      let f31 = 0, f13 = 0;
+      for (let y = 0; y < 8; y++) {
+        const row = (br * 8 + y) * canonicalSize + bc * 8;
+        for (let x = 0; x < 8; x++) {
+          const v = yChannel[row + x];
+          f31 += v * COS3[y] * COS1[x];
+          f13 += v * COS1[y] * COS3[x];
+        }
+      }
+      out[br * n + bc] = 0.25 * f31 - 0.25 * f13;
+    }
+  }
+  return out;
+}
+
 export function extractBits(yChannel: Float64Array, canonicalSize: number): number[] {
+  if (fastPath) return coeffDiffsFast(yChannel, canonicalSize).map((d) => (d > 0 ? 1 : 0));
   return extractLevelBitsSized(yChannel, DEFAULT_COEFF_PAIR, canonicalSize);
 }
 
 /** F(3,1) - F(1,3) per 8x8 block (row-major), same DCT as extractBits; > 0 reads as bit 1. */
 export function coeffDiffs(yChannel: Float64Array, canonicalSize: number): number[] {
+  if (fastPath) return coeffDiffsFast(yChannel, canonicalSize);
   const n = canonicalSize / 8;
   const out: number[] = new Array(n * n);
   const block = makeBlock();
@@ -295,7 +328,7 @@ export function evalCandidate(croppedQR: HTMLCanvasElement, text: string, versio
     resized.height = canonicalSize;
     resized.getContext('2d')!.drawImage(croppedQR, 0, 0, canonicalSize, canonicalSize);
   }
-  return eccAlignToReference(resized, refNorm, canonicalSize);
+  return eccAlignToReference(resized, refNorm, canonicalSize, fastPath);
 }
 
 /**

@@ -13,6 +13,7 @@
 import { useEffect, useRef, useState } from 'react';
 import type { QRScannerResult } from '@/types/scanner';
 import { applyPerspectiveCorrection } from '@/lib/qr-processing';
+import { warpQuadToSquare } from './warp';
 import { canvasToYChannel } from '@/lib/dct-fingerprint';
 import { selectCameraForQR, type QRCameraTier, type QRFocusBand } from '@/lib/camera';
 import { drawGuideMessage } from '@/lib/scanner-ui';
@@ -221,6 +222,12 @@ export interface ScannerOptions {
    * Detection only gives corners and text; the watermark is still read from the full-res frame.
    */
   robustDetect?: boolean;
+  /**
+   * Speed path (SQR): perspective correction in plain JS (no opencv.js download), zxing's WASM is started
+   * when the page opens instead of on the first camera frame, and per-frame logs are only published when `technicalOverlay` or `onLog` is on. Detection, gates and
+   * scoring rules are unchanged. The page turns on the matching maths with core's setFastPath().
+   */
+  fast?: boolean;
   /** Also forward every log line here (e.g. the app's shared debug panel). */
   onLog?: (msg: string) => void;
   /**
@@ -289,6 +296,7 @@ export function useWatermarkScanner(options: ScannerOptions = {}) {
     htmlGuide: options.htmlGuide,
     dmLayout: options.dmLayout,
     robustDetect: options.robustDetect,
+    fast: options.fast,
   };
   const tierSizeRef = useRef<SizeRange | null>(null);
   const sizeRange = (): SizeRange =>
@@ -338,6 +346,7 @@ export function useWatermarkScanner(options: ScannerOptions = {}) {
   const idealResolutionRef = useRef(MIN_CAMERA_RESOLUTION);
   const openCVLoadedRef = useRef(false);
   const zxingWasmLib = useRef<typeof window.ZXingWASM | null>(null);
+  const zxingLoadingRef = useRef(false);
   const expectedBitsCache = useRef<Map<string, number[]>>(new Map());
   // identifierFromText mode: the code this scan is locked to.
   const lockedIdentifierRef = useRef<string | null>(null);
@@ -356,6 +365,8 @@ export function useWatermarkScanner(options: ScannerOptions = {}) {
   const addDebugLog = (msg: string, type: DebugLogEntry['type'] = 'info') => {
     const time = new Date().toLocaleTimeString('en-US', { hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit' });
     debugLogRef.current = [...debugLogRef.current.slice(-49), { time, msg, type }];
+    // fast: every log re-renders the page and writes to the console; on a slow phone that is time taken from scanning.
+    if (optsRef.current.fast && !optsRef.current.technicalOverlay && !optsRef.current.onLog && type !== 'error') return;
     setDebugLogs([...debugLogRef.current]);
     optsRef.current.onLog?.(msg);
     if (type === 'error') console.error(msg);
@@ -376,6 +387,7 @@ export function useWatermarkScanner(options: ScannerOptions = {}) {
   };
 
   const openCVInit = () => {
+    if (optsRef.current.fast) return; // warpQuadToSquare does its job
     if (openCVLoadedRef.current) return;
     openCVLoadedRef.current = true;
     // Only perspective correction needs OpenCV; ECC alignment is pure JS.
@@ -392,18 +404,27 @@ export function useWatermarkScanner(options: ScannerOptions = {}) {
       zxingWasmLib.current = window.ZXingWASM;
       return;
     }
+    // Already loading since the page opened: a second copy would start a second WASM instance.
+    if (optsRef.current.fast && zxingLoadingRef.current) return;
+    zxingLoadingRef.current = true;
     const script = document.createElement('script');
     script.src = 'https://cdn.jsdelivr.net/npm/zxing-wasm@1.2.11/dist/iife/full/index.js';
     script.async = true;
     script.onload = () => {
+      zxingLoadingRef.current = false;
       if (window.ZXingWASM) {
         window.ZXingWASM.setZXingModuleOverrides({
           locateFile: (path: string) => `https://cdn.jsdelivr.net/npm/zxing-wasm@1.2.11/dist/full/${path}`,
         });
         zxingWasmLib.current = window.ZXingWASM;
+        // The WASM itself is only fetched and compiled on the first decode: do that now, not on the first camera frame.
+        if (optsRef.current.fast) void scanWithZxingWasm(new ImageData(64, 64));
       }
     };
-    script.onerror = () => addDebugLog('Failed to load zxing-wasm from CDN', 'error');
+    script.onerror = () => {
+      zxingLoadingRef.current = false; // the next start() tries again
+      addDebugLog('Failed to load zxing-wasm from CDN', 'error');
+    };
     document.body.appendChild(script);
   };
 
@@ -887,7 +908,8 @@ export function useWatermarkScanner(options: ScannerOptions = {}) {
 
   /** Crop -> perspective -> align -> BER, given a decode in `source`'s coordinates. Shared by camera frames and uploads. */
   const analyze = async (source: HTMLCanvasElement, result: QRScanResult, zxingMs: number, identifier: string): Promise<Analysis> => {
-    if (!(window as any).cv || !(window as any).cv.getPerspectiveTransform) {
+    const { fast } = optsRef.current;
+    if (!fast && (!(window as any).cv || !(window as any).cv.getPerspectiveTransform)) {
       return { kind: 'fail', reason: 'OpenCV still loading', overlay: ['Loading image processing…', '#037a3f', 'Getting ready…'] };
     }
     let pts = result.cornerPoints;
@@ -913,9 +935,10 @@ export function useWatermarkScanner(options: ScannerOptions = {}) {
 
     const scannerResult: QRScannerResult = { data: result.data, cornerPoints: pts.map((p) => ({ x: p.x - cropX, y: p.y - cropY })) };
     const tPerspStart = performance.now();
-    let croppedQR = applyPerspectiveCorrection(cropCanvas, scannerResult);
+    let croppedQR = fast ? warpQuadToSquare(cropCanvas, scannerResult.cornerPoints) : applyPerspectiveCorrection(cropCanvas, scannerResult);
     const perspMs = performance.now() - tPerspStart;
     cropCanvas.remove();
+    if (fast) cropCanvas.width = 0; // free the pixels now; iOS is slow to reclaim canvas memory
     if (!croppedQR) {
       addDebugLog(`perspective correction failed (${perspMs.toFixed(0)}ms, zxing ${zxingMs.toFixed(0)}ms)`, 'warn');
       return { kind: 'fail', reason: 'perspective correction failed', overlay: ['Hold steady…', '#037a3f'] };
@@ -1280,7 +1303,7 @@ export function useWatermarkScanner(options: ScannerOptions = {}) {
       let detResult: QRScanResult | null = null;
       let zxingMs = 0;
       for (let i = 0; i < 40 && !detResult; i++) {
-        if (zxingWasmLib.current && (window as any).cv?.getPerspectiveTransform) {
+        if (zxingWasmLib.current && (optsRef.current.fast || (window as any).cv?.getPerspectiveTransform)) {
           const t0 = performance.now();
           detResult = await scanWithZxingWasm(imageData);
           zxingMs = performance.now() - t0;
