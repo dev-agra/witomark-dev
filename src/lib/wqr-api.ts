@@ -1,15 +1,15 @@
 // WQR (Watermarked QR) Signature Details + Authenticate APIs — see
 // WQR_API_Reference.md. Both endpoints are public (no auth header).
 //
-// WQR uses the STAGING backend directly, on purpose, until it ships to
-// production (the endpoints are only documented for staging). When it does,
-// switch WQR_API_BASE_URL to `baseURL` from utils/constants like lib/sqr-api.ts.
+// WQR uses the app-wide env-driven `baseURL` (prod by default, staging-api on
+// the staging deployment via NEXT_PUBLIC_API_BASE_URL), like lib/sqr-api.ts.
 
 import { request, SqrApiError } from '@/lib/sqr-api';
+import { baseURL } from '@/utils/constants';
 
 export { SqrApiError as WqrApiError };
 
-export const WQR_API_BASE_URL = 'https://staging-api.witomark.com/api';
+export const WQR_API_BASE_URL = baseURL;
 
 // 'recorded': a Calibration signature — the frames were saved, nothing judged (only when black_mask is sent).
 export type WqrAuthResult = 'genuine' | 'counterfeit' | 'blurred' | 'recorded' | 'companyMismatch';
