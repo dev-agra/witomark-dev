@@ -382,13 +382,13 @@ function ResultCard({ ui, product }: { ui: ResultUi; product: SecureProduct | nu
         <div className="border-t border-gray-200">
           {product.image && !imageFailed && (
             // eslint-disable-next-line @next/next/no-img-element -- remote product image, any host
-            <img src={product.image} alt={product.name ?? "Product"} className="w-full aspect-[4/3] object-cover" onError={() => setImageFailed(true)} />
+            <img src={product.image} alt={product.name ?? "Product"} className="block w-full h-auto max-h-[75vw] object-contain" onError={() => setImageFailed(true)} />
           )}
           {(product.name || description) && (
             <div className="px-4 py-3">
               {product.name && <p className="text-body font-bold text-black">{product.name}</p>}
               {description && (
-                <p ref={descRef} className={`text-ref text-black mt-1 ${expanded ? "" : "line-clamp-3"}`}>
+                <p ref={descRef} className={`text-ref text-black mt-1 whitespace-pre-line ${expanded ? "" : "line-clamp-3"}`}>
                   {description}
                 </p>
               )}
