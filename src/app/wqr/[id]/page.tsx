@@ -41,7 +41,9 @@ import {
 
 const FRAMES = 20; // most frames in one scan; the server may stop it sooner with 'genuine'
 const MAX_SCAN_MS = 10_000; // after the first frame: close the scan rather than wait for all 20
-const GROUP = 3; // frames per mid-scan request; frames that pile up while one is in flight go in the next
+// Like SQR: each frame goes to the server as soon as it is read, so the scan stops on the first good one.
+// One request at a time; frames read while one is in flight go together in the next.
+const GROUP = 1;
 const MAX_QR_TEXT = 255; // server limit; longer text is left out (exact-match is useless truncated)
 
 type Verdict = WqrAuthResult | "error" | "network_error" | "signature_inactive";
