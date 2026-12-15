@@ -34,6 +34,8 @@ export interface WqrSignature {
   gridSizes: number[];
   /** [[u1,v1],[u2,v2]] pairs; one today. u = row (vertical) frequency, v = column. */
   coeffPairs: number[][][];
+  /** The signature's seed: reference bits = mulberry32(djb2(seed)), grid*grid draws. null if the server didn't send one. */
+  seed: string | null;
   company: WqrCompany | null;
 }
 
@@ -103,6 +105,7 @@ export async function getWqrSignature(signatureId: string): Promise<WqrSignature
     threshold: Number.isFinite(threshold) ? threshold : NaN,
     gridSizes,
     coeffPairs: parsePairs(b.coeff_pairs),
+    seed: typeof b.seed === 'string' && b.seed ? b.seed : null,
     company: b.company
       ? { name: String(b.company.name ?? ''), logo: b.company.logo || null, website: b.company.website || null, email: b.company.email || null }
       : null,
