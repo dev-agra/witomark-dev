@@ -13,6 +13,8 @@ export const WQR_API_BASE_URL = baseURL;
 
 // 'recorded': a Calibration signature — the frames were saved, nothing judged (only when black_mask is sent).
 export type WqrAuthResult = 'genuine' | 'counterfeit' | 'blurred' | 'recorded' | 'companyMismatch';
+/** Grouped scan (WQR_Grouped_Scan_Frontend.md): 'continue' = no frame passed yet, send the next group. Never on final. */
+export type WqrGroupResult = WqrAuthResult | 'continue';
 
 export interface WqrCompany {
   name: string;
@@ -37,6 +39,10 @@ export interface WqrSignature {
 
 export interface WqrAuthRequest {
   signature_id: string;
+  /** Grouped scan: one id for the whole scan, the same in every group (1-64 chars). */
+  scan_id?: string;
+  /** Grouped scan: true on the closing group; the server then judges every frame of the scan. */
+  final?: boolean;
   /** One 0/1 string per frame, each grid*grid long (the code's modules per side); all the same length. Max 100 frames. */
   bit_stream: string[];
   /**
@@ -47,12 +53,13 @@ export interface WqrAuthRequest {
   /** Optional and only recorded (not matched against anything). Omitted when over the server's 255-character limit. */
   qr_text?: string;
   frame_details: Record<string, unknown>[];
-  latitude: number | null;
-  longitude: number | null;
+  /** Left out when unknown: in a grouped scan the server keeps the first value it gets. */
+  latitude?: number | null;
+  longitude?: number | null;
 }
 
 export interface WqrAuthResponse {
-  result: WqrAuthResult;
+  result: WqrGroupResult;
   /** Shown as "Ref ID" on the result screen. */
   referenceId: string | null;
 }
@@ -117,9 +124,10 @@ export async function postWqrAuth(req: WqrAuthRequest): Promise<WqrAuthResponse>
     throw new SqrApiError(`auth HTTP ${res.status}${err?.error ? `: ${err.error}` : ''}`, res.status);
   }
   const body = await res.json();
-  if (!['genuine', 'counterfeit', 'blurred', 'recorded', 'companyMismatch'].includes(body.auth_result)) {
+  if (!['genuine', 'counterfeit', 'blurred', 'recorded', 'companyMismatch', 'continue'].includes(body.auth_result)) {
     throw new SqrApiError(`unexpected auth_result ${JSON.stringify(body.auth_result)}`, res.status);
   }
   const ref = body.reference_id ?? null;
-  return { result: body.auth_result as WqrAuthResult, referenceId: ref === null ? null : String(ref) };
+  if (body.auth_result === 'continue' && req.final) throw new SqrApiError('server answered continue to the final group', res.status);
+  return { result: body.auth_result as WqrGroupResult, referenceId: ref === null ? null : String(ref) };
 }

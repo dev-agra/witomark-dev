@@ -198,6 +198,11 @@ export interface ScannerOptions {
    * `maxBerFrames` is reached — instead of going to 'genuine'.
    */
   onComplete?: (summary: ScanSummary) => void;
+  /**
+   * WQR / WDM: called with each collected bit-string frame as it comes in, with the code's text, so the page
+   * can send frames while the scan is still running (WQR grouped scan). The scan itself is unchanged.
+   */
+  onFrame?: (frame: FrameRecord, index: number, text: string) => void;
   /** Override the QR size gate (px of the code's side in the camera frame). Default 500/550/600. */
   sizeRange?: SizeRange;
   /**
@@ -287,6 +292,7 @@ export function useWatermarkScanner(options: ScannerOptions = {}) {
     symbology: options.symbology ?? 'qr',
     maxBerFrames: options.maxBerFrames ?? Infinity,
     onComplete: options.onComplete,
+    onFrame: options.onFrame,
     sizeRange: options.sizeRange,
     cameraBands: options.cameraBands,
     onTierSizeRange: options.onTierSizeRange,
@@ -1193,6 +1199,7 @@ export function useWatermarkScanner(options: ScannerOptions = {}) {
         frameRecordsRef.current.push({ ber: NaN, version: a.best.version, modules: a.best.modules, rho: a.best.rho, timestamp: new Date().toISOString(), bits: a.bits, ...(a.mask ? { mask: a.mask } : {}), ...(a.avgAbsDiff !== undefined ? { avgAbsDiff: a.avgAbsDiff } : {}) });
         const frames = frameRecordsRef.current;
         setCollectedFrames(frames.length);
+        optsRef.current.onFrame?.(frames[frames.length - 1], frames.length - 1, frameIdentifier);
         addDebugLog(`WQR frame ${frames.length}/${maxBerFrames}: v${a.best.version} rho=${a.best.rho.toFixed(3)} ${a.bits.length} bits (${a.bits.split('1').length - 1} ones)`);
         if (frames.length >= maxBerFrames && onComplete) {
           addDebugLog(`scan complete after ${frames.length} frame(s)`, 'success');

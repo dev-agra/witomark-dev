@@ -7,20 +7,23 @@
 //   company) -> landing -> "Scan QR Code" -> camera + location -> each frame:
 //   read the QR, align it, read the watermark into a bit string (one bit per
 //   8x8 block at (grid*8) px, grid = the code's own module count) plus the code's
-//   black-module mask -> after 20 frames (or 10 s after the first)
-//   -> Authenticate API with bits + black_mask + the QR text -> result card.
+//   black-module mask -> Authenticate API in small groups while the camera runs
+//   (WQR_Grouped_Scan_Frontend.md): one scan_id per scan, final=false per group;
+//   'genuine' stops the scan at once, 'continue' keeps going. After 20 frames
+//   (or 10 s after the first) the rest goes with final=true and the server
+//   judges every frame of the scan -> result card.
 //
 // The watermark is in the black modules only (WQR_Frontend_Integration.md). The
 // pattern stays on the server, which scores each frame over the black modules
-// the phone reports: nothing is decided here, and no scan can end early.
+// the phone reports: nothing is decided here.
 import React, { useEffect, useRef, useState } from "react";
 import { useParams } from "next/navigation";
 import { useDebug } from "@/lib/debug-context";
 import { useLocationManager } from "@/hooks/useLocationManager";
 import { checkLocationPermission } from "@/utils/location";
 import { DETECT_IDEAL_SIZE, DETECT_MAX_SIZE, DETECT_MIN_SIZE } from "@/lib/watermark-scan/core";
-import { useWatermarkScanner, type ScanSummary } from "@/lib/watermark-scan/useWatermarkScanner";
-import { getWqrSignature, postWqrAuth, WqrApiError, WqrGoneError, type WqrAuthResult, type WqrSignature } from "@/lib/wqr-api";
+import { useWatermarkScanner, type FrameRecord } from "@/lib/watermark-scan/useWatermarkScanner";
+import { getWqrSignature, postWqrAuth, WqrApiError, WqrGoneError, type WqrAuthResponse, type WqrAuthResult, type WqrSignature } from "@/lib/wqr-api";
 import {
   CENTER_ZONE_FRACTION,
   COMMON_RESULT_UI,
@@ -36,28 +39,9 @@ import {
   type ResultUi,
 } from "@/components/SecureScanUI";
 
-/** Company details from the signature call (website / email), shown under the verdict. */
-function CompanyContact({ company }: { company: WqrSignature["company"] }) {
-  if (!company || (!company.website && !company.email)) return null;
-  return (
-    <div className="border border-gray-200 rounded-xl bg-white px-4 py-3">
-      {company.name && <p className="text-body font-bold text-black">{company.name}</p>}
-      {company.website && (
-        <a href={company.website} target="_blank" rel="noopener noreferrer" className="block text-ref text-[#02BC5F] mt-1 break-all">
-          {company.website.replace(/^https?:\/\//, "")}
-        </a>
-      )}
-      {company.email && (
-        <a href={`mailto:${company.email}`} className="block text-ref text-[#02BC5F] mt-0.5 break-all">
-          {company.email}
-        </a>
-      )}
-    </div>
-  );
-}
-
-const FRAMES = 20; // spec: 5-20 frames per request
-const MAX_SCAN_MS = 10_000; // after the first frame: send what we have rather than wait for all 20
+const FRAMES = 20; // most frames in one scan; the server may stop it sooner with 'genuine'
+const MAX_SCAN_MS = 10_000; // after the first frame: close the scan rather than wait for all 20
+const GROUP = 3; // frames per mid-scan request; frames that pile up while one is in flight go in the next
 const MAX_QR_TEXT = 255; // server limit; longer text is left out (exact-match is useless truncated)
 
 type Verdict = WqrAuthResult | "error" | "network_error" | "signature_inactive";
@@ -92,59 +76,138 @@ export default function WqrPage() {
 
   const sig = load.kind === "ready" ? load.sig : null;
 
-  const onComplete = async (summary: ScanSummary) => {
-    if (!sig) return;
+  // One grouped scan. A new scan (or a stopped one) gets a new object, so late answers for an old scan are ignored.
+  type Run = { id: string; frames: FrameRecord[]; text: string; sent: number; busy: boolean; ended: boolean; done: boolean };
+  const runRef = useRef<Run | null>(null);
+
+  const newScanId = () =>
+    typeof crypto !== "undefined" && "randomUUID" in crypto
+      ? crypto.randomUUID()
+      : `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 12)}`;
+
+  /** Bits, mask and details for frames [from, to) of the run — checked here so a bad frame fails loudly, not as a silent 400. */
+  const body = (run: Run, from: number, to: number, final: boolean) => {
+    if (!sig) throw new Error("no signature");
+    const frames = run.frames.slice(from, to);
+    const bit_stream = frames.map((f) => f.bits ?? "");
+    const want = run.frames[0]?.bits?.length ?? 0;
+    const bad = bit_stream.findIndex((b) => b.length !== want || /[^01]/.test(b));
+    if (bad >= 0) throw new Error(`frame ${from + bad} has ${bit_stream[bad].length} bits, expected ${want}`);
+    if (!sig.gridSizes.some((g) => g * g === want)) throw new Error(`${want} bits is not a supported grid (${sig.gridSizes.join("/")})`);
+    const black_mask = frames.map((f) => f.mask ?? "");
+    const badMask = black_mask.findIndex((m, i) => m.length !== bit_stream[i].length || !m.includes("1"));
+    if (badMask >= 0) throw new Error(`frame ${from + badMask} has no usable black mask`);
+    const loc = location.current();
+    return {
+      signature_id: signatureId,
+      scan_id: run.id,
+      final,
+      bit_stream,
+      black_mask,
+      qr_text: run.text && run.text.length <= MAX_QR_TEXT ? run.text : undefined,
+      frame_details: frames.map((f, i) => ({
+        frame: from + i,
+        timestamp: f.timestamp,
+        rho: Number(f.rho.toFixed(3)),
+        qr_version: f.version,
+        ...(f.avgAbsDiff !== undefined ? { avgAbsDiff: f.avgAbsDiff } : {}),
+      })),
+      // Left out until known: the server keeps the first location it gets for the scan.
+      ...(loc ? { latitude: loc.latitude, longitude: loc.longitude } : {}),
+    };
+  };
+
+  const showResult = (run: Run, v: Verdict, ref: string | null) => {
+    if (runRef.current !== run || run.done) return;
+    run.done = true;
+    scanner.stop();
+    if (slowTimer.current) clearTimeout(slowTimer.current);
+    setVerifying(false);
+    setSlowNetwork(false);
+    setVerdict(v);
+    setReferenceId(ref);
+    setScreen("result");
+  };
+
+  const failVerdict = (e: unknown): Verdict =>
+    e instanceof WqrGoneError ? "signature_inactive" : e instanceof WqrApiError && e.status === null ? "network_error" : "error";
+
+  /** Send the next mid-scan group if there is one and nothing is in flight; close the scan once it has ended. */
+  const pump = async (run: Run) => {
+    if (run.busy || run.done || runRef.current !== run) return;
+    if (run.ended) return void closeScan(run);
+    const to = Math.min(run.frames.length, run.sent + 100);
+    if (to - run.sent < GROUP) return;
+    const from = run.sent;
+    run.busy = true;
+    let res: WqrAuthResponse | null = null;
+    try {
+      res = await postWqrAuth(body(run, from, to, false));
+      run.sent = to;
+      addLog(`[WQR] group ${from}-${to - 1} -> ${res.result}${res.referenceId ? ` (ref ${res.referenceId})` : ""}`);
+    } catch (e) {
+      addLog(`[WQR] group ${from}-${to - 1} failed: ${e instanceof Error ? e.message : String(e)}`);
+      // A dropped connection mid-scan: keep the frames and try them again with the next new frame, or in the closing
+      // request if the scan has ended meanwhile (not straight away, which would spin while offline).
+      if (!(e instanceof WqrApiError && e.status === null)) return showResult(run, failVerdict(e), null);
+    } finally {
+      run.busy = false;
+    }
+    if (!res) {
+      if (run.ended) void pump(run);
+      return;
+    }
+    // Anything but 'continue' is a verdict (genuine / companyMismatch now, or the same answer for a scan that already ended).
+    if (res.result !== "continue") return showResult(run, res.result, res.referenceId);
+    void pump(run);
+  };
+
+  /** The scan ran out (20 frames or the time cap): send what is left with final=true and show the server's verdict. */
+  const closeScan = async (run: Run) => {
+    if (run.busy || run.done || runRef.current !== run) return;
+    run.busy = true;
     setVerifying(true);
     setSlowNetwork(false);
     slowTimer.current = setTimeout(() => setSlowNetwork(true), SLOW_NETWORK_MS);
     try {
-      const bit_stream = summary.frames.map((f) => f.bits ?? "");
-      // The server needs one grid*grid length per request, a supported grid, and only 0/1 — fail loudly here instead of a silent 400.
-      const want = bit_stream[0]?.length ?? 0;
-      const bad = bit_stream.findIndex((b) => b.length !== want || /[^01]/.test(b));
-      if (bad >= 0) throw new Error(`frame ${bad} has ${bit_stream[bad].length} bits, expected ${want}`);
-      if (!sig.gridSizes.some((g) => g * g === want)) throw new Error(`${want} bits is not a supported grid (${sig.gridSizes.join("/")})`);
-      // Black-modules-only scoring needs a mask per frame (same length as its bits, at least one black module).
-      const black_mask = summary.frames.map((f) => f.mask ?? "");
-      const badMask = black_mask.findIndex((m, i) => m.length !== bit_stream[i].length || !m.includes("1"));
-      if (badMask >= 0) throw new Error(`frame ${badMask} has no usable black mask`);
-      const loc = await location.ensure(addLog);
-      const text = summary.identifier;
-      const res = await postWqrAuth({
-        signature_id: signatureId,
-        bit_stream,
-        black_mask,
-        qr_text: text.length <= MAX_QR_TEXT ? text : undefined,
-        frame_details: summary.frames.map((f, i) => ({
-          frame: i,
-          timestamp: f.timestamp,
-          rho: Number(f.rho.toFixed(3)),
-          qr_version: f.version,
-          ...(f.avgAbsDiff !== undefined ? { avgAbsDiff: f.avgAbsDiff } : {}),
-        })),
-        latitude: loc?.latitude ?? null,
-        longitude: loc?.longitude ?? null,
-      });
-      addLog(`[WQR] ${summary.frames.length} frame(s), ${black_mask[0].split("1").length - 1} black modules -> ${res.result} (ref ${res.referenceId ?? "none"})`);
-      setVerdict(res.result);
-      setReferenceId(res.referenceId);
+      await location.ensure(addLog); // last chance to attach a location to the record
+      // The closing request needs a frame: if every frame is already sent, resend the last one (adds one frame to the judgement).
+      const from = run.sent < run.frames.length ? run.sent : run.frames.length - 1;
+      const to = Math.min(run.frames.length, from + 100);
+      const res = await postWqrAuth(body(run, from, to, true));
+      run.sent = to;
+      addLog(`[WQR] closing group ${from}-${to - 1} (${run.frames.length} frame(s) in all) -> ${res.result} (ref ${res.referenceId ?? "none"})`);
+      showResult(run, res.result === "continue" ? "error" : res.result, res.referenceId);
     } catch (e) {
       addLog(`[WQR] auth failed: ${e instanceof Error ? e.message : String(e)}`);
-      setVerdict(e instanceof WqrGoneError ? "signature_inactive" : e instanceof WqrApiError && e.status === null ? "network_error" : "error");
-      setReferenceId(null);
+      showResult(run, failVerdict(e), null);
     } finally {
-      if (slowTimer.current) clearTimeout(slowTimer.current);
-      setVerifying(false);
-      setSlowNetwork(false);
-      setScreen("result");
+      run.busy = false;
     }
+  };
+
+  const onFrame = (frame: FrameRecord, _index: number, text: string) => {
+    const run = runRef.current;
+    if (!run || run.done || run.ended) return;
+    run.frames.push(frame);
+    if (!run.text) run.text = text;
+    void pump(run);
+  };
+
+  const onScanEnd = () => {
+    const run = runRef.current;
+    if (!run || run.done) return;
+    run.ended = true;
+    setVerifying(true);
+    void pump(run); // closes now, or as soon as the group in flight answers 'continue'
   };
 
   const scanner = useWatermarkScanner({
     maxAttempts: Infinity,
     technicalOverlay: isDebug,
     maxBerFrames: FRAMES,
-    onComplete: (s) => void onComplete(s),
+    onFrame,
+    onComplete: onScanEnd,
     sizeRange: isDebug ? qrSizeRange : undefined,
     centerZoneFraction: CENTER_ZONE_FRACTION,
     progressOverlay: true,
@@ -191,6 +254,8 @@ export default function WqrPage() {
     setVerdict(null);
     setReferenceId(null);
     setLocationDenied(false);
+    setVerifying(false);
+    runRef.current = { id: newScanId(), frames: [], text: "", sent: 0, busy: false, ended: false, done: false };
     setScreen("scan");
     setQRSizeRange({ min: DETECT_MIN_SIZE, ideal: DETECT_IDEAL_SIZE, max: DETECT_MAX_SIZE });
     location.prefetch(addLog);
@@ -205,6 +270,7 @@ export default function WqrPage() {
     });
     checkLocationPermission().then((ok) => {
       if (!ok) {
+        runRef.current = null;
         scanner.stop();
         setLocationDenied(true);
       }
@@ -238,7 +304,6 @@ export default function WqrPage() {
           product={null}
           notes={notes}
           referenceId={referenceId}
-          extra={verdict === "genuine" || verdict === "counterfeit" ? <CompanyContact company={company} /> : null}
           onScanAgain={startScan}
         />
       ) : (
