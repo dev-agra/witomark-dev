@@ -49,6 +49,18 @@ function fastScanEnabled(): boolean {
   return v === "0" ? false : v === "1" ? true : FAST_SCAN_DEFAULT;
 }
 
+/**
+ * Auto-zoom: when the code is too big or too small in the frame, zoom the camera to the ideal size instead of asking the user to
+ * move the phone back and forth. `?autozoom=0` / `?autozoom=1` on the link overrides it for one visit.
+ */
+const AUTO_ZOOM_DEFAULT = true;
+
+function autoZoomEnabled(): boolean {
+  if (typeof window === "undefined") return AUTO_ZOOM_DEFAULT;
+  const v = new URLSearchParams(window.location.search).get("autozoom");
+  return v === "0" ? false : v === "1" ? true : AUTO_ZOOM_DEFAULT;
+}
+
 type Verdict = SqrAuthResult | "error" | "network_error";
 type Load =
   | { kind: "loading" }
@@ -69,6 +81,7 @@ export default function SqrPage() {
   const { isDebug, addLog, qrSizeRange, setQRSizeRange } = useDebug();
   const location = useLocationManager();
   const [fast] = useState(fastScanEnabled);
+  const [autoZoom] = useState(autoZoomEnabled);
 
   const [load, setLoad] = useState<Load>({ kind: "loading" });
   const [screen, setScreen] = useState<Screen>("landing");
@@ -128,6 +141,7 @@ export default function SqrPage() {
     // Low-end phones: never enlarge the frame for zxing, shrink by averaging, retry a miss at QR ~300 px (detection only).
     robustDetect: true,
     fast,
+    autoZoom,
     htmlGuide: true,
     onLog: isDebug ? (msg) => addLog(`[SQR] ${msg}`) : undefined,
   });

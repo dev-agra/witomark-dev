@@ -214,6 +214,12 @@ export interface ScannerOptions {
   /** Called with the selected band's size range, so a debug panel can show what is in force. */
   onTierSizeRange?: (range: SizeRange) => void;
   /**
+   * Instead of asking the user to move the phone ("Move closer" / "Move back") when the code is outside the size gate,
+   * change the camera zoom so the code lands on the band's ideal size. The phone stays at a distance where it focuses
+   * well. Only within [0.6x, 2.5x] of the band's zoom and the lens's own range; outside that the guides show as before.
+   */
+  autoZoom?: boolean;
+  /**
    * Require the code's centre to sit inside the middle `fraction` of the frame
    * (a square, as a fraction of the shorter side) before analysing — shows
    * "Center the QR code" otherwise. Off by default.
@@ -303,6 +309,7 @@ export function useWatermarkScanner(options: ScannerOptions = {}) {
     dmLayout: options.dmLayout,
     robustDetect: options.robustDetect,
     fast: options.fast,
+    autoZoom: options.autoZoom,
   };
   const tierSizeRef = useRef<SizeRange | null>(null);
   const sizeRange = (): SizeRange =>
@@ -340,6 +347,11 @@ export function useWatermarkScanner(options: ScannerOptions = {}) {
   const detectionContextRef = useRef<CanvasRenderingContext2D | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const trackRef = useRef<MediaStreamTrack | null>(null);
+  const zoomNowRef = useRef(0);
+  const zoomLimitsRef = useRef({ min: 1, max: 1 });
+  const lastZoomAtRef = useRef(0);
+  const zoomBaseRef = useRef(0);
+  const sizeVoteRef = useRef({ side: 0, n: 0 });
   const animationFrameId = useRef<number | null>(null);
   const processingRef = useRef(false);
   const shouldContinueRef = useRef(false);
@@ -489,12 +501,17 @@ export function useWatermarkScanner(options: ScannerOptions = {}) {
     setCameraResolutionTooLow(false);
     setCameraInitialising(true);
     try {
-      const initial = await navigator.mediaDevices.getUserMedia({
-        video: { facingMode: 'environment', width: { ideal: idealResolutionRef.current }, height: { ideal: idealResolutionRef.current } },
-      });
-      const allDevices = await navigator.mediaDevices.enumerateDevices();
-      const backCameras = allDevices.filter((d) => d.kind === 'videoinput' && d.label.toLowerCase().includes('back'));
-      initial.getTracks().forEach((t) => t.stop());
+      const backOf = (all: MediaDeviceInfo[]) => all.filter((d) => d.kind === 'videoinput' && d.label.toLowerCase().includes('back'));
+      // Camera labels are readable only once the site has camera permission. When they already are (repeat scans), skip the
+      // extra open-and-close of the camera that exists just to get permission.
+      let backCameras = backOf(await navigator.mediaDevices.enumerateDevices());
+      if (backCameras.length === 0) {
+        const initial = await navigator.mediaDevices.getUserMedia({
+          video: { facingMode: 'environment', width: { ideal: idealResolutionRef.current }, height: { ideal: idealResolutionRef.current } },
+        });
+        backCameras = backOf(await navigator.mediaDevices.enumerateDevices());
+        initial.getTracks().forEach((t) => t.stop());
+      }
       setBackCameras(backCameras);
 
       const result = await selectCameraForQR(
@@ -560,6 +577,11 @@ export function useWatermarkScanner(options: ScannerOptions = {}) {
         }
         setZoomLevel(applied);
         setZoomRange({ min: capabilities.zoom?.min ?? 1, max: maxZoom });
+        zoomNowRef.current = applied;
+        zoomBaseRef.current = applied;
+        sizeVoteRef.current = { side: 0, n: 0 };
+        zoomLimitsRef.current = { min: Math.max(capabilities.zoom?.min ?? 1, tier.zoom * 0.6), max: Math.min(maxZoom, tier.zoom * 2.5) };
+        lastZoomAtRef.current = 0;
       }
 
       const focusModes: string[] = capabilities.focusMode || [];
@@ -1114,6 +1136,20 @@ export function useWatermarkScanner(options: ScannerOptions = {}) {
       if (!detResult) {
         // Code gone for ~0.6s (3 frames at 200ms) — drop the stale guide.
         missedFramesRef.current++;
+        if (optsRef.current.autoZoom && missedFramesRef.current >= 10 && zoomBaseRef.current > 0 && Math.abs(zoomNowRef.current - zoomBaseRef.current) > 0.01 && trackRef.current) {
+          // Code lost for ~2 s after an auto-zoom step: go back to the band's own zoom and start over.
+          try {
+            await trackRef.current.applyConstraints({ advanced: [{ zoom: zoomBaseRef.current }] } as any);
+            zoomNowRef.current = zoomBaseRef.current;
+            lastZoomAtRef.current = Date.now();
+            sizeVoteRef.current = { side: 0, n: 0 };
+            setZoomLevel(zoomBaseRef.current);
+            addDebugLog(`auto-zoom: code lost, back to ${zoomBaseRef.current.toFixed(2)}x`, 'warn');
+          } catch (e) {
+            console.error('auto-zoom reset failed:', e);
+          }
+          missedFramesRef.current = 0;
+        }
         if (optsRef.current.htmlGuide && missedFramesRef.current >= 3) setGuideIfChanged(null);
         if (zxingMs > 150) addDebugLog(`zxing decode took ${zxingMs.toFixed(0)}ms (no ${markerName} found)`, 'warn');
         drawOverlay('Searching…', '#037a3f', 'Scanning…');
@@ -1154,6 +1190,37 @@ export function useWatermarkScanner(options: ScannerOptions = {}) {
           Math.hypot(pts[0].x - pts[3].x, pts[0].y - pts[3].y)) /
         4;
       const gate = sizeRange();
+      if (optsRef.current.autoZoom && (avgSide < gate.min || avgSide > gate.max) && zoomNowRef.current > 0 && trackRef.current) {
+        // Let the previous zoom step settle (the next frames still show the old zoom) before judging the size again.
+        if (Date.now() - lastZoomAtRef.current < 450) return;
+        // A size is trusted only when two frames in a row agree, and a reading that would need a huge zoom jump (a partial
+        // or false detection) is ignored, so one bad frame can't throw the code out of view.
+        const vote = sizeVoteRef.current;
+        if (vote.side > 0 && Math.abs(avgSide - vote.side) / vote.side < 0.06) vote.n++;
+        else { vote.side = avgSide; vote.n = 1; }
+        const factor = gate.ideal / avgSide;
+        // A small correction (within 30%) is acted on at once; a bigger one needs two agreeing frames first.
+        const plausible = factor > 0.7 && factor < 1.3;
+        if ((plausible || vote.n >= 2) && factor > 0.6 && factor < 1.7) {
+          const { min: zMin, max: zMax } = zoomLimitsRef.current;
+          const target = Math.min(zMax, Math.max(zMin, zoomNowRef.current * factor));
+          if (Math.abs(target - zoomNowRef.current) / zoomNowRef.current > 0.02) {
+            try {
+              await trackRef.current.applyConstraints({ advanced: [{ zoom: target }] } as any);
+              zoomNowRef.current = target;
+              lastZoomAtRef.current = Date.now();
+              vote.n = 0;
+              setZoomLevel(target);
+              addDebugLog(`auto-zoom: code ${Math.round(avgSide)}px, wanted ~${gate.ideal}px -> zoom ${target.toFixed(2)}x`);
+              return;
+            } catch (e) {
+              console.error('auto-zoom failed:', e);
+            }
+          }
+        } else if (vote.n < 2) {
+          return;
+        }
+      }
       if (avgSide < gate.min) {
         showPositionGuide('Move closer', '#3b14b8');
         return;

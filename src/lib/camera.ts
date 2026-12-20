@@ -34,10 +34,29 @@ export function zoomForFocusDistance(
   return 2; // <0.10 — close-focus, default 2x
 }
 
+// A lens's focus range and zoom range do not change between visits, and reading them means opening that camera (~0.4 s on a
+// phone). Remember the numbers selection uses for 30 days, per device id (ids are stable per site). The camera that is finally
+// opened is still checked for its zoom, so a stale entry cannot select a lens that cannot do the job.
+const CAPS_CACHE_KEY = "wm_cam_caps_v1";
+const CAPS_CACHE_TTL_MS = 30 * 24 * 3600 * 1000;
+type CachedCaps = { t: number; focusDistance?: { min?: number; max?: number }; zoom?: { min?: number; max?: number } };
+
+function readCapsCache(): Record<string, CachedCaps> {
+  try {
+    return JSON.parse(localStorage.getItem(CAPS_CACHE_KEY) || "{}") as Record<string, CachedCaps>;
+  } catch {
+    return {};
+  }
+}
+
 export const fetchCameraCapabilities = async (
   deviceId: string,
   label: string,
 ): Promise<CameraCapabilityResult> => {
+  const cached = readCapsCache()[deviceId];
+  if (cached && Date.now() - cached.t < CAPS_CACHE_TTL_MS && cached.focusDistance?.min !== undefined) {
+    return { deviceId, label, capabilities: { focusDistance: cached.focusDistance, zoom: cached.zoom } as unknown as MediaTrackCapabilities };
+  }
   try {
     // Use a low resolution for the probe — capabilities are reported identically
     // regardless of stream resolution, and a 640×480 stream negotiates much
@@ -53,6 +72,16 @@ export const fetchCameraCapabilities = async (
     const capabilities = track.getCapabilities();
     track.stop();
     stream.getTracks().forEach((t) => t.stop());
+    try {
+      const caps = capabilities as unknown as { focusDistance?: { min?: number; max?: number }; zoom?: { min?: number; max?: number } };
+      if (caps.focusDistance?.min !== undefined) {
+        const all = readCapsCache();
+        all[deviceId] = { t: Date.now(), focusDistance: { min: caps.focusDistance.min, max: caps.focusDistance.max }, zoom: caps.zoom ? { min: caps.zoom.min, max: caps.zoom.max } : undefined };
+        localStorage.setItem(CAPS_CACHE_KEY, JSON.stringify(all));
+      }
+    } catch {
+      // storage full or blocked: just skip the cache
+    }
     return { deviceId, label, capabilities };
   } catch (error) {
     const msg = error instanceof Error ? error.message : String(error);
