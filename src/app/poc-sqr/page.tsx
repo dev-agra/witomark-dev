@@ -31,6 +31,12 @@ const FRAMES = 10; // short demo cap -- there's no local pass/fail check (no exp
 const GRID_SIZE = 37; // SQR v5-H module count
 const COEFF_PAIRS = [[[3, 1], [1, 3]]];
 
+/** Any device's displayed code can be scanned by any other -- each only reads whichever ID it actually sees. */
+function pocIdFromText(text: string): string | null {
+  const m = text.match(/\/sqr\/([A-Za-z0-9_-]{8})\/?$/);
+  return m ? m[1] : null;
+}
+
 type Verdict = PocAuthResult | "error" | "network_error";
 type Screen = "landing" | "scan" | "result";
 
@@ -62,12 +68,16 @@ export default function PocSqrPage() {
     setSlowNetwork(false);
     const slowTimer = setTimeout(() => setSlowNetwork(true), SLOW_NETWORK_MS);
     try {
+      // Authenticate against whichever code the camera actually saw -- not necessarily this
+      // device's own generated code (the point is scanning a code shown on another device).
+      const scannedId = pocIdFromText(summary.identifier);
+      if (!scannedId) throw new Error(`couldn't read a PoC code ID from "${summary.identifier}"`);
       const bit_stream = summary.frames.map((f) => f.bits ?? "");
       const black_mask = summary.frames.map((f) => f.mask ?? "");
       const bad = bit_stream.findIndex((b, i) => !b || !black_mask[i] || black_mask[i].length !== b.length);
       if (bad >= 0) throw new Error(`frame ${bad} has no usable bits/mask`);
-      addLog(`[SQR-PoC] ${bit_stream.length} frame(s) captured, sending to ${load.code.fingerprint_id}`);
-      const res = await authenticatePoc(load.code.fingerprint_id, bit_stream, black_mask);
+      addLog(`[SQR-PoC] ${bit_stream.length} frame(s) captured, sending to ${scannedId}`);
+      const res = await authenticatePoc(scannedId, bit_stream, black_mask);
       setVerdict(res.auth_result);
     } catch (e) {
       addLog(`[SQR-PoC] auth failed: ${e instanceof Error ? e.message : String(e)}`);
@@ -104,7 +114,7 @@ export default function PocSqrPage() {
       wqr: { gridSizes: [GRID_SIZE], pairs: COEFF_PAIRS },
       identifierFromText: (text) => text,
       lockedMismatchText: "Different QR code in view — scan one code at a time",
-      checkText: (text) => (text.includes(load.code.fingerprint_id) ? null : "Not this demo code"),
+      checkText: (text) => (pocIdFromText(text) ? null : "Not a SQR v2 PoC demo code"),
     });
   };
 
