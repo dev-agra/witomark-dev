@@ -31,9 +31,11 @@ const FRAMES = 10; // short demo cap -- there's no local pass/fail check (no exp
 const GRID_SIZE = 37; // SQR v5-H module count
 const COEFF_PAIRS = [[[3, 1], [1, 3]]];
 
-/** Any device's displayed code can be scanned by any other -- each only reads whichever ID it actually sees. */
+/** Any device's displayed code can be scanned by any other -- each only reads whichever ID it actually sees.
+ *  Matches both the current embedded URL shape (.../poc-sqr/<id>, a real page) and the older
+ *  placeholder-domain shape (.../sqr/<id>) from codes generated before that changed. */
 function pocIdFromText(text: string): string | null {
-  const m = text.match(/\/sqr\/([A-Za-z0-9_-]{8})\/?$/);
+  const m = text.match(/\/(?:poc-sqr|sqr)\/([A-Za-z0-9_-]{8})\/?$/);
   return m ? m[1] : null;
 }
 
