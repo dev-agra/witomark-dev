@@ -14,7 +14,7 @@ import React, { useEffect, useState } from "react";
 import { useDebug } from "@/lib/debug-context";
 import { DETECT_IDEAL_SIZE, DETECT_MAX_SIZE, DETECT_MIN_SIZE } from "@/lib/watermark-scan/core";
 import { useWatermarkScanner, type ScanSummary } from "@/lib/watermark-scan/useWatermarkScanner";
-import { authenticatePoc, generatePocCode, PocApiError, type PocAuthResult, type PocGeneratedCode } from "@/lib/sqr-poc-api";
+import { authenticatePoc, generatePocCode, PocApiError, POC_API_BASE, type PocAuthResult, type PocGeneratedCode } from "@/lib/sqr-poc-api";
 import {
   CENTER_ZONE_FRACTION,
   COMMON_RESULT_UI,
@@ -47,6 +47,7 @@ export default function PocSqrPage() {
   const [verifying, setVerifying] = useState(false);
   const [slowNetwork, setSlowNetwork] = useState(false);
   const [verdict, setVerdict] = useState<Verdict | null>(null);
+  const [sheetCount, setSheetCount] = useState(20);
 
   useEffect(() => {
     let cancelled = false;
@@ -139,6 +140,27 @@ export default function PocSqrPage() {
           <button onClick={startScan} className="py-3 px-8 bg-black text-white text-btn font-medium rounded-full min-w-[200px]">
             Scan with this device
           </button>
+          <div className="w-full max-w-xs border-t border-gray-200 pt-4 mt-2 flex flex-col items-center gap-2">
+            <p className="text-caption text-black text-center">Print test sheet — N live codes at true 12.53mm/600 DPI size</p>
+            <div className="flex items-center gap-2">
+              <input
+                type="number"
+                min={1}
+                max={60}
+                value={sheetCount}
+                onChange={(e) => setSheetCount(Math.max(1, Math.min(60, Number(e.target.value) || 1)))}
+                className="w-16 border border-gray-300 rounded px-2 py-1 text-center text-body"
+              />
+              <a
+                href={`${POC_API_BASE}/sheet?count=${sheetCount}`}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="py-2 px-4 bg-black text-white text-btn font-medium rounded-full"
+              >
+                Download PDF
+              </a>
+            </div>
+          </div>
         </div>
       ) : screen === "result" && verdict ? (
         <SecureResult
